@@ -27,6 +27,8 @@ desktop.ini
 
 # Internal development specs & audit scratch documents (keep public repo clean)
 docs/AUDIT_*.md
+docs/PERF_*.md
+docs/UX_BENCHMARK_*.md
 docs/WINDECK_UI_STYLE_GUIDE.md
 docs/ENV_AND_TECH_STACK.md
 docs/CRATE_CONTRACTS.md

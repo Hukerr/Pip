@@ -361,25 +361,66 @@ pub fn capture_window_print_window(
         }
     }
 
-    if include_cursor {
-        let mut owned = frame.data.to_vec();
-        composite_win32_cursor_onto_bgra(
-            &mut owned,
-            frame.width,
-            frame.height,
-            frame.stride,
-            frame.origin,
-        );
-        if let Some(mut updated) =
-            BgraFrame::from_vec(frame.width, frame.height, frame.stride, owned)
-        {
-            updated.origin = frame.origin;
-            updated.dpi_scale = frame.dpi_scale;
-            frame = updated;
+    if include_cursor
+        && win32_cursor_intersects_frame(frame.width, frame.height, frame.origin)
+    {
+        if let Some(buf) = std::sync::Arc::get_mut(&mut frame.data) {
+            composite_win32_cursor_onto_bgra(
+                buf,
+                frame.width,
+                frame.height,
+                frame.stride,
+                frame.origin,
+            );
+        } else {
+            let mut owned = frame.data.to_vec();
+            composite_win32_cursor_onto_bgra(
+                &mut owned,
+                frame.width,
+                frame.height,
+                frame.stride,
+                frame.origin,
+            );
+            if let Some(mut updated) =
+                BgraFrame::from_vec(frame.width, frame.height, frame.stride, owned)
+            {
+                updated.origin = frame.origin;
+                updated.dpi_scale = frame.dpi_scale;
+                frame = updated;
+            }
         }
     }
 
     Ok(frame)
+}
+
+/// Fast O(1) check whether the live Win32 cursor is visible and plausibly intersects
+/// the monitor/window frame `(origin, width, height)` (avoids unnecessary frame clones
+/// on the `N - 1` monitors that do not contain the cursor).
+pub(crate) fn win32_cursor_intersects_frame(
+    width: u32,
+    height: u32,
+    origin: PhysicalPoint,
+) -> bool {
+    let _dpi = DpiAwarenessGuard::per_monitor_v2();
+    let mut ci = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+        return false;
+    }
+    if (ci.flags.0 & CURSOR_SHOWING.0) == 0 || ci.hCursor.is_invalid() {
+        return false;
+    }
+    // Generous 128px pad around screen cursor pos accounts for large HiDPI cursors & hotspot offsets.
+    const PAD: i32 = 128;
+    let x = ci.ptScreenPos.x;
+    let y = ci.ptScreenPos.y;
+    x >= origin.x.saturating_sub(PAD)
+        && x < origin.x.saturating_add(width as i32).saturating_add(PAD)
+        && y >= origin.y.saturating_sub(PAD)
+        && y < origin.y.saturating_add(height as i32).saturating_add(PAD)
 }
 
 /// Composite the live Win32 system cursor onto a BGRA8 frame using `GetCursorInfo` + `GetIconInfo`

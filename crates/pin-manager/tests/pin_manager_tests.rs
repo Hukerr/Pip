@@ -836,10 +836,15 @@ fn inline_ocr_selection_and_pro_5_color_text_markups() {
         .expect("[PRO] TextMarkupQuickMenu should appear after selection");
     assert_eq!(mgr.selected_ocr_text(id), "Hello SwiftPin\nWorld");
 
-    // Verify Quick-Menu exposes Copy + 4 styles + 5 palette colors
-    assert_eq!(menu.buttons.len(), 10);
+    // Verify Quick-Menu exposes Copy + Translate + 4 styles + 5 palette colors (11 buttons)
+    assert_eq!(menu.buttons.len(), 11);
     let copy_btn = menu.buttons[0].bounds.center();
     assert_eq!(menu.hit_test(copy_btn), Some(MarkupMenuAction::CopySelectedText));
+    let translate_btn = menu.buttons[1].bounds.center();
+    assert_eq!(
+        menu.hit_test(translate_btn),
+        Some(MarkupMenuAction::TranslateSelectedText)
+    );
 
     // Apply all 4 `[PRO/PAID]` styles with distinct colors from the 5-color palette
     let m1 = mgr
@@ -1472,10 +1477,10 @@ fn chinese_context_menus_and_quick_menu_labels_for_all_pin_types() {
         KeyModifiers { ctrl: true, ..Default::default() },
     );
     let qmenu = mgr.ocr_quick_menu(img_id).unwrap();
-    let qlabels: Vec<&str> = qmenu.buttons.iter().take(5).map(|b| b.label()).collect();
-    assert_eq!(qlabels, vec!["复制", "高亮", "波浪线", "下划线", "删除线"]);
+    let qlabels: Vec<&str> = qmenu.buttons.iter().take(6).map(|b| b.label()).collect();
+    assert_eq!(qlabels, vec!["复制", "翻译", "高亮", "波浪", "下划线", "删除线"]);
     let qframe = qmenu.render_bgra();
-    assert!(qframe.width >= 300 && qframe.height >= 28);
+    assert!(qframe.width >= 180 && qframe.height >= 28);
 }
 
 #[test]
@@ -1520,14 +1525,14 @@ fn pro_ocr_quick_menu_renders_onto_pin_surface_and_handles_clicks() {
         .clone();
     assert_eq!(mgr.selected_ocr_text(id), "Hello SwiftPin");
 
-    // Verify rendered surface actually paints the dark quick-menu pill inside anchor_bounds!
+    // Verify rendered surface actually paints the rounded dark Liquid Glass quick-menu pill inside anchor_bounds!
     let surf = mgr.render_pin_surface(id).unwrap();
-    let probe_x = (qmenu.anchor_bounds.x + 2.0) as u32;
-    let probe_y = (qmenu.anchor_bounds.y + 2.0) as u32;
+    let probe_x = (qmenu.anchor_bounds.x + 12.0) as u32;
+    let probe_y = (qmenu.anchor_bounds.y + 12.0) as u32;
     let pill_px = surf.pixel_at(probe_x, probe_y).unwrap();
     assert!(
-        pill_px.r < 80 && pill_px.g < 80 && pill_px.b < 90,
-        "expected dark quick-menu pill composited onto pin surface, got {pill_px:?}"
+        pill_px.r < 90 && pill_px.g < 90 && pill_px.b < 110,
+        "expected dark Liquid Glass quick-menu pill composited onto pin surface, got {pill_px:?}"
     );
 
     // Click button 0 (`复制`) via native pointer input -> emits CopyPlainText without dragging pin!
@@ -1554,8 +1559,28 @@ fn pro_ocr_quick_menu_renders_onto_pin_surface_and_handles_clicks() {
         text: "Hello SwiftPin".into(),
     }));
 
-    // Click button 2 (`波浪线`) -> immediately adds WavyUnderline markup!
-    let wavy_pt = qmenu.buttons[2].bounds.center();
+    // Click button 1 (`翻译`) -> emits RequestTranslate(id) while keeping cached_ocr_result accessible!
+    let translate_pt = qmenu.buttons[1].bounds.center();
+    mgr.process_native_input(pin_manager::NativeWindowInput::PointerDown {
+        pin_id: id,
+        client_pt: translate_pt,
+        screen_pt: PhysicalPoint::new(translate_pt.x as i32, translate_pt.y as i32),
+        mods: KeyModifiers::default(),
+        win: false,
+    });
+    mgr.process_native_input(pin_manager::NativeWindowInput::PointerUp {
+        pin_id: id,
+        client_pt: translate_pt,
+        screen_pt: PhysicalPoint::new(translate_pt.x as i32, translate_pt.y as i32),
+        mods: KeyModifiers::default(),
+        win: false,
+    });
+    let evs_tr = mgr.take_events();
+    assert!(evs_tr.contains(&PinEvent::RequestTranslate(id)));
+    assert!(mgr.cached_ocr_result(id).is_some());
+
+    // Click button 3 (`波浪`) -> immediately adds WavyUnderline markup!
+    let wavy_pt = qmenu.buttons[3].bounds.center();
     mgr.process_native_input(pin_manager::NativeWindowInput::PointerDown {
         pin_id: id,
         client_pt: wavy_pt,
@@ -1571,8 +1596,8 @@ fn pro_ocr_quick_menu_renders_onto_pin_surface_and_handles_clicks() {
         win: false,
     });
 
-    // Click 3rd color swatch (button 7) -> adds markup with that swatch's color and updates selected_color_index!
-    let swatch_pt = qmenu.buttons[7].bounds.center();
+    // Click 3rd color swatch (button 8) -> adds markup with that swatch's color and updates selected_color_index!
+    let swatch_pt = qmenu.buttons[8].bounds.center();
     mgr.process_native_input(pin_manager::NativeWindowInput::PointerDown {
         pin_id: id,
         client_pt: swatch_pt,
@@ -2244,4 +2269,308 @@ fn native_win32_click_through_strip_userdata_clicks_and_wm_quit_preservation() {
     );
 
     mgr.destroy_all();
+}
+
+// ============================================================================
+// Performance Overhaul Tests (Killer #6: SetWindowPos Drag Fast Path, Cached DIB,
+// SIMD-Vectorized Resampler, Instant Event Notify, Unclipped Small-Pin Quick-Menu)
+// ============================================================================
+
+#[test]
+fn move_only_fast_path_never_rerenders_surface_on_drag_nudge_or_opacity() {
+    let mut mgr = PinManager::new_headless(PinSettings::default());
+    let id = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(320, 200, RgbaColor::rgb(40, 120, 220)),
+            AnnotationScene::default(),
+            PhysicalRect::new(100, 100, 320, 200),
+        )
+        .unwrap();
+
+    let renders_after_create = mgr.surface_render_count();
+    let pin_renders_after_create = mgr.pin_surface_render_count(id);
+    assert!(renders_after_create >= 1);
+
+    // 1. Simulate a 25-frame drag move via NativeWindowInput::PointerDown + PointerMove + PointerUp.
+    mgr.process_native_input(pin_manager::NativeWindowInput::PointerDown {
+        pin_id: id,
+        client_pt: PointF::new(50.0, 50.0),
+        screen_pt: PhysicalPoint::new(150, 150),
+        mods: KeyModifiers::default(),
+        win: false,
+    });
+    for step in 1..=25 {
+        mgr.process_native_input(pin_manager::NativeWindowInput::PointerMove {
+            pin_id: id,
+            client_pt: PointF::new(50.0, 50.0),
+            screen_pt: PhysicalPoint::new(150 + step * 4, 150 + step * 3),
+            mods: KeyModifiers::default(),
+            win: false,
+        });
+    }
+    mgr.process_native_input(pin_manager::NativeWindowInput::PointerUp {
+        pin_id: id,
+        client_pt: PointF::new(50.0, 50.0),
+        screen_pt: PhysicalPoint::new(250, 225),
+        mods: KeyModifiers::default(),
+        win: false,
+    });
+
+    assert_eq!(
+        mgr.pin_state(id).unwrap().window_rect,
+        PhysicalRect::new(200, 175, 320, 200),
+        "drag must update window_rect accurately"
+    );
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_after_create,
+        "25 drag moves MUST NOT trigger a single surface recomposite!"
+    );
+    assert_eq!(
+        mgr.pin_surface_render_count(id),
+        pin_renders_after_create,
+        "per-pin surface render count must stay constant during drag!"
+    );
+
+    // 2. Arrow-key nudge + move_selected_pins MUST NOT re-render surface either!
+    mgr.handle_pin_key(id, PinKey::ArrowRight, KeyModifiers::default());
+    mgr.handle_pin_key(id, PinKey::ArrowDown, KeyModifiers { shift: true, ..Default::default() });
+    mgr.move_selected_pins(-10, 5);
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_after_create,
+        "arrow nudge and move_selected_pins must use move_pin_fast without re-rendering!"
+    );
+
+    // 3. Ctrl+Wheel opacity change & Wheel zoom MUST reuse cached surface without recomposite!
+    let expected_opacity =
+        (1.0 - mgr.settings().opacity_step_percent.max(1) as f32 / 100.0).clamp(0.1, 1.0);
+    mgr.handle_pin_wheel(
+        id,
+        -120,
+        PhysicalPoint::new(250, 200),
+        KeyModifiers { ctrl: true, ..Default::default() },
+    );
+    assert!((mgr.pin_state(id).unwrap().opacity - expected_opacity).abs() < 1e-4);
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_after_create,
+        "Ctrl+Wheel opacity adjust must use set_opacity_fast without re-rendering surface!"
+    );
+
+    mgr.handle_pin_wheel(
+        id,
+        120,
+        PhysicalPoint::new(250, 200),
+        KeyModifiers::default(),
+    );
+    assert!(mgr.pin_state(id).unwrap().window_rect.width > 320);
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_after_create,
+        "Wheel zoom must reuse cached_surface without re-compositing annotations/chrome!"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn native_win32_setwindowpos_fast_drag_dib_reuse_and_instant_notify() {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, PeekMessageW,
+        RegisterClassW, SendMessageW, HWND_MESSAGE, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_APP, WM_MOUSEMOVE, WNDCLASSW,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe extern "system" fn host_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    let class_w: Vec<u16> = "SwiftPinTestPinNotifyHostCls\0".encode_utf16().collect();
+    let hinst = unsafe { GetModuleHandleW(None) }.unwrap();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(host_proc),
+        hInstance: hinst.into(),
+        lpszClassName: PCWSTR(class_w.as_ptr()),
+        ..Default::default()
+    };
+    let _ = unsafe { RegisterClassW(&wc) };
+    let host_hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_w.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinst.into()),
+            None,
+        )
+    }
+    .expect("host HWND_MESSAGE");
+
+    const WM_TEST_PIN_WAKE: u32 = WM_APP + 88;
+    let mut mgr = PinManager::new(PinSettings::default());
+    mgr.set_event_notify_hwnd(host_hwnd.0 as isize, WM_TEST_PIN_WAKE);
+
+    let id = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(240, 160, RgbaColor::rgb(64, 156, 255)),
+            AnnotationScene::default(),
+            PhysicalRect::new(120, 120, 240, 160),
+        )
+        .unwrap();
+    let pin_hwnd = HWND(mgr.pin_hwnd(id).unwrap() as *mut core::ffi::c_void);
+    let renders_before = mgr.surface_render_count();
+
+    // Drag pin via PinManager fast path -> actual Win32 HWND position moves via SetWindowPos
+    // while surface_render_count stays strictly unchanged!
+    mgr.move_selected_pins(45, 30);
+    let mut wr = RECT::default();
+    unsafe { GetWindowRect(pin_hwnd, &mut wr) }.unwrap();
+    assert_eq!((wr.left, wr.top), (165, 150));
+    assert_eq!(wr.right - wr.left, 240);
+    assert_eq!(wr.bottom - wr.top, 160);
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_before,
+        "native Win32 move must use pure SetWindowPos fast path with zero recomposites"
+    );
+
+    // Send 5 rapid WM_MOUSEMOVE messages directly to the pin HWND -> verify instant
+    // WM_TEST_PIN_WAKE push notification (zero 33 ms timer throttling!).
+    mgr.pump_native_messages();
+    let mut drain_msg = MSG::default();
+    while unsafe {
+        PeekMessageW(
+            &mut drain_msg,
+            Some(host_hwnd),
+            WM_TEST_PIN_WAKE,
+            WM_TEST_PIN_WAKE,
+            PM_REMOVE,
+        )
+        .as_bool()
+    } {}
+
+    for step in 0..5 {
+        let lp = LPARAM(((20 + step) << 16) | (30 + step * 2));
+        unsafe {
+            let _ = SendMessageW(pin_hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(lp));
+        }
+    }
+    let mut wake_msg = MSG::default();
+    let woke_immediately = unsafe {
+        PeekMessageW(
+            &mut wake_msg,
+            Some(host_hwnd),
+            WM_TEST_PIN_WAKE,
+            WM_TEST_PIN_WAKE,
+            PM_REMOVE,
+        )
+        .as_bool()
+    };
+    assert!(
+        woke_immediately,
+        "WM_MOUSEMOVE on pin HWND must immediately wake host HWND (no 33 ms timer stall!)"
+    );
+
+    // Verify CachedDib reuse directly on NativePinWindow across repeated same-size presents.
+    let mut win = NativePinWindow::create(
+        9999,
+        PhysicalRect::new(40, 40, 128, 96),
+        true,
+        false,
+        false,
+        TransparencyHitMode::AcceptMouse,
+        false,
+        PinRuntimeMode::NativeWin32,
+        std::sync::Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
+    )
+    .unwrap();
+    let f = BgraFrame::new_solid(128, 96, RgbaColor::rgba(40, 120, 240, 200));
+    win.present_surface(&f, PhysicalRect::new(40, 40, 128, 96), 1.0);
+    win.present_surface(&f, PhysicalRect::new(40, 40, 128, 96), 0.8);
+    win.present_surface(&f, PhysicalRect::new(40, 40, 128, 96), 0.6);
+    assert_eq!(
+        win.dib_alloc_count(),
+        1,
+        "CachedDib must reuse its HBITMAP across same-size presents!"
+    );
+    // Changing dimensions allocates a fresh DIB exactly once.
+    win.present_surface(&f, PhysicalRect::new(40, 40, 192, 144), 1.0);
+    assert_eq!(win.dib_alloc_count(), 2);
+    win.destroy();
+
+    mgr.clear_event_notify_hwnd();
+    mgr.destroy_all();
+    unsafe {
+        let _ = DestroyWindow(host_hwnd);
+    }
+}
+
+#[test]
+fn quick_menu_clamping_for_small_pins_and_resampler_exactness() {
+    use pin_manager::{ResampleScratch, TextMarkupQuickMenu, div255_round, resample_and_premultiply_bgra};
+
+    // 1. Verify exact branchless `div255_round` across all 65,536 (c, a) pairs!
+    for c in 0u32..=255 {
+        for a in 0u32..=255 {
+            let expected = ((c * a + 127) / 255) as u8;
+            assert_eq!(div255_round(c * a), expected, "mismatch at c={c}, a={a}");
+        }
+    }
+
+    // 2. Verify separable integer bilinear & 1:1 premultiply resampler accuracy.
+    let src = BgraFrame::new_solid(64, 48, RgbaColor::rgba(200, 100, 50, 128));
+    let mut scratch = ResampleScratch::default();
+    let mut dst = vec![0u8; 96 * 72 * 4];
+    resample_and_premultiply_bgra(&src, &mut dst, 96, 72, true, &mut scratch);
+    let exp_b = div255_round(50 * 128);
+    let exp_g = div255_round(100 * 128);
+    let exp_r = div255_round(200 * 128);
+    for px in dst.chunks_exact(4) {
+        assert_eq!(px, &[exp_b, exp_g, exp_r, 128]);
+    }
+
+    // 3. Verify 3-tier WinDeck Liquid Glass Quick-Menu clamping NEVER clips off small pins!
+    let palette = PinSettings::default().text_markup_palette;
+    for (sw, sh) in [(600.0f32, 400.0f32), (360.0, 200.0), (220.0, 120.0), (150.0, 90.0)] {
+        let sel = RectF::new(sw - 30.0, 4.0, 26.0, 18.0);
+        let menu = TextMarkupQuickMenu::build(sel, sw, sh, palette, TextMarkupStyle::Highlight, 0);
+        assert_eq!(menu.buttons.len(), 11);
+        assert!(
+            menu.anchor_bounds.x >= 0.0 && menu.anchor_bounds.right() <= sw + 0.5,
+            "quick-menu X clipped on {sw}x{sh}: {:?}",
+            menu.anchor_bounds
+        );
+        assert!(
+            menu.anchor_bounds.y >= 0.0 && menu.anchor_bounds.bottom() <= sh + 0.5,
+            "quick-menu Y clipped on {sw}x{sh}: {:?}",
+            menu.anchor_bounds
+        );
+        for (i, b) in menu.buttons.iter().enumerate() {
+            assert!(
+                b.bounds.x >= menu.anchor_bounds.x - 0.5
+                    && b.bounds.right() <= menu.anchor_bounds.right() + 0.5
+                    && b.bounds.y >= menu.anchor_bounds.y - 0.5
+                    && b.bounds.bottom() <= menu.anchor_bounds.bottom() + 0.5,
+                "button {i} clipped outside quick-menu pill on {sw}x{sh}: btn={:?} pill={:?}",
+                b.bounds,
+                menu.anchor_bounds
+            );
+        }
+        let rendered = menu.render_bgra();
+        assert!(rendered.width <= sw.ceil() as u32 + 1);
+    }
 }

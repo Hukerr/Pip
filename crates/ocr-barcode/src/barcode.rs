@@ -14,11 +14,45 @@ use rxing::{
 };
 use std::collections::HashSet;
 
+/// Ultra-fast pure-Rust QR-only scanner powered strictly by `rqrr` (`< 8 ms` typical).
+///
+/// Designed for asynchronous background QR detection on capture release (`WM_LBUTTONUP`) and
+/// OCR windows: NEVER invokes the heavy multi-pass 20-format `rxing` industrial scanner.
+/// Automatically handles both dark-on-light and inverted light-on-dark QR codes.
+pub fn scan_qr_fast(frame: &RgbaFrame) -> Vec<BarcodeResult> {
+    if frame.width < 8 || frame.height < 8 {
+        return Vec::new();
+    }
+
+    let (mut luma, w, h, scale) = rgba_to_luma_for_qr(frame);
+    let mut results = Vec::new();
+
+    // Pass 1: Normal dark-on-light QR via `rqrr`.
+    scan_rqrr(&luma, w, h, scale, frame.width as f32, frame.height as f32, &mut results);
+
+    // Pass 2: In-place inverted pass for white-on-dark QR (zero extra allocation).
+    if results.is_empty() {
+        for v in &mut luma {
+            *v = 255u8.saturating_sub(*v);
+        }
+        scan_rqrr(&luma, w, h, scale, frame.width as f32, frame.height as f32, &mut results);
+    }
+
+    deduplicate_barcodes(results)
+}
+
 /// Scans an `RgbaFrame` for QR codes (`rqrr` fast path) and optionally all 20+ industrial
 /// 1D/2D barcode formats (`rxing`), deduplicating overlapping hits.
+///
+/// When `include_industrial == false`, this runs ONLY [`scan_qr_fast`] (`rqrr`, `< 8 ms`) and
+/// NEVER invokes slow multi-pass `rxing` scanning.
 pub fn scan_barcodes(frame: &RgbaFrame, include_industrial: bool) -> Vec<BarcodeResult> {
     if frame.width < 8 || frame.height < 8 {
         return Vec::new();
+    }
+
+    if !include_industrial {
+        return scan_qr_fast(frame);
     }
 
     let luma = rgba_to_luma(frame);
@@ -28,15 +62,14 @@ pub fn scan_barcodes(frame: &RgbaFrame, include_industrial: bool) -> Vec<Barcode
     let mut results = Vec::new();
 
     // 1. Fast pure-Rust QR path via `rqrr` (normal + inverted pass for white-on-dark QR).
-    scan_rqrr(&luma, w, h, &mut results);
+    scan_rqrr(&luma, w, h, 1.0, frame.width as f32, frame.height as f32, &mut results);
     if results.is_empty() {
         let inverted: Vec<u8> = luma.iter().map(|&v| 255u8.saturating_sub(v)).collect();
-        scan_rqrr(&inverted, w, h, &mut results);
+        scan_rqrr(&inverted, w, h, 1.0, frame.width as f32, frame.height as f32, &mut results);
     }
 
     // 2. Full `rxing` multi-format scan (industrial 1D/2D + QR/MicroQR fallback).
-    // When `include_industrial == false`, only run `rxing` QR/MicroQR formats as fallback.
-    let rx_formats = build_rxing_format_set(include_industrial);
+    let rx_formats = build_rxing_format_set(true);
     let hints = DecodeHints {
         TryHarder: Some(true),
         AlsoInverted: Some(true),
@@ -44,45 +77,78 @@ pub fn scan_barcodes(frame: &RgbaFrame, include_industrial: bool) -> Vec<Barcode
         ..Default::default()
     };
 
-    if include_industrial || results.is_empty() {
-        scan_rxing_pass(&luma, frame.width, frame.height, &hints, false, &mut results);
+    scan_rxing_pass(&luma, frame.width, frame.height, &hints, false, &mut results);
 
-        // If industrial scanning found no 1D/2D hit or we want vertical 1D coverage, also try 90° CW rotation.
-        if include_industrial && !results.iter().any(|r| r.format.is_pro_industrial()) {
-            let rotated = rotate_luma_90_cw(&luma, w, h);
-            let mut rot_results = Vec::new();
-            scan_rxing_pass(
-                &rotated,
-                frame.height,
-                frame.width,
-                &hints,
-                true,
-                &mut rot_results,
+    // If industrial scanning found no 1D/2D hit or we want vertical 1D coverage, also try 90° CW rotation.
+    if !results.iter().any(|r| r.format.is_pro_industrial()) {
+        let rotated = rotate_luma_90_cw(&luma, w, h);
+        let mut rot_results = Vec::new();
+        scan_rxing_pass(
+            &rotated,
+            frame.height,
+            frame.width,
+            &hints,
+            true,
+            &mut rot_results,
+        );
+        // CW rotation: dst(x' = h - 1 - y, y' = x) => inverse: x = y', y = h - 1 - x'.
+        for mut item in rot_results {
+            let x1 = item.bounds.y.clamp(0.0, frame.width as f32);
+            let x2 = item.bounds.bottom().clamp(0.0, frame.width as f32);
+            let y1 = (frame.height as f32 - item.bounds.right()).clamp(0.0, frame.height as f32);
+            let y2 = (frame.height as f32 - item.bounds.x).clamp(0.0, frame.height as f32);
+            item.bounds = RectF::new(
+                x1.min(x2),
+                y1.min(y2),
+                (x2 - x1).abs().max(1.0),
+                (y2 - y1).abs().max(1.0),
             );
-            // Map rotated coordinates back to original image space: (rx, ry) -> (ry, w - 1 - rx)?
-            // CW rotation: dst(x' = h - 1 - y, y' = x) => inverse: x = y', y = h - 1 - x'.
-            for mut item in rot_results {
-                let x1 = item.bounds.y.clamp(0.0, frame.width as f32);
-                let x2 = item.bounds.bottom().clamp(0.0, frame.width as f32);
-                let y1 = (frame.height as f32 - item.bounds.right()).clamp(0.0, frame.height as f32);
-                let y2 = (frame.height as f32 - item.bounds.x).clamp(0.0, frame.height as f32);
-                item.bounds = RectF::new(
-                    x1.min(x2),
-                    y1.min(y2),
-                    (x2 - x1).abs().max(1.0),
-                    (y2 - y1).abs().max(1.0),
-                );
-                results.push(item);
-            }
+            results.push(item);
         }
     }
 
-    // Enforce free/pro filter cleanly.
-    if !include_industrial {
-        results.retain(|r| !r.format.is_pro_industrial());
-    }
-
     deduplicate_barcodes(results)
+}
+
+/// Converts RGBA -> luma for fast QR scanning, applying 2× box downscale on huge (>1600 px) frames
+/// so 4K captures stay well under `< 8 ms` while small/normal crops stay at native 1:1 resolution.
+fn rgba_to_luma_for_qr(frame: &RgbaFrame) -> (Vec<u8>, usize, usize, f32) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w <= 1600 && h <= 1600 {
+        return (rgba_to_luma(frame), w, h, 1.0);
+    }
+    let dw = (w / 2).max(1);
+    let dh = (h / 2).max(1);
+    let stride = frame.stride as usize;
+    let mut out = Vec::with_capacity(dw * dh);
+    let px_luma = |row: &[u8], x: usize| -> u32 {
+        let o = x * 4;
+        let a = row[o + 3] as u32;
+        let (r, g, b) = if a == 255 {
+            (row[o] as u32, row[o + 1] as u32, row[o + 2] as u32)
+        } else {
+            let inv = 255 - a;
+            (
+                (row[o] as u32 * a + 255 * inv) / 255,
+                (row[o + 1] as u32 * a + 255 * inv) / 255,
+                (row[o + 2] as u32 * a + 255 * inv) / 255,
+            )
+        };
+        (77 * r + 150 * g + 29 * b + 128) >> 8
+    };
+    for y in 0..dh {
+        let r0 = &frame.data[(y * 2) * stride..(y * 2) * stride + w * 4];
+        let r1 = &frame.data[(y * 2 + 1) * stride..(y * 2 + 1) * stride + w * 4];
+        for x in 0..dw {
+            let sum = px_luma(r0, x * 2)
+                + px_luma(r0, x * 2 + 1)
+                + px_luma(r1, x * 2)
+                + px_luma(r1, x * 2 + 1);
+            out.push(((sum + 2) >> 2) as u8);
+        }
+    }
+    (out, dw, dh, 2.0)
 }
 
 fn rgba_to_luma(frame: &RgbaFrame) -> Vec<u8> {
@@ -124,7 +190,15 @@ fn rotate_luma_90_cw(luma: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
-fn scan_rqrr(luma: &[u8], w: usize, h: usize, out: &mut Vec<BarcodeResult>) {
+fn scan_rqrr(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    scale: f32,
+    orig_w: f32,
+    orig_h: f32,
+    out: &mut Vec<BarcodeResult>,
+) {
     let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| luma[y * w + x]);
     let grids = prepared.detect_grids();
     for grid in grids {
@@ -139,16 +213,16 @@ fn scan_rqrr(luma: &[u8], w: usize, h: usize, out: &mut Vec<BarcodeResult>) {
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for pt in &grid.bounds {
-            min_x = min_x.min(pt.x as f32);
-            min_y = min_y.min(pt.y as f32);
-            max_x = max_x.max(pt.x as f32);
-            max_y = max_y.max(pt.y as f32);
+            min_x = min_x.min(pt.x as f32 * scale);
+            min_y = min_y.min(pt.y as f32 * scale);
+            max_x = max_x.max(pt.x as f32 * scale);
+            max_y = max_y.max(pt.y as f32 * scale);
         }
         let bounds = RectF::new(
-            min_x.clamp(0.0, w as f32),
-            min_y.clamp(0.0, h as f32),
-            (max_x - min_x).max(1.0),
-            (max_y - min_y).max(1.0),
+            min_x.clamp(0.0, orig_w),
+            min_y.clamp(0.0, orig_h),
+            (max_x - min_x).max(1.0).min(orig_w),
+            (max_y - min_y).max(1.0).min(orig_h),
         );
         let is_url = is_url_payload(&payload);
         out.push(BarcodeResult {
@@ -577,5 +651,37 @@ mod tests {
 
         let pdf417 = render_barcode_rgba("PDF417-PAYLOAD", RxFormat::PDF_417, 420, 140, 24);
         assert_eq!(scan_barcodes(&pdf417, true)[0].format, BarcodeFormat::Pdf417);
+    }
+
+    #[test]
+    fn scan_qr_fast_decodes_normal_and_inverted_without_rxing() {
+        // 1. Normal black-on-white QR code.
+        let qr = render_barcode_rgba("https://swiftpin.dev/fast-qr", RxFormat::QR_CODE, 220, 220, 24);
+        let res = scan_qr_fast(&qr);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].format, BarcodeFormat::QrCode);
+        assert_eq!(res[0].payload, "https://swiftpin.dev/fast-qr");
+        assert!(res[0].is_url);
+
+        // 2. Inverted white-on-dark QR code (dark mode screenshot).
+        let mut inv_bytes = qr.data.to_vec();
+        for px in inv_bytes.chunks_exact_mut(4) {
+            px[0] = 255 - px[0];
+            px[1] = 255 - px[1];
+            px[2] = 255 - px[2];
+        }
+        let inv_qr = RgbaFrame::from_vec(qr.width, qr.height, qr.stride, inv_bytes).unwrap();
+        let inv_res = scan_qr_fast(&inv_qr);
+        assert_eq!(inv_res.len(), 1);
+        assert_eq!(inv_res[0].payload, "https://swiftpin.dev/fast-qr");
+
+        // 3. Industrial Code128 is skipped cleanly without invoking rxing.
+        let code128 = render_barcode_rgba("SKIP-INDUSTRIAL", RxFormat::CODE_128, 360, 100, 24);
+        assert!(scan_qr_fast(&code128).is_empty());
+        assert!(scan_barcodes(&code128, false).is_empty());
+
+        // 4. Blank image finishes fast cleanly.
+        let blank = RgbaFrame::new_solid(1280, 720, RgbaColor::WHITE);
+        assert!(scan_qr_fast(&blank).is_empty());
     }
 }

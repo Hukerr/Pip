@@ -8,7 +8,7 @@
 
 use crate::error::RenderError;
 use windows::core::Interface;
-use windows::Win32::Foundation::{HMODULE, HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
@@ -34,9 +34,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -79,8 +82,34 @@ pub struct MonitorSwapChain {
     pub visual: IDCompositionVisual,
     pub target: IDCompositionTarget,
     pub swapchain: IDXGISwapChain1,
+    pub latency_handle: Option<HANDLE>,
     pub width: u32,
     pub height: u32,
+}
+
+impl MonitorSwapChain {
+    /// Non-blocking flip-model Present (`SyncInterval = 0`) so multi-monitor overlays NEVER
+    /// serialize `N × 16.67 ms` VBlank stalls on the UI thread! DWM DirectComposition still
+    /// composites each monitor strictly at its native refresh rate without tearing.
+    #[inline]
+    pub fn present_nonblocking(&self) {
+        unsafe {
+            let _ = self.swapchain.Present(0, DXGI_PRESENT(0));
+        }
+    }
+
+    /// Briefly pace against the frame-latency waitable object (capped at `timeout_ms`) so the
+    /// active monitor stays locked to 1-frame latency without stalling across secondary monitors.
+    #[inline]
+    pub fn wait_frame_latency(&self, timeout_ms: u32) {
+        if let Some(h) = self.latency_handle {
+            if !h.is_invalid() {
+                unsafe {
+                    let _ = WaitForSingleObjectEx(h, timeout_ms, false);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for MonitorSwapChain {
@@ -88,6 +117,11 @@ impl Drop for MonitorSwapChain {
         // Unbind the D2D target bitmap BEFORE fields drop so DXGI swapchain buffers release cleanly.
         unsafe {
             self.d2d_context.SetTarget(None);
+            if let Some(h) = self.latency_handle.take() {
+                if !h.is_invalid() {
+                    let _ = CloseHandle(h);
+                }
+            }
         }
     }
 }
@@ -256,6 +290,13 @@ impl GpuContext {
     pub fn release_resources(&mut self) {
         if let Some(handles) = self.handles.take() {
             let com_owned = handles.com_owned;
+            unsafe {
+                handles.d3d11_context.ClearState();
+                handles.d3d11_context.Flush();
+                if let Ok(dxgi3) = handles.dxgi_device.cast::<IDXGIDevice3>() {
+                    dxgi3.Trim();
+                }
+            }
             // Drop all COM handles BEFORE calling CoUninitialize!
             drop(handles);
             if com_owned {
@@ -335,15 +376,49 @@ impl GpuContext {
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: 0,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
         };
 
-        let swapchain = unsafe {
+        let (swapchain, waitable_enabled) = match unsafe {
             dxgi_factory.CreateSwapChainForComposition(&h.d3d11_device, &desc, None)
-        }
-        .map_err(|e| RenderError::DComp(format!("CreateSwapChainForComposition failed: {e}")))?;
+        } {
+            Ok(sc) => (sc, true),
+            Err(_) => {
+                // Graceful fallback if WARP or older display driver rejects FLIP_DISCARD/waitable flag
+                let fallback_desc = DXGI_SWAP_CHAIN_DESC1 {
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    Flags: 0,
+                    ..desc
+                };
+                let sc = unsafe {
+                    dxgi_factory.CreateSwapChainForComposition(&h.d3d11_device, &fallback_desc, None)
+                }
+                .map_err(|e| {
+                    RenderError::DComp(format!("CreateSwapChainForComposition failed: {e}"))
+                })?;
+                (sc, false)
+            }
+        };
+
+        let latency_handle = if waitable_enabled {
+            if let Ok(sc2) = swapchain.cast::<IDXGISwapChain2>() {
+                unsafe {
+                    let _ = sc2.SetMaximumFrameLatency(1);
+                    let handle = sc2.GetFrameLatencyWaitableObject();
+                    if handle.is_invalid() {
+                        None
+                    } else {
+                        Some(handle)
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let back_buffer: IDXGISurface = unsafe { swapchain.GetBuffer(0) }
             .map_err(|e| RenderError::D2D1(format!("SwapChain::GetBuffer(0) failed: {e}")))?;
@@ -396,6 +471,7 @@ impl GpuContext {
             swapchain,
             visual,
             target,
+            latency_handle,
             width: w,
             height: h_px,
         })

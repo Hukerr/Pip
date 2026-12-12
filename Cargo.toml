@@ -59,7 +59,7 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# Keep hot pixel-processing, stitching, OCR, and encoding crates at max SIMD throughput
+# Keep hot pixel-processing, stitching, vector/compositor, pin scaling, OCR, and encoding crates at max SIMD throughput
 [profile.release.package.capture-engine]
 opt-level = 3
 
@@ -67,4 +67,13 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.ocr-barcode]
+opt-level = 3
+
+[profile.release.package.render-canvas]
+opt-level = 3
+
+[profile.release.package.pin-manager]
+opt-level = 3
+
+[profile.release.package.core-types]
 opt-level = 3

@@ -1,12 +1,13 @@
 //! SwiftPin GPU Render Canvas (Direct3D 11 + Direct2D 1.1 + DirectWrite + DirectComposition overlay,
-//! 13 annotation tools, `[PRO]` Smart Erase local inpainting, Multi-Image Stitch Canvas,
-//! Floating Fluent GPU toolbar, and PNG/JPG/BMP/WebP/AVIF/TIFF/SVG/`[PRO]` PDF exporters).
+//! pure GPU 13-tool annotation renderer, `[PRO]` Smart Erase local inpainting, Multi-Image Stitch
+//! Canvas, WinDeck Liquid Glass GPU toolbar, and PNG/JPG/BMP/WebP/AVIF/TIFF/SVG/`[PRO]` PDF exporters).
 
 pub use core_types;
 
 pub mod compositor;
 pub mod error;
 pub mod export;
+pub mod gpu_annot;
 pub mod gpu_ctx;
 pub mod inpaint;
 pub mod overlay;
@@ -17,13 +18,21 @@ pub mod toolbar;
 pub use compositor::composite_annotations;
 pub use error::RenderError;
 pub use export::{export_image_bytes, export_image_to_file};
+pub use gpu_annot::{
+    arrow_head_metrics, build_tapered_arrow_polygon, build_wavy_points,
+    catmull_rom_to_cubic_beziers, compute_smart_erase_roi, rdp_simplify, smooth_ink_ema,
+    MonitorRenderCache, WheelHudState,
+};
 pub use gpu_ctx::{GpuContext, MonitorSwapChain};
 pub use inpaint::apply_smart_erase_inpaint;
 pub use overlay::{
-    CaptureOverlay, KeyMods, NoopOverlayHost, OverlayHost, OverlayOutcome, OverlayState,
+    CaptureOverlay, DirtyMonitorTracker, KeyMods, NoopOverlayHost, OverlayHost, OverlayOutcome,
+    OverlayState, WM_APP_INPAINT_READY, WM_APP_QR_READY, WM_APP_UIA_READY,
 };
 pub use stitch_canvas::{render_stitch_canvas, resize_rgba_frame};
 pub use toolbar::{
-    compute_magnifier_metrics, ActiveToolStyle, ToolbarButton, ToolbarCommand,
-    ToolbarComputeParams, ToolbarLayout,
+    compute_loupe_position_hysteresis, compute_magnifier_metrics, step_nonlinear_stroke_width,
+    ActiveToolStyle, LoupeQuadrant, ToolbarButton, ToolbarCommand, ToolbarComputeParams,
+    ToolbarIconKind, ToolbarLayout, WheelHudReading, CURATED_COMMON_PALETTE,
+    CURATED_HIGHLIGHTER_PALETTE, STROKE_WIDTH_STEPS,
 };

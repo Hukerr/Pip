@@ -11,7 +11,9 @@
 use core_types::ResidencyProfile;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GetProcessHeaps, HeapCompact, HEAP_FLAGS};
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -43,7 +45,8 @@ pub enum ResidencyState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReaperAction {
     None,
-    /// Release capture-only contexts (DXGI duplication / UIA) while keeping pins alive.
+    /// Park capture-only contexts warm (release DXGI duplication + CPU buffers, keep D3D11 devices
+    /// and staging textures warm for `< 22 ms` repeat triggers) while keeping pins alive.
     ReleaseCaptureOnly,
     /// Drop all GPU/D2D/DWrite/UIA/OCR/MF resources and trim the OS working set.
     ReleaseAllAndTrim,
@@ -218,8 +221,27 @@ pub fn query_process_memory_kb() -> (usize, usize) {
     (ws / 1024, priv_b / 1024)
 }
 
-/// Trim unused pages from the Windows working set cleanly.
+/// Compact all Win32/CRT heaps in this process to decommit fragmented freed pages back to the OS.
+/// Returns the number of heaps compacted.
+pub fn compact_process_heaps() -> usize {
+    unsafe {
+        let mut heaps = [HANDLE::default(); 32];
+        let count = GetProcessHeaps(&mut heaps) as usize;
+        let to_compact = count.min(heaps.len());
+        let mut compacted = 0usize;
+        for &h in heaps.iter().take(to_compact) {
+            if !h.is_invalid() {
+                let _ = HeapCompact(h, HEAP_FLAGS(0));
+                compacted += 1;
+            }
+        }
+        compacted
+    }
+}
+
+/// Compact all process heaps and trim unused pages from the Windows working set cleanly.
 pub fn trim_working_set() -> bool {
+    let _ = compact_process_heaps();
     unsafe {
         let proc = GetCurrentProcess();
         let ok1 = EmptyWorkingSet(proc).is_ok();
@@ -275,6 +297,8 @@ mod tests {
         );
         assert_eq!(reaper.state(), ResidencyState::DormantTray);
 
+        assert!(compact_process_heaps() >= 1);
+        assert!(trim_working_set());
         let (ws_kb, priv_kb) = query_process_memory_kb();
         assert!(ws_kb > 0 && priv_kb > 0);
     }

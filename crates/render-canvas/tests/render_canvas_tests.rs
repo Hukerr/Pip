@@ -33,11 +33,16 @@ use core_types::config::{
 use core_types::ocr::{BarcodeFormat, BarcodeResult};
 use core_types::{AppConfig, BgraFrame, RgbaColor, RgbaFrame};
 use render_canvas::{
-    apply_smart_erase_inpaint, composite_annotations, compute_magnifier_metrics,
-    export_image_bytes, export_image_to_file, render_stitch_canvas, GpuContext, KeyMods,
-    OverlayHost, OverlayState, ToolbarCommand,
+    apply_smart_erase_inpaint, arrow_head_metrics, build_tapered_arrow_polygon, build_wavy_points,
+    catmull_rom_to_cubic_beziers, composite_annotations, compute_loupe_position_hysteresis,
+    compute_magnifier_metrics, compute_smart_erase_roi, export_image_bytes, export_image_to_file,
+    rdp_simplify, render_stitch_canvas, smooth_ink_ema, step_nonlinear_stroke_width,
+    DirtyMonitorTracker, GpuContext, KeyMods, LoupeQuadrant, NoopOverlayHost, OverlayHost,
+    OverlayState, ToolbarCommand, WheelHudState, CURATED_COMMON_PALETTE,
+    CURATED_HIGHLIGHTER_PALETTE, STROKE_WIDTH_STEPS,
 };
 use std::io::Cursor;
+use std::time::{Duration, Instant};
 
 fn make_gradient_frame(w: u32, h: u32) -> RgbaFrame {
     let mut data = vec![0u8; (w * h * 4) as usize];
@@ -2207,4 +2212,606 @@ fn secondary_editing_watermark_shift_constraints_and_no_double_composite() {
         &once.data[0..4],
         "Passing already-composited frame with scene=None must preserve exact pixel alpha/color without double-compositing"
     );
+}
+
+// ============================================================================
+// 14. Sub-Detent Wheel Accumulator, Full 13-Tool Wheel Matrix, Live Editing & HUD Lifecycle
+// ============================================================================
+
+fn make_test_primary_monitor() -> MonitorInfo {
+    MonitorInfo {
+        id: 1,
+        device_name: r"\\.\DISPLAY1".into(),
+        adapter_index: 0,
+        output_index: 0,
+        bounds: PhysicalRect::new(0, 0, 1920, 1080),
+        work_area: PhysicalRect::new(0, 0, 1920, 1040),
+        dpi_x: 96,
+        dpi_y: 96,
+        is_primary: true,
+        is_hdr: false,
+        refresh_hz: 60,
+    }
+}
+
+#[test]
+fn wheel_accumulator_full_13_tool_matrix_live_edit_and_hud_lifecycle() {
+    let mon = make_test_primary_monitor();
+    let desktop = VirtualDesktop::from_monitors(vec![mon]);
+    let sel = CaptureRegion::from_rect(PhysicalRect::new(100, 100, 800, 600));
+    let mut st = OverlayState::new(AppConfig::default(), desktop, Some(sel), None);
+    st.cursor_pos = PhysicalPoint::new(400, 350);
+    let mut noop = NoopOverlayHost;
+    let ctrl = KeyMods {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    let shift = KeyMods {
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
+
+    // 1. Non-linear stroke step ladder verification
+    assert_eq!(STROKE_WIDTH_STEPS.first(), Some(&1.0));
+    assert_eq!(STROKE_WIDTH_STEPS.last(), Some(&50.0));
+    assert_eq!(step_nonlinear_stroke_width(3.0, 1, 50.0), 4.0);
+    assert_eq!(step_nonlinear_stroke_width(6.0, 1, 50.0), 8.0);
+    assert_eq!(step_nonlinear_stroke_width(8.0, -1, 50.0), 6.0);
+
+    // 2. Sub-detent precision wheel accumulator: 3x (+30) = 90 (no fire yet), 4th (+30) = 120 -> 1 detent!
+    st.select_tool(AnnotationToolKind::Geometry);
+    let w_init = st.tool_style.stroke_width;
+    assert!(!st.handle_raw_wheel_delta(30, KeyMods::default(), &mut noop));
+    assert!(!st.handle_raw_wheel_delta(30, KeyMods::default(), &mut noop));
+    assert!(!st.handle_raw_wheel_delta(30, KeyMods::default(), &mut noop));
+    assert_eq!(st.tool_style.stroke_width, w_init);
+    assert_eq!(st.wheel_accum, 90);
+    assert!(st.handle_raw_wheel_delta(30, KeyMods::default(), &mut noop));
+    assert_eq!(st.wheel_accum, 0);
+    assert!(st.tool_style.stroke_width > w_init);
+    // Direction reversal clears partial accumulator before accumulating opposite sign
+    assert!(!st.handle_raw_wheel_delta(40, KeyMods::default(), &mut noop));
+    assert_eq!(st.wheel_accum, 40);
+    assert!(!st.handle_raw_wheel_delta(-40, KeyMods::default(), &mut noop));
+    assert_eq!(st.wheel_accum, -40);
+
+    // 3. Full 13-tool Wheel / Ctrl+Wheel / Shift+Wheel Matrix + HUD Pill readings!
+    let all_tools = [
+        AnnotationToolKind::Geometry,
+        AnnotationToolKind::Polyline,
+        AnnotationToolKind::Arrow,
+        AnnotationToolKind::SerialNumber,
+        AnnotationToolKind::Pencil,
+        AnnotationToolKind::Highlighter,
+        AnnotationToolKind::Mosaic,
+        AnnotationToolKind::AutoMosaic,
+        AnnotationToolKind::Text,
+        AnnotationToolKind::Eraser,
+        AnnotationToolKind::Spotlight,
+        AnnotationToolKind::MagnifierCallout,
+        AnnotationToolKind::Watermark,
+    ];
+    for tool in all_tools {
+        st.scene.selected_id = None;
+        st.select_tool(tool);
+        st.editing_watermark = false;
+        assert!(
+            st.handle_mouse_wheel(1, KeyMods::default()),
+            "Wheel must adjust primary param for {tool:?}"
+        );
+        let hud = st.wheel_hud.as_ref().expect("Wheel HUD must appear");
+        assert!(!hud.label.is_empty() && !hud.value_text.is_empty());
+
+        assert!(
+            st.handle_mouse_wheel(1, ctrl),
+            "Ctrl+Wheel must adjust secondary param for {tool:?}"
+        );
+        assert!(st.wheel_hud.is_some());
+
+        assert!(
+            st.handle_mouse_wheel(1, shift),
+            "Shift+Wheel must adjust tertiary/fallback param for {tool:?}"
+        );
+    }
+
+    // Specific tool matrix checks:
+    // Text: Wheel adjusts font size, Ctrl+Wheel adjusts background opacity
+    st.select_tool(AnnotationToolKind::Text);
+    let fs0 = st.tool_style.text_font_size;
+    let bg_op0 = st.tool_style.text_bg_opacity;
+    st.handle_mouse_wheel(2, KeyMods::default());
+    assert!(st.tool_style.text_font_size > fs0);
+    st.handle_mouse_wheel(-2, ctrl);
+    assert!(st.tool_style.text_bg_opacity < bg_op0);
+
+    // SerialNumber: Wheel adjusts badge radius, Ctrl+Wheel adjusts next sequence number!
+    st.select_tool(AnnotationToolKind::SerialNumber);
+    let sr0 = st.tool_style.serial_radius;
+    let sn0 = st.scene.next_serial;
+    st.handle_mouse_wheel(1, KeyMods::default());
+    assert!(st.tool_style.serial_radius > sr0);
+    st.handle_mouse_wheel(3, ctrl);
+    assert_eq!(st.scene.next_serial, sn0 + 3);
+
+    // Mosaic: brush mode adjusts brush width; rect mode adjusts strength; Ctrl+Wheel adjusts strength!
+    st.select_tool(AnnotationToolKind::Mosaic);
+    st.tool_style.mosaic_is_rect = false;
+    let mb0 = st.tool_style.mosaic_brush_width;
+    st.handle_mouse_wheel(1, KeyMods::default());
+    assert!(st.tool_style.mosaic_brush_width > mb0);
+    st.tool_style.mosaic_is_rect = true;
+    let ms0 = st.tool_style.mosaic_strength;
+    st.handle_mouse_wheel(1, KeyMods::default());
+    assert!(st.tool_style.mosaic_strength > ms0);
+    let ms1 = st.tool_style.mosaic_strength;
+    st.handle_mouse_wheel(-1, ctrl);
+    assert!(st.tool_style.mosaic_strength < ms1);
+
+    // Spotlight: Wheel adjusts dark mask opacity, Ctrl+Wheel adjusts border width!
+    st.select_tool(AnnotationToolKind::Spotlight);
+    let sp_op0 = st.tool_style.spotlight_opacity;
+    st.handle_mouse_wheel(-1, KeyMods::default());
+    assert!(st.tool_style.spotlight_opacity < sp_op0);
+    let sp_bw0 = st.tool_style.spotlight_border_width;
+    st.handle_mouse_wheel(2, ctrl);
+    assert!(st.tool_style.spotlight_border_width > sp_bw0);
+
+    // MagnifierCallout: Wheel adjusts magnification (+/-0.2x)
+    st.select_tool(AnnotationToolKind::MagnifierCallout);
+    let mz0 = st.tool_style.magnifier_zoom;
+    st.handle_mouse_wheel(1, KeyMods::default());
+    assert!((st.tool_style.magnifier_zoom - (mz0 + 0.2)).abs() < 1e-3);
+
+    // 4. Live wheel editing of a SELECTED annotation (EVEN when active_tool is None!) + 400ms Undo coalescing!
+    st.select_tool(AnnotationToolKind::Geometry);
+    st.tool_style.stroke_width = 3.0;
+    st.handle_mouse_down(PhysicalPoint::new(200, 200), KeyMods::default());
+    st.handle_mouse_move(PhysicalPoint::new(360, 320), KeyMods::default());
+    st.handle_mouse_up(PhysicalPoint::new(360, 320), KeyMods::default());
+    let geo_id = st.scene.selected_id.expect("Drawn geometry must be selected");
+    // Deselect active drawing tool so active_tool == None while annotation remains selected!
+    st.tool_style.active_tool = None;
+    // Scroll 3 rapid ticks within 400ms -> should live-resize stroke AND coalesce into 1 Undo step!
+    assert!(st.handle_mouse_wheel(1, KeyMods::default()));
+    assert!(st.handle_mouse_wheel(1, KeyMods::default()));
+    assert!(st.handle_mouse_wheel(1, KeyMods::default()));
+    let resized_w = match &st.scene.items.iter().find(|i| i.id == geo_id).unwrap().kind {
+        AnnotationKind::Geometry(g) => g.stroke_width,
+        _ => unreachable!(),
+    };
+    assert!(resized_w > 3.0, "Live wheel must resize selected annotation stroke");
+    // ONE single Undo restores original 3.0 stroke width!
+    assert!(st.scene.undo());
+    let undone_w = match &st.scene.items.iter().find(|i| i.id == geo_id).unwrap().kind {
+        AnnotationKind::Geometry(g) => g.stroke_width,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        undone_w, 3.0,
+        "3 rapid wheel ticks within 400ms must coalesce into ONE single Undo step!"
+    );
+
+    // 5. Alt+Wheel loupe zoom when no active tool & no selected annotation
+    st.scene.selected_id = None;
+    st.tool_style.active_tool = None;
+    st.alt_held = true;
+    let lz0 = st.config.screenshot.magnifier.zoom_factor;
+    assert!(st.handle_mouse_wheel(1, KeyMods::default()));
+    assert!(st.config.screenshot.magnifier.zoom_factor > lz0);
+    st.alt_held = false;
+
+    // 6. Transient WheelHudState lifecycle (fade-in -> hold -> fade-out -> expired -> 0% idle GPU!)
+    let mut hud = WheelHudState::new(
+        "线宽",
+        "6 px".into(),
+        0.35,
+        RgbaColor::rgb(239, 68, 68),
+        false,
+    );
+    let t0 = Instant::now();
+    hud.updated_at = t0;
+    let (a_in, y_in) = hud.sample(t0 + Duration::from_millis(20)).unwrap();
+    assert!(a_in > 0.0 && a_in < 1.0 && y_in > 0.0);
+    let (a_hold, y_hold) = hud.sample(t0 + Duration::from_millis(400)).unwrap();
+    assert!((a_hold - 1.0).abs() < 1e-4 && y_hold.abs() < 1e-4);
+    let (a_out, _) = hud.sample(t0 + Duration::from_millis(1080)).unwrap();
+    assert!(a_out > 0.0 && a_out < 1.0);
+    assert!(hud.sample(t0 + Duration::from_millis(1250)).is_none());
+
+    st.wheel_hud = Some(hud);
+    assert!(st.needs_anim_tick(t0 + Duration::from_millis(400)));
+    assert!(st.step_animations(t0 + Duration::from_millis(1300)));
+    assert!(st.wheel_hud.is_none());
+    assert!(
+        !st.needs_anim_tick(t0 + Duration::from_millis(1300)),
+        "After HUD expires and springs settle, needs_anim_tick MUST be false (0% idle GPU!)"
+    );
+}
+
+// ============================================================================
+// 15. Space+Drag Move-in-Flight, Alt+Drag Center-Scale & Proximity Auto-Dodge
+// ============================================================================
+
+#[test]
+fn space_drag_move_in_flight_alt_center_scale_and_proximity_auto_dodge() {
+    let mon = make_test_primary_monitor();
+    let desktop = VirtualDesktop::from_monitors(vec![mon]);
+    let mut st = OverlayState::new(AppConfig::default(), desktop.clone(), None, None);
+
+    // 1. Space+Drag move-in-flight while CreatingRect
+    st.handle_mouse_down(PhysicalPoint::new(200, 200), KeyMods::default());
+    st.handle_mouse_move(PhysicalPoint::new(400, 350), KeyMods::default());
+    assert_eq!(st.selection_rect(), PhysicalRect::new(200, 200, 200, 150));
+    // Hold Space and drag by (+50, +40) -> selection translates keeping exact 200x150 size!
+    st.space_held = true;
+    st.handle_mouse_move(PhysicalPoint::new(450, 390), KeyMods::default());
+    assert_eq!(st.selection_rect(), PhysicalRect::new(250, 240, 200, 150));
+    // Release Space and continue dragging by (+30, +20) -> zero jump!
+    st.space_held = false;
+    st.handle_mouse_move(PhysicalPoint::new(480, 410), KeyMods::default());
+    assert_eq!(st.selection_rect(), PhysicalRect::new(250, 240, 230, 170));
+    st.handle_mouse_up(PhysicalPoint::new(480, 410), KeyMods::default());
+    assert_eq!(st.selection_rect(), PhysicalRect::new(250, 240, 230, 170));
+
+    // 2. Alt+Drag center-scale resizing on BottomRight handle
+    let sel0 = st.selection_rect();
+    let center0 = sel0.center();
+    let alt = KeyMods {
+        ctrl: false,
+        shift: false,
+        alt: true,
+    };
+    st.handle_mouse_down(PhysicalPoint::new(sel0.right(), sel0.bottom()), alt);
+    st.handle_mouse_move(
+        PhysicalPoint::new(sel0.right() + 20, sel0.bottom() + 10),
+        alt,
+    );
+    st.handle_mouse_up(
+        PhysicalPoint::new(sel0.right() + 20, sel0.bottom() + 10),
+        alt,
+    );
+    let sel1 = st.selection_rect();
+    assert_eq!(sel1.width, sel0.width + 40);
+    assert_eq!(sel1.height, sel0.height + 20);
+    assert!((sel1.center().x - center0.x).abs() <= 1);
+    assert!((sel1.center().y - center0.y).abs() <= 1);
+
+    // 3. Proximity Auto-Dodge when fullscreen selection docks toolbar INSIDE selection!
+    let full_sel = CaptureRegion::from_rect(PhysicalRect::new(0, 0, 1920, 1080));
+    let mut fs = OverlayState::new(AppConfig::default(), desktop, Some(full_sel), None);
+    assert!(
+        fs.toolbar_layout.docked_inside_selection,
+        "Fullscreen selection must dock toolbar inside bottom-right with proximity auto-dodge!"
+    );
+    fs.select_tool(AnnotationToolKind::Pencil);
+    // Start drawing outside toolbar, then drag right through toolbar area
+    let bar_center = fs.toolbar_layout.primary_bar.center();
+    fs.handle_mouse_down(PhysicalPoint::new(100, 100), KeyMods::default());
+    fs.handle_mouse_move(bar_center, KeyMods::default());
+    assert!(
+        (fs.target_toolbar_dodge_alpha() - 0.18).abs() < 1e-3,
+        "Dragging near inside-docked toolbar must target 18% dodge opacity!"
+    );
+    // Advance spring animation until toolbar_dodge_alpha drops below 0.55 (auto-dodge pass-through!)
+    let mut now = Instant::now();
+    for _ in 0..40 {
+        now += Duration::from_millis(16);
+        fs.step_animations(now);
+    }
+    assert!(
+        fs.toolbar_dodge_alpha < 0.25 && fs.is_toolbar_dodging(),
+        "Toolbar dodge alpha must smoothly converge to ~0.18 (got {})",
+        fs.toolbar_dodge_alpha
+    );
+    // Clicking right over the dodged toolbar passes through to draw instead of activating a toolbar button!
+    fs.handle_mouse_up(bar_center, KeyMods::default());
+    let count_before = fs.scene.items.len();
+    fs.handle_mouse_down(bar_center, KeyMods::default());
+    fs.handle_mouse_move(bar_center.offset(30, 10), KeyMods::default());
+    fs.handle_mouse_up(bar_center.offset(30, 10), KeyMods::default());
+    assert!(
+        fs.scene.items.len() > count_before,
+        "Drawing while toolbar is dodging must pass cleanly underneath!"
+    );
+}
+
+// ============================================================================
+// 16. Five-Monitor Per-Monitor Dirty Bitmask & Zero Idle GPU Invariant
+// ============================================================================
+
+#[test]
+fn dirty_monitor_bitmask_five_monitors_and_zero_idle_redraws() {
+    let bounds = vec![
+        PhysicalRect::new(-1920, 0, 1920, 1080),
+        PhysicalRect::new(0, 0, 3840, 2160),
+        PhysicalRect::new(3840, 0, 2560, 1440),
+        PhysicalRect::new(0, -1440, 2560, 1440),
+        PhysicalRect::new(2560, -1080, 1920, 1080),
+    ];
+    let mut tracker = DirtyMonitorTracker::new();
+    // At rest: 0 dirty monitors!
+    assert!(!tracker.is_any_dirty());
+    assert_eq!(tracker.dirty_count(), 0);
+
+    // Cursor move solely on monitor #2 (4K primary -> right QHD monitor #2)
+    tracker.mark_point(&bounds, PhysicalPoint::new(4100, 500));
+    assert_eq!(tracker.dirty_count(), 1);
+    assert!(tracker.is_dirty(2));
+    assert!(!tracker.is_dirty(0));
+    assert!(!tracker.is_dirty(1));
+    assert!(!tracker.is_dirty(3));
+    assert!(!tracker.is_dirty(4));
+
+    let mask = tracker.take_mask();
+    assert_eq!(mask, 1u32 << 2);
+    assert!(!tracker.is_any_dirty());
+
+    // Selection spanning negative left monitor #0 and primary monitor #1
+    tracker.mark_rect(&bounds, PhysicalRect::new(-300, 200, 800, 400));
+    assert_eq!(tracker.dirty_count(), 2);
+    assert!(tracker.is_dirty(0));
+    assert!(tracker.is_dirty(1));
+    assert!(!tracker.is_dirty(2));
+
+    tracker.clear();
+    tracker.mark_all(bounds.len());
+    assert_eq!(tracker.dirty_count(), 5);
+    assert_eq!(tracker.take_mask(), 0b11111);
+}
+
+// ============================================================================
+// 17. Async OverlayHost QR / UIA Non-Blocking Push & Inline Text Caret/Selection/IME
+// ============================================================================
+
+#[derive(Default)]
+struct AsyncMockHost {
+    async_qr_requests: Vec<u64>,
+    pending_qr_result: Option<(u64, Vec<BarcodeResult>)>,
+    pending_uia: Option<Vec<PhysicalRect>>,
+}
+
+impl OverlayHost for AsyncMockHost {
+    fn request_async_barcodes(&mut self, seq: u64, _crop: RgbaFrame, _notify_hwnd: isize) -> bool {
+        self.async_qr_requests.push(seq);
+        true
+    }
+    fn poll_async_barcodes(&mut self) -> Option<(u64, Vec<BarcodeResult>)> {
+        self.pending_qr_result.take()
+    }
+    fn poll_async_uia(
+        &mut self,
+        _pt: PhysicalPoint,
+        _mode: UiDetectionMode,
+    ) -> Option<Vec<PhysicalRect>> {
+        self.pending_uia.take()
+    }
+}
+
+#[test]
+fn async_overlay_host_barcodes_uia_and_inline_text_caret_selection_ime() {
+    let mon = make_test_primary_monitor();
+    let desktop = VirtualDesktop::from_monitors(vec![mon.clone()]);
+    let frame = BgraFrame::new_solid(1920, 1080, RgbaColor::rgb(240, 242, 248));
+    let mut frames = vec![(mon, frame)];
+    let mut host = AsyncMockHost::default();
+
+    let mut cfg = AppConfig::default();
+    cfg.screenshot.qr_detect_mode = QrDetectMode::Auto;
+    let mut st = OverlayState::new(cfg, desktop, None, None);
+    // Simulate active native HWND so OverlayState uses non-blocking request_async_barcodes!
+    st.notify_hwnd = 0x1234;
+
+    // 1. Async UIA delivery & hover spring convergence
+    let uia_r = PhysicalRect::new(100, 120, 420, 300);
+    assert!(st.apply_async_uia(vec![uia_r]));
+    assert_eq!(st.hover_rect, Some(uia_r));
+    assert!(st.visual_hover_rect.is_some());
+    // Move to a second UIA rect -> smooth spring animates and converges to idle!
+    let uia_r2 = PhysicalRect::new(300, 200, 500, 360);
+    assert!(st.apply_async_uia(vec![uia_r2]));
+    let mut now = Instant::now();
+    assert!(st.needs_anim_tick(now));
+    for _ in 0..80 {
+        now += Duration::from_millis(16);
+        st.step_animations(now);
+    }
+    assert!(
+        !st.needs_anim_tick(now),
+        "Hover spring must settle completely so idle GPU drops to 0%!"
+    );
+
+    // 2. WM_LBUTTONUP triggers non-blocking request_async_barcodes instead of sync stall!
+    st.handle_mouse_down_with_host(
+        PhysicalPoint::new(150, 150),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        false,
+        false,
+    );
+    st.handle_mouse_move_with_host(
+        PhysicalPoint::new(650, 550),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    st.handle_mouse_up_with_host(
+        PhysicalPoint::new(650, 550),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert_eq!(host.async_qr_requests.len(), 1);
+    let seq = host.async_qr_requests[0];
+    // Stale sequence result must be ignored!
+    assert!(!st.apply_async_barcodes(seq - 1, vec![]));
+    // Matching sequence populates QR banner!
+    assert!(st.apply_async_barcodes(
+        seq,
+        vec![BarcodeResult {
+            format: BarcodeFormat::QrCode,
+            payload: "https://swiftpin.app".into(),
+            is_url: true,
+            bounds: RectF::new(10.0, 10.0, 80.0, 80.0),
+        }]
+    ));
+    assert!(st.qr_banner_visible);
+    assert_eq!(st.detected_barcodes.len(), 1);
+
+    // 3. Full UTF-16 inline text caret, Shift+Arrows selection, Home/End/Delete, Ctrl+A & IME string
+    st.select_tool(AnnotationToolKind::Text);
+    st.handle_mouse_down(PhysicalPoint::new(240, 240), KeyMods::default());
+    let tid = st.editing_text_id.expect("Clicking with Text tool must start inline edit");
+    for ch in "Hello世界".chars() {
+        st.handle_char(ch);
+    }
+    assert_eq!(st.text_cursor_utf16, 7);
+    // Left arrow twice -> before "世界"
+    st.handle_key_down(0x25 /* VK_LEFT */, KeyMods::default(), &frames, false);
+    st.handle_key_down(0x25 /* VK_LEFT */, KeyMods::default(), &frames, false);
+    assert_eq!(st.text_cursor_utf16, 5);
+    // Insert '!' between Hello and 世界
+    st.handle_char('!');
+    // Shift+Left selects '!', replace with ' '
+    let shift = KeyMods {
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
+    st.handle_key_down(0x25 /* VK_LEFT */, shift, &frames, false);
+    assert_eq!(st.text_anchor_utf16, Some(6));
+    assert_eq!(st.text_cursor_utf16, 5);
+    st.handle_char(' ');
+    // Home + Delete removes 'H'
+    st.handle_key_down(0x24 /* VK_HOME */, KeyMods::default(), &frames, false);
+    st.handle_key_down(0x2E /* VK_DELETE */, KeyMods::default(), &frames, false);
+    let txt = match &st.scene.items.iter().find(|i| i.id == tid).unwrap().kind {
+        AnnotationKind::Text(t) => t.text.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(txt, "ello 世界");
+    // Ctrl+A + Backspace (`WM_CHAR('\x08')`) clears cleanly without double-deleting on `WM_KEYDOWN(VK_BACK)`
+    let ctrl = KeyMods {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    st.handle_key_down(b'A' as u16, ctrl, &frames, false);
+    assert!(!st.handle_key_down(0x08 /* VK_BACK */, KeyMods::default(), &frames, false));
+    assert!(st.handle_char('\x08'));
+    let txt_empty = match &st.scene.items.iter().find(|i| i.id == tid).unwrap().kind {
+        AnnotationKind::Text(t) => t.text.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(txt_empty, "");
+}
+
+// ============================================================================
+// 18. Pure GPU Math, 3-Stage Ink Smoothing, Loupe Hysteresis & Liquid Glass Toolbar
+// ============================================================================
+
+#[test]
+fn gpu_annot_math_ink_smoothing_loupe_hysteresis_and_liquid_glass_toolbar() {
+    // 1. 3-stage ink smoothing (EMA + Catmull-Rom + RDP simplification)
+    let smoothed = smooth_ink_ema(PointF::new(10.0, 10.0), PointF::new(20.0, 30.0));
+    assert!((smoothed.x - 16.5).abs() < 1e-4 && (smoothed.y - 23.0).abs() < 1e-4);
+
+    let curve_pts = vec![
+        PointF::new(0.0, 0.0),
+        PointF::new(10.0, 20.0),
+        PointF::new(30.0, 25.0),
+        PointF::new(50.0, 5.0),
+    ];
+    let cubics = catmull_rom_to_cubic_beziers(&curve_pts);
+    assert_eq!(cubics.len(), 3);
+    assert_eq!(cubics.last().unwrap().2, *curve_pts.last().unwrap());
+
+    // 40 collinear points + 1 sharp corner -> RDP simplifies cleanly while preserving endpoints & corner
+    let mut dense = Vec::new();
+    for i in 0..=20 {
+        dense.push(PointF::new(i as f32 * 5.0, 0.0));
+    }
+    for i in 1..=20 {
+        dense.push(PointF::new(100.0, i as f32 * 5.0));
+    }
+    let simp = rdp_simplify(&dense, 0.75);
+    assert_eq!(simp.len(), 3, "RDP should reduce L-shape to exact 3 corner points");
+    assert_eq!(simp[1], PointF::new(100.0, 0.0));
+
+    // 2. Proportional swept-chevron arrow metrics, tapered arrow polygon, wavy line, SmartErase ROI
+    let m4 = arrow_head_metrics(4.0);
+    let m16 = arrow_head_metrics(16.0);
+    assert!(m16.head_len > m4.head_len && m4.shaft_stop < m4.head_len);
+    let poly = build_tapered_arrow_polygon(
+        PointF::new(10.0, 10.0),
+        PointF::new(210.0, 10.0),
+        Some(PointF::new(110.0, -40.0)),
+        6.0,
+    );
+    assert!(poly.len() >= 10);
+    let wavy = build_wavy_points(&[PointF::new(0.0, 0.0), PointF::new(120.0, 0.0)], 4.0);
+    assert!(wavy.len() > 10);
+    let roi = compute_smart_erase_roi(
+        &MosaicRegion::Rect {
+            bounds: RectF::new(100.0, 80.0, 60.0, 40.0),
+            corner_radius: 0.0,
+            rotation_deg: 0.0,
+        },
+        1920,
+        1080,
+        24,
+    )
+    .unwrap();
+    assert_eq!(roi, PhysicalRect::new(76, 56, 108, 88));
+
+    // 3. Magnifier loupe 12 DIP hysteresis quadrant flip (zero jitter near screen edge!)
+    let mut quad = LoupeQuadrant::default();
+    let (x1, _y1) = compute_loupe_position_hysteresis(
+        &mut quad, 1700.0, 400.0, 210.0, 260.0, 1920.0, 1080.0, 1.0, &[],
+    );
+    assert_eq!(quad.x_sign, -1, "Near right edge must flip left");
+    assert!(x1 + 210.0 <= 1920.0);
+    // Tiny 4px move back inside boundary (< 12 DIP hysteresis deadband) MUST NOT flip back!
+    let _ = compute_loupe_position_hysteresis(
+        &mut quad, 1682.0, 400.0, 210.0, 260.0, 1920.0, 1080.0, 1.0, &[],
+    );
+    assert_eq!(quad.x_sign, -1, "Hysteresis deadband prevents flicker!");
+
+    // 4. Liquid Glass 4-zone Toolbar & Anchored Style Sub-Toolbar geometry
+    assert_eq!(CURATED_COMMON_PALETTE.len(), 9);
+    assert_eq!(CURATED_HIGHLIGHTER_PALETTE.len(), 6);
+    let mon = make_test_primary_monitor();
+    let desktop = VirtualDesktop::from_monitors(vec![mon]);
+    let sel = CaptureRegion::from_rect(PhysicalRect::new(200, 180, 720, 420));
+    let mut st = OverlayState::new(AppConfig::default(), desktop, Some(sel), None);
+    st.select_tool(AnnotationToolKind::Geometry);
+    assert_eq!(st.toolbar_layout.primary_dividers.len(), 3);
+    assert!(st.toolbar_layout.style_popover.is_some());
+    assert!(st.toolbar_layout.popover_caret_x.is_some());
+    // Must contain 4 proportional thickness dots (SetSizeTier), numeric readout pill, and segmented mode buttons!
+    assert_eq!(
+        st.toolbar_layout
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.command, ToolbarCommand::SetSizeTier(_)))
+            .count(),
+        4
+    );
+    assert!(st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .any(|b| b.command == ToolbarCommand::SetGeometryEllipse(true)));
+    assert!(st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .any(|b| b.command == ToolbarCommand::SetGeometryFilled(true)));
+    assert!(st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .any(|b| b.command == ToolbarCommand::PrimaryParamPill));
 }

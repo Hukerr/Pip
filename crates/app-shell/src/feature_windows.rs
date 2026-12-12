@@ -23,19 +23,18 @@
 use crate::clipboard::{
     decode_image_bytes_to_rgba, decode_image_file_to_rgba, write_image_to_clipboard,
 };
-use crate::settings_ui::translation_lang_label_zh;
 use crate::ui_contract::{
     CustomCaptureDialogResult, CustomCaptureSpec, FeatureWindowError, ModernSaveChoice,
-    OcrWindowOutcome, PlaybackExportOutcome, StitchCaptureCallback, StitchWindowOutcome,
-    TranslationWindowOutcome,
+    OcrAsyncSource, OcrWindowOutcome, PlaybackExportOutcome, StitchCaptureCallback,
+    StitchWindowOutcome, TranslateAsyncSource, TranslationWindowOutcome,
 };
 use core_types::command::{ExportFormat, ExportOptions, ExportResize, ShotAction};
 use core_types::config::{ClipboardImageFileMode, CustomCapturePreset, DialogStyle, ThemeMode};
 use core_types::ocr::{
-    DocumentBlock, FormulaCopyFormat, FormulaItem, LatexDelimiter, OcrBackend, OcrLayoutMode,
-    OcrResult, PunctuationMode, SUPPORTED_TRANSLATION_LANGUAGES, StructuredDocument, TableAlign,
-    TableBorderMode, TableCell, TableDocument, TranslateBackend, TranslationMode,
-    TranslationRegion, TranslationRequest, TranslationResult, VerticalOrder,
+    DocumentBlock, FormulaCopyFormat, FormulaItem, LatexDelimiter, OcrLayoutMode, OcrResult,
+    PunctuationMode, StructuredDocument, TableAlign, TableBorderMode, TableCell, TableDocument,
+    TranslateBackend, TranslationMode, TranslationRegion, TranslationRequest, TranslationResult,
+    VerticalOrder,
 };
 use core_types::recording::{
     AudioMixConfig, KeyOverlayStyle, MouseOverlayStyle, PlaybackSpeed, ProgressOverlayKind,
@@ -49,10 +48,9 @@ use core_types::{
     AnnotationScene, AppConfig, PhysicalPoint, PhysicalRect, PointF, RectF, RgbaColor, RgbaFrame,
 };
 use ocr_barcode::{
-    ConfigurableTranslateBackend, WinRtOcrEngine, WinRtTtsBackend,
-    convert_latex_formula_with_options, detect_language, export_document_docx_bytes,
-    export_formula_docx_bytes, export_table_xlsx_bytes, render_translated_image_overlay,
-    resolve_effective_target_lang,
+    WinRtTtsBackend, convert_latex_formula_with_options, detect_language,
+    export_document_docx_bytes, export_formula_docx_bytes, export_table_xlsx_bytes,
+    render_translated_image_overlay, resolve_effective_target_lang,
 };
 use pin_manager::render_formula_bgra;
 use render_canvas::{export_image_bytes, render_stitch_canvas};
@@ -124,9 +122,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_APP_TTS_DONE: u32 = WM_APP + 21;
 
-const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
-const EM_SCROLLCARET: u32 = 0x00B7;
 const TBM_GETPOS: u32 = 0x0400; // WM_USER
 
 /// Official PixPin delay presets in seconds (`0 / 0.5 / 1 / 3 / 5 / 10 / 30 / 60`).
@@ -385,386 +381,35 @@ fn spawn_background_tts(
     true
 }
 
-/// Lazily opens the native Win32 OCR Result Window and destroys all HWNDs/GDI handles on close.
+/// Opens the `< 12 ms` WinDeck Liquid Glass Direct2D 1.1 Async OCR Window immediately with
+/// the GPU-uploaded screenshot and animated shimmer skeleton while WinRT OCR + fast QR scan run
+/// off the UI thread.
+pub fn open_ocr_window_async(
+    source: OcrAsyncSource<'_>,
+    config: &AppConfig,
+) -> Result<OcrWindowOutcome, FeatureWindowError> {
+    glass_windows::open_ocr_window_async_impl(source, config)
+}
+
+/// Backward-compatible OCR window entry point delegating cleanly to [`open_ocr_window_async`]
+/// using the already-computed `ocr` result (zero redundant OCR work!).
 pub fn open_ocr_window(
     frame: &RgbaFrame,
     ocr: &OcrResult,
     config: &AppConfig,
 ) -> Result<OcrWindowOutcome, FeatureWindowError> {
-    let mut state = OcrWindowState::new(ocr.clone(), config);
-    let dark = config.appearance.theme_mode == ThemeMode::Dark;
+    let source = OcrAsyncSource::new(frame.clone()).with_cached_ocr(Some(ocr.clone()));
+    open_ocr_window_async(source, config)
+}
 
-    struct OcrHost<'a> {
-        frame: &'a RgbaFrame,
-        state: &'a mut OcrWindowState,
-        tts_busy: Arc<AtomicBool>,
-        edit_hwnd: HWND,
-        lang_cb: HWND,
-        layout_cb: HWND,
-        punct_cb: HWND,
-        vert_cb: HWND,
-        rm_space_chk: HWND,
-        copy_close_chk: HWND,
-        copy_sel_close_chk: HWND,
-        copy_on_close_chk: HWND,
-        status_hwnd: HWND,
-    }
-
-    let mut host = OcrHost {
-        frame,
-        state: &mut state,
-        tts_busy: Arc::new(AtomicBool::new(false)),
-        edit_hwnd: HWND::default(),
-        lang_cb: HWND::default(),
-        layout_cb: HWND::default(),
-        punct_cb: HWND::default(),
-        vert_cb: HWND::default(),
-        rm_space_chk: HWND::default(),
-        copy_close_chk: HWND::default(),
-        copy_sel_close_chk: HWND::default(),
-        copy_on_close_chk: HWND::default(),
-        status_hwnd: HWND::default(),
-    };
-
-    run_modal_window(
-        "SwiftPin_OcrWindow_v1",
-        "SwiftPin 瞬贴 — 文字识别 (OCR)",
-        1020,
-        660,
-        dark,
-        &config.appearance.theme_font,
-        &mut host,
-        |hwnd, ui, h| {
-            let lang_labels: Vec<&str> = OCR_WINDOW_LANGUAGES.iter().map(|(_, l)| *l).collect();
-            let lang_idx = OCR_WINDOW_LANGUAGES
-                .iter()
-                .position(|(code, _)| code.eq_ignore_ascii_case(&h.state.language_tag))
-                .unwrap_or(0);
-            h.lang_cb = ui.combo(hwnd, 12, 12, 132, 112, &lang_labels, lang_idx);
-            h.layout_cb = ui.combo(
-                hwnd,
-                150,
-                12,
-                104,
-                101,
-                &["智能分段", "合并换行", "保留换行"],
-                match h.state.layout {
-                    OcrLayoutMode::SmartParagraph => 0,
-                    OcrLayoutMode::MergeLines => 1,
-                    OcrLayoutMode::PreserveLines => 2,
-                },
-            );
-            h.punct_cb = ui.combo(
-                hwnd,
-                260,
-                12,
-                136,
-                102,
-                &["标点：保持原样", "标点：英文半角", "标点：中文全角"],
-                match h.state.punctuation {
-                    PunctuationMode::KeepOriginal => 0,
-                    PunctuationMode::HalfWidthAscii => 1,
-                    PunctuationMode::FullWidthCjk => 2,
-                },
-            );
-            h.vert_cb = ui.combo(
-                hwnd,
-                402,
-                12,
-                128,
-                103,
-                &["竖排：从右到左", "竖排：从左到右"],
-                usize::from(h.state.vertical_order == VerticalOrder::LeftToRight),
-            );
-            h.rm_space_chk = ui.checkbox(hwnd, 538, 14, 82, 104, "去空格", h.state.remove_spaces);
-            let _ = ui.button(hwnd, 626, 10, 96, 26, 105, "朗读 (TTS)", false);
-            let _ = ui.button(hwnd, 728, 10, 120, 26, 106, "导出语音 (WAV)", false);
-            let _ = ui.button(hwnd, 854, 10, 138, 26, 107, "显示 / 隐藏原图", false);
-
-            h.edit_hwnd = ui.multiline_edit(hwnd, 492, 48, 500, 484, 108, &h.state.text, false, false);
-            h.copy_close_chk = ui.checkbox(hwnd, 12, 542, 132, 109, "复制全文后关闭", h.state.copy_all_closes);
-            h.copy_sel_close_chk = ui.checkbox(hwnd, 150, 542, 132, 113, "复制选中后关闭", h.state.copy_selected_closes);
-            h.copy_on_close_chk = ui.checkbox(hwnd, 288, 542, 132, 114, "关闭窗口时复制", h.state.copy_on_close);
-            h.status_hwnd = ui.static_lbl(
-                hwnd,
-                12,
-                574,
-                540,
-                24,
-                "点击左侧原图文字可高亮并同步选中右侧文本；按 Ctrl+L 切换段落布局。",
-                false,
-            );
-            let _ = ui.button(hwnd, 566, 566, 118, 32, 115, "复制选中", false);
-            let _ = ui.button(hwnd, 692, 566, 144, 32, 110, "复制全文", true);
-            let _ = ui.button(hwnd, 844, 566, 148, 32, 111, "关闭", false);
-        },
-        |hwnd, dpi, msg, wparam, lparam, h| match msg {
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                unsafe {
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    if h.state.show_original_image {
-                        let rect = scaled_rect(12, 48, 480, 532, dpi);
-                        paint_rgba_preview(hdc, h.frame, rect, 1.0);
-                        // Paint clickable OCR word outlines + bright blue selected highlight box!
-                        let avail_w = (rect.right - rect.left).max(1);
-                        let avail_h = (rect.bottom - rect.top).max(1);
-                        let (src_x, src_y, src_w, src_h, dx_rel, dy_rel, dst_w, dst_h) =
-                            compute_preview_src_dst_rects(h.frame.width, h.frame.height, avail_w, avail_h, 1.0);
-                        let sx = dst_w as f32 / (src_w.max(1) as f32);
-                        let sy = dst_h as f32 / (src_h.max(1) as f32);
-                        let base_x = rect.left + dx_rel;
-                        let base_y = rect.top + dy_rel;
-                        let old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-                        let subtle_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00B8A070));
-                        let active_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00F78504)); // RGB(4, 133, 247)
-                        for (idx, box_item) in h.state.highlight_boxes.iter().enumerate() {
-                            let is_sel = h.state.selected_box_idx == Some(idx);
-                            let old_p = SelectObject(
-                                hdc,
-                                HGDIOBJ(if is_sel { active_pen.0 } else { subtle_pen.0 }),
-                            );
-                            let x1 = base_x + ((box_item.bounds.x - src_x as f32) * sx).round() as i32;
-                            let y1 = base_y + ((box_item.bounds.y - src_y as f32) * sy).round() as i32;
-                            let x2 = base_x + ((box_item.bounds.right() - src_x as f32) * sx).round() as i32;
-                            let y2 = base_y + ((box_item.bounds.bottom() - src_y as f32) * sy).round() as i32;
-                            let _ = Rectangle(hdc, x1, y1, x2.max(x1 + 2), y2.max(y1 + 2));
-                            let _ = SelectObject(hdc, old_p);
-                        }
-                        let _ = SelectObject(hdc, old_brush);
-                        let _ = DeleteObject(HGDIOBJ(subtle_pen.0));
-                        let _ = DeleteObject(HGDIOBJ(active_pen.0));
-                    }
-                    let _ = EndPaint(hwnd, &ps);
-                }
-                Some(LRESULT(0))
-            }
-            WM_LBUTTONDOWN => {
-                if h.state.show_original_image {
-                    let cx = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    let rect = scaled_rect(12, 48, 480, 532, dpi);
-                    if let Some((img_x, img_y)) =
-                        client_to_preview_image_pt(cx, cy, rect, h.frame.width, h.frame.height, 1.0)
-                        && let Some((_, word_txt)) = h.state.hit_test_image_point(img_x, img_y)
-                    {
-                        let cur_edit = get_text(h.edit_hwnd);
-                        if let Some((start, end)) = OcrWindowState::find_utf16_span(&cur_edit, &word_txt) {
-                            unsafe {
-                                let _ = SetFocus(Some(h.edit_hwnd));
-                                SendMessageW(
-                                    h.edit_hwnd,
-                                    EM_SETSEL,
-                                    Some(WPARAM(start)),
-                                    Some(LPARAM(end as isize)),
-                                );
-                                SendMessageW(h.edit_hwnd, EM_SCROLLCARET, None, None);
-                            }
-                        }
-                        set_text(h.status_hwnd, &format!("已定位并选中文本：「{word_txt}」"));
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), Some(&rect), false);
-                        }
-                        return Some(LRESULT(0));
-                    }
-                }
-                None
-            }
-            WM_APP_TTS_DONE => {
-                let ok = wparam.0 != 0;
-                set_text(
-                    h.status_hwnd,
-                    if ok {
-                        "语音朗读完成。"
-                    } else {
-                        "语音朗读失败（未找到可用本地语音包）。"
-                    },
-                );
-                Some(LRESULT(0))
-            }
-            WM_KEYDOWN => {
-                let ctrl_down = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
-                if ctrl_down && wparam.0 == ('L' as usize) {
-                    h.state.cycle_layout();
-                    set_text(h.edit_hwnd, &h.state.text);
-                    let idx = match h.state.layout {
-                        OcrLayoutMode::SmartParagraph => 0,
-                        OcrLayoutMode::MergeLines => 1,
-                        OcrLayoutMode::PreserveLines => 2,
-                    };
-                    unsafe {
-                        SendMessageW(h.layout_cb, CB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
-                    }
-                    let mode_zh = match h.state.layout {
-                        OcrLayoutMode::SmartParagraph => "智能分段",
-                        OcrLayoutMode::MergeLines => "合并换行",
-                        OcrLayoutMode::PreserveLines => "保留换行",
-                    };
-                    set_text(h.status_hwnd, &format!("已切换段落布局：{mode_zh} (Ctrl+L)"));
-                    return Some(LRESULT(0));
-                }
-                None
-            }
-            WM_COMMAND => {
-                let id = (wparam.0 & 0xFFFF) as usize;
-                let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                match (id, notify) {
-                    (112, CBN_SELCHANGE) => {
-                        let sel = unsafe { SendMessageW(h.lang_cb, CB_GETCURSEL, None, None).0 } as usize;
-                        if let Some((code, label)) = OCR_WINDOW_LANGUAGES.get(sel) {
-                            h.state.language_tag = (*code).to_string();
-                            let lang_opt = (*code != "auto").then_some(*code);
-                            match WinRtOcrEngine::new().recognize(h.frame, lang_opt) {
-                                Ok(new_ocr) => {
-                                    h.state.set_ocr_result(new_ocr);
-                                    set_text(h.edit_hwnd, &h.state.text);
-                                    set_text(h.status_hwnd, &format!("已使用「{label}」重新识别完成。"));
-                                    unsafe {
-                                        let _ = InvalidateRect(Some(hwnd), None, true);
-                                    }
-                                }
-                                Err(e) => {
-                                    set_text(h.status_hwnd, &format!("切换识别语言失败（系统可能未安装该语言包）：{e}"));
-                                }
-                            }
-                        }
-                    }
-                    (101, CBN_SELCHANGE) => {
-                        let sel = unsafe { SendMessageW(h.layout_cb, CB_GETCURSEL, None, None).0 };
-                        h.state.layout = match sel {
-                            1 => OcrLayoutMode::MergeLines,
-                            2 => OcrLayoutMode::PreserveLines,
-                            _ => OcrLayoutMode::SmartParagraph,
-                        };
-                        h.state.reformat();
-                        set_text(h.edit_hwnd, &h.state.text);
-                    }
-                    (102, CBN_SELCHANGE) => {
-                        let sel = unsafe { SendMessageW(h.punct_cb, CB_GETCURSEL, None, None).0 };
-                        h.state.punctuation = match sel {
-                            1 => PunctuationMode::HalfWidthAscii,
-                            2 => PunctuationMode::FullWidthCjk,
-                            _ => PunctuationMode::KeepOriginal,
-                        };
-                        h.state.reformat();
-                        set_text(h.edit_hwnd, &h.state.text);
-                    }
-                    (103, CBN_SELCHANGE) => {
-                        let sel = unsafe { SendMessageW(h.vert_cb, CB_GETCURSEL, None, None).0 };
-                        h.state.vertical_order = if sel == 1 {
-                            VerticalOrder::LeftToRight
-                        } else {
-                            VerticalOrder::RightToLeft
-                        };
-                        h.state.reformat();
-                        set_text(h.edit_hwnd, &h.state.text);
-                    }
-                    (104, BN_CLICKED) => {
-                        h.state.remove_spaces = get_checked(h.rm_space_chk);
-                        h.state.reformat();
-                        set_text(h.edit_hwnd, &h.state.text);
-                    }
-                    (105, BN_CLICKED) => {
-                        h.state.text = get_text(h.edit_hwnd);
-                        if spawn_background_tts(
-                            hwnd,
-                            Arc::clone(&h.tts_busy),
-                            h.state.text.clone(),
-                            h.state.language_tag.clone(),
-                        ) {
-                            set_text(h.status_hwnd, "正在后台朗读语音（界面不阻塞，可继续操作）...");
-                        } else {
-                            set_text(h.status_hwnd, "当前正在朗读或文本为空。");
-                        }
-                    }
-                    (106, BN_CLICKED) => {
-                        h.state.text = get_text(h.edit_hwnd);
-                        if let Some(path) =
-                            browse_save_file(hwnd, "WAV 音频文件 (*.wav)\0*.wav\0\0", "wav", "ocr_speech.wav")
-                        {
-                            match h.state.save_tts_wav(&path, &h.state.language_tag.clone()) {
-                                Ok(n) => set_text(h.status_hwnd, &format!("已导出语音文件（{n} 字节）。")),
-                                Err(e) => set_text(h.status_hwnd, &format!("导出 WAV 失败：{e}")),
-                            }
-                        }
-                    }
-                    (107, BN_CLICKED) => {
-                        h.state.show_original_image = !h.state.show_original_image;
-                        let x = if h.state.show_original_image { 492 } else { 12 };
-                        let w = if h.state.show_original_image { 500 } else { 980 };
-                        unsafe {
-                            let _ = SetWindowPos(
-                                h.edit_hwnd,
-                                None,
-                                dip(x, dpi),
-                                dip(48, dpi),
-                                dip(w, dpi),
-                                dip(484, dpi),
-                                SWP_NOZORDER,
-                            );
-                            let _ = InvalidateRect(Some(hwnd), None, true);
-                        }
-                    }
-                    (109, BN_CLICKED) => {
-                        h.state.copy_all_closes = get_checked(h.copy_close_chk);
-                    }
-                    (113, BN_CLICKED) => {
-                        h.state.copy_selected_closes = get_checked(h.copy_sel_close_chk);
-                    }
-                    (114, BN_CLICKED) => {
-                        h.state.copy_on_close = get_checked(h.copy_on_close_chk);
-                    }
-                    (115, BN_CLICKED) => {
-                        let full = get_text(h.edit_hwnd);
-                        let selected = get_selected_edit_text(h.edit_hwnd, &full);
-                        if selected.is_empty() {
-                            set_text(h.status_hwnd, "未选中任何文本，请先在左侧点击文字或在右侧拖选。");
-                        } else {
-                            copy_text_to_clipboard(hwnd, &selected);
-                            h.state.outcome.copied_text = Some(selected);
-                            if h.state.copy_selected_closes {
-                                h.state.outcome.closed_after_copy = true;
-                                unsafe {
-                                    let _ = DestroyWindow(hwnd);
-                                }
-                            } else {
-                                set_text(h.status_hwnd, "已复制选中文本到剪贴板。");
-                            }
-                        }
-                    }
-                    (110, BN_CLICKED) => {
-                        let txt = get_text(h.edit_hwnd);
-                        h.state.text = txt.clone();
-                        copy_text_to_clipboard(hwnd, &txt);
-                        h.state.outcome.copied_text = Some(txt);
-                        if h.state.copy_all_closes {
-                            h.state.outcome.closed_after_copy = true;
-                            unsafe {
-                                let _ = DestroyWindow(hwnd);
-                            }
-                        } else {
-                            set_text(h.status_hwnd, "已复制识别全文到剪贴板。");
-                        }
-                    }
-                    (111, BN_CLICKED) => {
-                        if h.state.copy_on_close {
-                            let txt = get_text(h.edit_hwnd);
-                            copy_text_to_clipboard(hwnd, &txt);
-                            h.state.outcome.copied_text = Some(txt);
-                        }
-                        unsafe {
-                            let _ = DestroyWindow(hwnd);
-                        }
-                    }
-                    _ => {}
-                }
-                Some(LRESULT(0))
-            }
-            _ => None,
-        },
-    )?;
-
-    Ok(state.outcome)
+/// Renders a realistic 150% HiDPI (`1590 × 1020 px`) offline PNG preview of the WinDeck Liquid
+/// Glass OCR Window (`--preview-ocr`). Drops every COM/WIC/D2D handle strictly before returning.
+pub fn render_ocr_preview_png(
+    config: &AppConfig,
+    out_path: &Path,
+    dark_override: Option<bool>,
+) -> Result<(), FeatureWindowError> {
+    glass_windows::render_ocr_preview_png_impl(config, out_path, dark_override)
 }
 
 // ============================================================================
@@ -973,297 +618,36 @@ impl TranslationWindowState {
     }
 }
 
-/// Lazily opens the AI Translation Window (`图片到文本` / `图片到图片` + `原图译图对照`).
+/// Opens the `< 12 ms` WinDeck Liquid Glass Direct2D 1.1 Async AI Translation Window
+/// (`图译图 (原位覆盖)` | `图译文 (对照)` | `原图译图 (双屏)` + `Space` hold-to-peek original).
+pub fn open_translation_window_async(
+    source: TranslateAsyncSource<'_>,
+    config: &AppConfig,
+) -> Result<TranslationWindowOutcome, FeatureWindowError> {
+    glass_windows::open_translation_window_async_impl(source, config)
+}
+
+/// Backward-compatible AI Translation window entry point delegating cleanly to
+/// [`open_translation_window_async`].
 pub fn open_translation_window(
     frame: &RgbaFrame,
     initial: Option<TranslationResult>,
     config: &AppConfig,
 ) -> Result<TranslationWindowOutcome, FeatureWindowError> {
-    let mut state = TranslationWindowState::new(frame, initial.as_ref(), config);
-    let dark = config.appearance.theme_mode == ThemeMode::Dark;
-    let provider = config.system.translation.provider.clone();
-    let proxy = config.system.proxy.clone();
+    let source = TranslateAsyncSource::new(frame.clone(), config.system.proxy.clone())
+        .with_initial_result(initial);
+    open_translation_window_async(source, config)
+}
 
-    struct TrHost<'a> {
-        frame: &'a RgbaFrame,
-        state: &'a mut TranslationWindowState,
-        provider: core_types::ocr::TranslationProviderConfig,
-        proxy: core_types::config::ProxyConfig,
-        tts_busy: Arc<AtomicBool>,
-        mode_cb: HWND,
-        lang_cb: HWND,
-        fb_cb: HWND,
-        sync_chk: HWND,
-        src_edit: HWND,
-        dst_edit: HWND,
-        status_lbl: HWND,
-    }
-
-    fn run_tr_retranslate(hwnd: HWND, h: &mut TrHost<'_>) {
-        let edited = get_text(h.src_edit);
-        let backend = ConfigurableTranslateBackend::new(h.provider.clone()).with_proxy(h.proxy.clone());
-        let mode_tag = if h.state.mode == TranslationMode::ImageToImage {
-            "图片到图片"
-        } else {
-            "图片到文本"
-        };
-        match h.state.retranslate_for_mode(h.frame, &edited, &backend) {
-            Ok(res) => {
-                set_text(h.src_edit, &res.source_text);
-                set_text(h.dst_edit, &res.translated_text);
-                set_text(
-                    h.status_lbl,
-                    &format!(
-                        "{mode_tag}翻译完成（{} → {}）",
-                        res.detected_source_lang,
-                        translation_lang_label_zh(&res.effective_target_lang)
-                    ),
-                );
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, true);
-                }
-            }
-            Err(e) => set_text(h.status_lbl, &format!("翻译出错：{e}")),
-        }
-    }
-
-    let mut host = TrHost {
-        frame,
-        state: &mut state,
-        provider,
-        proxy,
-        tts_busy: Arc::new(AtomicBool::new(false)),
-        mode_cb: HWND::default(),
-        lang_cb: HWND::default(),
-        fb_cb: HWND::default(),
-        sync_chk: HWND::default(),
-        src_edit: HWND::default(),
-        dst_edit: HWND::default(),
-        status_lbl: HWND::default(),
-    };
-
-    run_modal_window(
-        "SwiftPin_TranslateWindow_v1",
-        "SwiftPin 瞬贴 — AI 翻译",
-        1000,
-        660,
-        dark,
-        &config.appearance.theme_font,
-        &mut host,
-        |hwnd, ui, h| {
-            let lang_labels: Vec<&str> = SUPPORTED_TRANSLATION_LANGUAGES
-                .iter()
-                .map(|(code, _)| translation_lang_label_zh(code))
-                .collect();
-            let target_idx = SUPPORTED_TRANSLATION_LANGUAGES
-                .iter()
-                .position(|(c, _)| *c == h.state.target_lang)
-                .unwrap_or(0);
-            let fb_idx = SUPPORTED_TRANSLATION_LANGUAGES
-                .iter()
-                .position(|(c, _)| *c == h.state.fallback_lang)
-                .unwrap_or(3);
-
-            h.mode_cb = ui.combo(
-                hwnd,
-                12,
-                12,
-                130,
-                201,
-                &["图片到文本", "图片到图片"],
-                usize::from(h.state.mode == TranslationMode::ImageToImage),
-            );
-            let _ = ui.static_lbl(hwnd, 150, 16, 68, 20, "目标语言：", false);
-            h.lang_cb = ui.combo(hwnd, 218, 12, 132, 202, &lang_labels, target_idx);
-            let _ = ui.static_lbl(hwnd, 358, 16, 68, 20, "备用语言：", false);
-            h.fb_cb = ui.combo(hwnd, 426, 12, 132, 203, &lang_labels, fb_idx);
-            h.sync_chk = ui.checkbox(hwnd, 566, 14, 124, 204, "原图译图对照", h.state.side_by_side_sync_zoom);
-            let _ = ui.button(hwnd, 696, 10, 68, 26, 205, "缩放 -", false);
-            let _ = ui.button(hwnd, 770, 10, 68, 26, 206, "缩放 +", false);
-            let _ = ui.button(hwnd, 846, 10, 126, 26, 207, "重新翻译", true);
-
-            let _ = ui.static_lbl(hwnd, 12, 336, 220, 20, "识别原文（可修改后重新翻译）：", false);
-            let _ = ui.static_lbl(hwnd, 498, 336, 220, 20, "翻译结果：", false);
-            h.src_edit = ui.multiline_edit(hwnd, 12, 358, 474, 200, 208, &h.state.result.source_text, false, false);
-            h.dst_edit = ui.multiline_edit(hwnd, 498, 358, 474, 200, 209, &h.state.result.translated_text, false, false);
-
-            let src_lang = if h.state.result.detected_source_lang.is_empty() {
-                "自动检测"
-            } else {
-                h.state.result.detected_source_lang.as_str()
-            };
-            let dst_lang = if h.state.result.effective_target_lang.is_empty() {
-                translation_lang_label_zh(&h.state.target_lang)
-            } else {
-                translation_lang_label_zh(&h.state.result.effective_target_lang)
-            };
-            h.status_lbl = ui.static_lbl(
-                hwnd,
-                12,
-                576,
-                404,
-                24,
-                &format!("源语言：{src_lang} → 目标语言：{dst_lang} | 缩放：{:.0}%", h.state.zoom * 100.0),
-                false,
-            );
-            let _ = ui.button(hwnd, 424, 572, 92, 30, 213, "复制原文", false);
-            let _ = ui.button(hwnd, 522, 572, 92, 30, 214, "保存译图", false);
-            let _ = ui.button(hwnd, 620, 572, 86, 30, 210, "朗读", false);
-            let _ = ui.button(hwnd, 712, 572, 124, 30, 211, "复制译文", true);
-            let _ = ui.button(hwnd, 844, 572, 128, 30, 212, "关闭", false);
-        },
-        |hwnd, dpi, msg, wparam, _lparam, h| match msg {
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                unsafe {
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    if h.state.mode == TranslationMode::ImageToImage && h.state.side_by_side_sync_zoom {
-                        paint_rgba_preview(hdc, h.frame, scaled_rect(12, 46, 486, 330, dpi), h.state.zoom);
-                        let overlay = h.state.rendered_overlay.as_ref().unwrap_or(h.frame);
-                        paint_rgba_preview(hdc, overlay, scaled_rect(498, 46, 972, 330, dpi), h.state.zoom);
-                    } else if h.state.mode == TranslationMode::ImageToImage {
-                        let overlay = h.state.rendered_overlay.as_ref().unwrap_or(h.frame);
-                        paint_rgba_preview(hdc, overlay, scaled_rect(12, 46, 972, 330, dpi), h.state.zoom);
-                    } else {
-                        paint_rgba_preview(hdc, h.frame, scaled_rect(12, 46, 972, 330, dpi), h.state.zoom);
-                    }
-                    let _ = EndPaint(hwnd, &ps);
-                }
-                Some(LRESULT(0))
-            }
-            WM_APP_TTS_DONE => {
-                let ok = wparam.0 != 0;
-                set_text(h.status_lbl, if ok { "译文朗读完成。" } else { "译文朗读失败。" });
-                Some(LRESULT(0))
-            }
-            WM_COMMAND => {
-                let id = (wparam.0 & 0xFFFF) as usize;
-                let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                match (id, notify) {
-                    (201, CBN_SELCHANGE) => {
-                        let sel = unsafe { SendMessageW(h.mode_cb, CB_GETCURSEL, None, None).0 };
-                        h.state.mode = if sel == 1 {
-                            TranslationMode::ImageToImage
-                        } else {
-                            TranslationMode::ImageToText
-                        };
-                        if h.state.mode == TranslationMode::ImageToImage {
-                            if h.state.result.regions.is_empty() {
-                                run_tr_retranslate(hwnd, h);
-                            } else {
-                                let _ = h.state.render_overlay(h.frame);
-                            }
-                        }
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, true);
-                        }
-                    }
-                    (202, CBN_SELCHANGE) => {
-                        let sel = unsafe { SendMessageW(h.lang_cb, CB_GETCURSEL, None, None).0 } as usize;
-                        if let Some((code, _)) = SUPPORTED_TRANSLATION_LANGUAGES.get(sel) {
-                            h.state.target_lang = (*code).to_string();
-                            run_tr_retranslate(hwnd, h);
-                        }
-                    }
-                    (203, CBN_SELCHANGE) => {
-                        let sel = unsafe { SendMessageW(h.fb_cb, CB_GETCURSEL, None, None).0 } as usize;
-                        if let Some((code, _)) = SUPPORTED_TRANSLATION_LANGUAGES.get(sel) {
-                            h.state.fallback_lang = (*code).to_string();
-                            run_tr_retranslate(hwnd, h);
-                        }
-                    }
-                    (204, BN_CLICKED) => {
-                        h.state.side_by_side_sync_zoom = get_checked(h.sync_chk);
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, true);
-                        }
-                    }
-                    (205, BN_CLICKED) => {
-                        h.state.set_zoom(h.state.zoom - 0.25);
-                        set_text(h.status_lbl, &format!("当前预览缩放：{:.0}%", h.state.zoom * 100.0));
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, true);
-                        }
-                    }
-                    (206, BN_CLICKED) => {
-                        h.state.set_zoom(h.state.zoom + 0.25);
-                        set_text(h.status_lbl, &format!("当前预览缩放：{:.0}%", h.state.zoom * 100.0));
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, true);
-                        }
-                    }
-                    (207, BN_CLICKED) => {
-                        run_tr_retranslate(hwnd, h);
-                    }
-                    (213, BN_CLICKED) => {
-                        let src = get_text(h.src_edit);
-                        copy_text_to_clipboard(hwnd, &src);
-                        set_text(h.status_lbl, "已复制原文到剪贴板。");
-                    }
-                    (214, BN_CLICKED) => {
-                        let img = h
-                            .state
-                            .rendered_overlay
-                            .clone()
-                            .unwrap_or_else(|| h.state.render_overlay(h.frame));
-                        if let Some(p) = browse_save_file(
-                            hwnd,
-                            "PNG 图片 (*.png)\0*.png\0\0",
-                            "png",
-                            "translated.png",
-                        ) {
-                            let opts = ExportOptions {
-                                format: ExportFormat::Png,
-                                ..Default::default()
-                            };
-                            match export_image_bytes(&img, None, &opts)
-                                .map_err(FeatureWindowError::from)
-                                .and_then(|b| write_file_checked(&p, &b))
-                            {
-                                Ok(()) => set_text(h.status_lbl, "已保存图片到图片翻译结果。"),
-                                Err(e) => set_text(h.status_lbl, &format!("保存译图失败：{e}")),
-                            }
-                        }
-                    }
-                    (210, BN_CLICKED) => {
-                        let txt = get_text(h.dst_edit);
-                        if spawn_background_tts(
-                            hwnd,
-                            Arc::clone(&h.tts_busy),
-                            txt,
-                            h.state.target_lang.clone(),
-                        ) {
-                            set_text(h.status_lbl, "正在后台朗读译文...");
-                        }
-                    }
-                    (211, BN_CLICKED) => {
-                        let txt = get_text(h.dst_edit);
-                        h.state.result.translated_text = txt.clone();
-                        copy_text_to_clipboard(hwnd, &txt);
-                        set_text(h.status_lbl, "已复制译文到剪贴板。");
-                    }
-                    (212, BN_CLICKED) => {
-                        h.state.result.translated_text = get_text(h.dst_edit);
-                        unsafe {
-                            let _ = DestroyWindow(hwnd);
-                        }
-                    }
-                    _ => {}
-                }
-                Some(LRESULT(0))
-            }
-            _ => None,
-        },
-    )?;
-
-    Ok(TranslationWindowOutcome {
-        translated_text: if state.result.translated_text.is_empty() {
-            None
-        } else {
-            Some(state.result.translated_text)
-        },
-        translated_image: state.rendered_overlay,
-    })
+/// Renders a realistic 150% HiDPI (`1620 × 1050 px`) offline PNG preview of the WinDeck Liquid
+/// Glass AI Translation Window (`--preview-translate`). Drops every COM/WIC/D2D handle strictly
+/// before returning.
+pub fn render_translate_preview_png(
+    config: &AppConfig,
+    out_path: &Path,
+    dark_override: Option<bool>,
+) -> Result<(), FeatureWindowError> {
+    glass_windows::render_translate_preview_png_impl(config, out_path, dark_override)
 }
 
 // ============================================================================
@@ -6210,30 +5594,6 @@ fn client_to_preview_image_pt_unclamped(
     Some((img_x, img_y))
 }
 
-/// Extracts the currently highlighted substring from a Win32 `EDIT` control via `EM_GETSEL`.
-fn get_selected_edit_text(edit_hwnd: HWND, full_text: &str) -> String {
-    let mut start: u32 = 0;
-    let mut end: u32 = 0;
-    unsafe {
-        SendMessageW(
-            edit_hwnd,
-            EM_GETSEL,
-            Some(WPARAM(&mut start as *mut u32 as usize)),
-            Some(LPARAM(&mut end as *mut u32 as isize)),
-        );
-    }
-    if end <= start {
-        return String::new();
-    }
-    let utf16: Vec<u16> = full_text.encode_utf16().collect();
-    let s = (start as usize).min(utf16.len());
-    let e = (end as usize).min(utf16.len());
-    if e <= s {
-        return String::new();
-    }
-    String::from_utf16_lossy(&utf16[s..e])
-}
-
 /// Measures wrapped text height in pixels using ClearType `"Microsoft YaHei UI"` via GDI `DrawTextW`.
 fn measure_gdi_text_height(text: &str, max_w: i32, font_px: i32, bold: bool) -> i32 {
     if text.is_empty() || max_w <= 4 {
@@ -6898,6 +6258,7547 @@ pub fn load_png_to_rgba_frame(path: &Path) -> Result<RgbaFrame, FeatureWindowErr
 }
 
 // ============================================================================
+// 10. WinDeck Liquid Glass Direct2D 1.1 Async OCR & AI Translation Windows
+// ============================================================================
+
+mod glass_windows {
+    use super::{
+        OCR_WINDOW_LANGUAGES, OcrWindowState, TranslationWindowState, WM_APP_TTS_DONE,
+        browse_save_file, copy_text_to_clipboard, spawn_background_tts, to_wide,
+        write_file_checked,
+    };
+    use crate::clipboard::write_image_to_clipboard;
+    use crate::settings_ui::translation_lang_label_zh;
+    use crate::ui_contract::{
+        FeatureWindowError, OcrAsyncSource, OcrWindowOutcome, TranslateAsyncSource,
+        TranslationWindowOutcome,
+    };
+    use core_types::command::{ExportFormat, ExportOptions};
+    use core_types::config::{ClipboardImageFileMode, ProxyConfig, ThemeMode};
+    use core_types::ocr::{
+        BarcodeFormat, BarcodeResult, OcrBackend, OcrBlock, OcrLayoutMode, OcrLine, OcrResult,
+        OcrWord, PunctuationMode, SUPPORTED_TRANSLATION_LANGUAGES, TranslateBackend,
+        TranslationMode, TranslationProviderConfig, TranslationRegion, TranslationRequest,
+        TranslationResult, VerticalOrder,
+    };
+    use core_types::{AppConfig, RectF, RgbaFrame};
+    use ocr_barcode::{
+        ConfigurableTranslateBackend, OcrTextSpan, WinRtOcrEngine, detect_language,
+        find_spans_in_utf16_range, format_ocr_with_spans, render_translated_image_overlay,
+        scan_qr_fast,
+    };
+    use render_canvas::export_image_bytes;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{
+        HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM,
+    };
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+        D2D_RECT_F, D2D_SIZE_U,
+    };
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+        D2D1_DEBUG_LEVEL_NONE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+        D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+        D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+        D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+        D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1,
+        ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1HwndRenderTarget,
+        ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RenderTarget,
+        ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    };
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
+        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+        ID3D11DeviceContext,
+    };
+    use windows::Win32::Graphics::DirectComposition::{
+        DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    };
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_HIT_TEST_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+        DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+        IDWriteTextLayout,
+    };
+    use windows::Win32::Graphics::Dwm::{
+        DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+        DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
+        IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+    };
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        WICBitmapCacheOnLoad, WICBitmapLockRead, WICRect,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+    use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
+        VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    };
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HCURSOR,
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+        HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+        IDC_SIZEALL, IDC_SIZEWE, IsWindow, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG,
+        NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN,
+        SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+        WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+        WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+        WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
+        WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_THICKFRAME,
+    };
+    use windows::core::{BOOL, Interface, PCWSTR};
+
+    // Async worker -> UI window Win32 messages (matches UX_BENCHMARK_OCR_TRANSLATE.md contract)
+    const WM_APP_OCR_READY: u32 = WM_APP + 40;
+    const WM_APP_OCR_QR_READY: u32 = WM_APP + 41;
+    const WM_APP_TR_OCR_READY: u32 = WM_APP + 42;
+    const WM_APP_TR_CHUNK: u32 = WM_APP + 43;
+    const WM_APP_TR_READY: u32 = WM_APP + 44;
+
+    const TIMER_SHIMMER_ID: usize = 811;
+    const TIMER_CARET_ID: usize = 812;
+    const TIMER_TOAST_ID: usize = 813;
+
+    const SHELL_PAD: f32 = 10.0;
+    const PANE_GAP: f32 = 10.0;
+    const PANE_RX: f32 = 15.0;
+    const TOPBAR_H: f32 = 46.0;
+    const FOOTER_H: f32 = 52.0;
+
+    macro_rules! g_pt {
+        ($x:expr, $y:expr) => {{
+            let mut _p = D2D1_ELLIPSE::default().point;
+            _p.X = $x;
+            _p.Y = $y;
+            _p
+        }};
+    }
+
+    // ------------------------------------------------------------------------
+    // Shared WinDeck Geometry, Color & Theme Tokens
+    // ------------------------------------------------------------------------
+
+    #[derive(Debug, Clone, Copy, Default)]
+    struct GRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    }
+
+    impl GRect {
+        const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+            Self { x, y, w, h }
+        }
+        #[inline]
+        fn right(&self) -> f32 {
+            self.x + self.w
+        }
+        #[inline]
+        fn bottom(&self) -> f32 {
+            self.y + self.h
+        }
+        #[inline]
+        fn contains(&self, px: f32, py: f32) -> bool {
+            px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
+        }
+        #[inline]
+        fn inset(&self, dx: f32, dy: f32) -> Self {
+            Self {
+                x: self.x + dx,
+                y: self.y + dy,
+                w: (self.w - dx * 2.0).max(0.0),
+                h: (self.h - dy * 2.0).max(0.0),
+            }
+        }
+        #[inline]
+        fn to_d2d(&self) -> D2D_RECT_F {
+            D2D_RECT_F {
+                left: self.x,
+                top: self.y,
+                right: self.right(),
+                bottom: self.bottom(),
+            }
+        }
+        #[inline]
+        fn to_rounded(&self, r: f32) -> D2D1_ROUNDED_RECT {
+            D2D1_ROUNDED_RECT {
+                rect: self.to_d2d(),
+                radiusX: r,
+                radiusY: r,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct GColor {
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    }
+
+    impl GColor {
+        const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Self {
+            Self {
+                r: r as f32 / 255.0,
+                g: g as f32 / 255.0,
+                b: b as f32 / 255.0,
+                a,
+            }
+        }
+        const fn rgb(r: u8, g: u8, b: u8) -> Self {
+            Self::rgba(r, g, b, 1.0)
+        }
+        const fn with_alpha(self, a: f32) -> Self {
+            Self { a, ..self }
+        }
+        fn lerp(self, o: Self, t: f32) -> Self {
+            let t = t.clamp(0.0, 1.0);
+            Self {
+                r: self.r + (o.r - self.r) * t,
+                g: self.g + (o.g - self.g) * t,
+                b: self.b + (o.b - self.b) * t,
+                a: self.a + (o.a - self.a) * t,
+            }
+        }
+        const fn to_d2d(self) -> D2D1_COLOR_F {
+            D2D1_COLOR_F {
+                r: self.r,
+                g: self.g,
+                b: self.b,
+                a: self.a,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct GlowSpec {
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        color: GColor,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct GTheme {
+        is_dark: bool,
+        shell_base: [GColor; 3],
+        shell_glows: [GlowSpec; 4],
+        acrylic_base: GColor,
+        acrylic_glows: [GlowSpec; 2],
+        shell_rim: GColor,
+        shell_top_hl: GColor,
+        pane_left_top: GColor,
+        pane_left_bot: GColor,
+        pane_left_border: GColor,
+        pane_main_bg: GColor,
+        pane_main_border: GColor,
+        pane_top_hl: GColor,
+        card_bg: GColor,
+        card_border: GColor,
+        card_border_strong: GColor,
+        surface_bg: GColor,
+        panel_alt: GColor,
+        hover_bg: GColor,
+        shadow: GColor,
+        text_ink: GColor,
+        text_muted: GColor,
+        text_subtle: GColor,
+        accent: GColor,
+        accent_soft: GColor,
+        accent_glow: GColor,
+        btn_pri_top: GColor,
+        btn_pri_bot: GColor,
+        status_ok: GColor,
+        status_warn: GColor,
+        status_danger: GColor,
+        seg_bg: GColor,
+        seg_active_bg: GColor,
+        seg_active_hl: GColor,
+        scroll_thumb: GColor,
+        popover_bg: GColor,
+        shimmer_base: GColor,
+        shimmer_hi: GColor,
+    }
+
+    impl GTheme {
+        fn resolve(is_dark: bool) -> Self {
+            if !is_dark {
+                return Self {
+                    is_dark: false,
+                    shell_base: [
+                        GColor::rgb(0xDC, 0xE6, 0xF2),
+                        GColor::rgb(0xE8, 0xEC, 0xF3),
+                        GColor::rgb(0xEF, 0xEA, 0xE6),
+                    ],
+                    shell_glows: [
+                        GlowSpec { cx: 0.12, cy: 0.14, rx: 0.68, ry: 0.58, color: GColor::rgba(168, 206, 245, 0.72) },
+                        GlowSpec { cx: 0.88, cy: 0.18, rx: 0.56, ry: 0.52, color: GColor::rgba(212, 224, 248, 0.68) },
+                        GlowSpec { cx: 0.80, cy: 0.88, rx: 0.62, ry: 0.54, color: GColor::rgba(246, 214, 198, 0.58) },
+                        GlowSpec { cx: 0.16, cy: 0.86, rx: 0.58, ry: 0.58, color: GColor::rgba(188, 228, 222, 0.56) },
+                    ],
+                    acrylic_base: GColor::rgba(236, 241, 248, 0.62),
+                    acrylic_glows: [
+                        GlowSpec { cx: 0.12, cy: 0.14, rx: 0.65, ry: 0.55, color: GColor::rgba(176, 210, 248, 0.28) },
+                        GlowSpec { cx: 0.82, cy: 0.88, rx: 0.60, ry: 0.52, color: GColor::rgba(244, 216, 200, 0.22) },
+                    ],
+                    shell_rim: GColor::rgba(15, 23, 42, 0.09),
+                    shell_top_hl: GColor::rgba(255, 255, 255, 0.90),
+                    pane_left_top: GColor::rgba(255, 255, 255, 0.72),
+                    pane_left_bot: GColor::rgba(255, 255, 255, 0.56),
+                    pane_left_border: GColor::rgba(255, 255, 255, 0.88),
+                    pane_main_bg: GColor::rgba(247, 248, 251, 0.90),
+                    pane_main_border: GColor::rgba(255, 255, 255, 0.88),
+                    pane_top_hl: GColor::rgba(255, 255, 255, 0.96),
+                    card_bg: GColor::rgba(255, 255, 255, 0.92),
+                    card_border: GColor::rgba(15, 23, 42, 0.085),
+                    card_border_strong: GColor::rgba(15, 23, 42, 0.16),
+                    surface_bg: GColor::rgb(0xEF, 0xF2, 0xF7),
+                    panel_alt: GColor::rgb(0xF3, 0xF5, 0xF9),
+                    hover_bg: GColor::rgba(15, 23, 42, 0.055),
+                    shadow: GColor::rgba(15, 23, 42, 0.08),
+                    text_ink: GColor::rgb(0x1D, 0x1D, 0x1F),
+                    text_muted: GColor::rgb(0x55, 0x58, 0x61),
+                    text_subtle: GColor::rgb(0x7F, 0x83, 0x8E),
+                    accent: GColor::rgb(0x00, 0x71, 0xE3),
+                    accent_soft: GColor::rgba(0, 113, 227, 0.11),
+                    accent_glow: GColor::rgba(0, 113, 227, 0.28),
+                    btn_pri_top: GColor::rgb(0x1B, 0x88, 0xFF),
+                    btn_pri_bot: GColor::rgb(0x00, 0x71, 0xE3),
+                    status_ok: GColor::rgb(0x24, 0x8A, 0x3D),
+                    status_warn: GColor::rgb(0xC4, 0x6A, 0x06),
+                    status_danger: GColor::rgb(0xD1, 0x24, 0x2F),
+                    seg_bg: GColor::rgba(118, 118, 128, 0.12),
+                    seg_active_bg: GColor::rgb(0xFF, 0xFF, 0xFF),
+                    seg_active_hl: GColor::rgba(255, 255, 255, 1.0),
+                    scroll_thumb: GColor::rgba(100, 110, 130, 0.28),
+                    popover_bg: GColor::rgba(248, 250, 253, 0.97),
+                    shimmer_base: GColor::rgba(15, 23, 42, 0.06),
+                    shimmer_hi: GColor::rgba(0, 113, 227, 0.14),
+                };
+            }
+            Self {
+                is_dark: true,
+                shell_base: [
+                    GColor::rgb(0x0D, 0x12, 0x1D),
+                    GColor::rgb(0x0A, 0x0D, 0x15),
+                    GColor::rgb(0x08, 0x0A, 0x10),
+                ],
+                shell_glows: [
+                    GlowSpec { cx: 0.12, cy: 0.16, rx: 0.62, ry: 0.54, color: GColor::rgba(72, 128, 206, 0.36) },
+                    GlowSpec { cx: 0.86, cy: 0.18, rx: 0.52, ry: 0.48, color: GColor::rgba(108, 118, 192, 0.25) },
+                    GlowSpec { cx: 0.16, cy: 0.88, rx: 0.58, ry: 0.52, color: GColor::rgba(56, 138, 148, 0.24) },
+                    GlowSpec { cx: 0.84, cy: 0.84, rx: 0.52, ry: 0.48, color: GColor::rgba(138, 102, 134, 0.16) },
+                ],
+                acrylic_base: GColor::rgba(13, 16, 24, 0.62),
+                acrylic_glows: [
+                    GlowSpec { cx: 0.12, cy: 0.16, rx: 0.62, ry: 0.54, color: GColor::rgba(72, 128, 206, 0.26) },
+                    GlowSpec { cx: 0.16, cy: 0.88, rx: 0.58, ry: 0.52, color: GColor::rgba(56, 138, 148, 0.18) },
+                ],
+                shell_rim: GColor::rgba(255, 255, 255, 0.12),
+                shell_top_hl: GColor::rgba(255, 255, 255, 0.22),
+                pane_left_top: GColor::rgba(255, 255, 255, 0.088),
+                pane_left_bot: GColor::rgba(255, 255, 255, 0.038),
+                pane_left_border: GColor::rgba(255, 255, 255, 0.14),
+                pane_main_bg: GColor::rgba(18, 20, 26, 0.82),
+                pane_main_border: GColor::rgba(255, 255, 255, 0.12),
+                pane_top_hl: GColor::rgba(255, 255, 255, 0.18),
+                card_bg: GColor::rgba(28, 32, 42, 0.78),
+                card_border: GColor::rgba(255, 255, 255, 0.095),
+                card_border_strong: GColor::rgba(255, 255, 255, 0.19),
+                surface_bg: GColor::rgb(0x12, 0x14, 0x1A),
+                panel_alt: GColor::rgba(255, 255, 255, 0.055),
+                hover_bg: GColor::rgba(255, 255, 255, 0.085),
+                shadow: GColor::rgba(0, 0, 0, 0.40),
+                text_ink: GColor::rgb(0xF5, 0xF5, 0xF7),
+                text_muted: GColor::rgb(0xB0, 0xB3, 0xBE),
+                text_subtle: GColor::rgb(0x78, 0x7C, 0x89),
+                accent: GColor::rgb(0x38, 0x98, 0xFF),
+                accent_soft: GColor::rgba(10, 132, 255, 0.19),
+                accent_glow: GColor::rgba(10, 132, 255, 0.42),
+                btn_pri_top: GColor::rgb(0x2E, 0x9B, 0xFF),
+                btn_pri_bot: GColor::rgb(0x0A, 0x7A, 0xFF),
+                status_ok: GColor::rgb(0x30, 0xD1, 0x58),
+                status_warn: GColor::rgb(0xF5, 0xB9, 0x38),
+                status_danger: GColor::rgb(0xFF, 0x56, 0x4E),
+                seg_bg: GColor::rgba(255, 255, 255, 0.075),
+                seg_active_bg: GColor::rgba(255, 255, 255, 0.18),
+                seg_active_hl: GColor::rgba(255, 255, 255, 0.24),
+                scroll_thumb: GColor::rgba(200, 206, 220, 0.22),
+                popover_bg: GColor::rgba(22, 24, 31, 0.96),
+                shimmer_base: GColor::rgba(255, 255, 255, 0.07),
+                shimmer_hi: GColor::rgba(56, 152, 255, 0.22),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum GPillVariant {
+        PrimaryGlass,
+        Secondary,
+        AccentSoft,
+        OkSoft,
+        ActiveChip,
+        Ghost,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum GTone {
+        Accent,
+        Ok,
+        Warn,
+        Danger,
+    }
+
+    struct GlassToast {
+        message: String,
+        tone: GTone,
+        expires_at: Instant,
+    }
+
+    fn detect_system_dark() -> bool {
+        let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let value = to_wide("AppsUseLightTheme");
+        let mut data: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(value.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut data as *mut u32 as *mut c_void),
+                Some(&mut size),
+            )
+            .is_ok()
+        };
+        if ok { data == 0 } else { true }
+    }
+
+    fn resolve_dark(mode: ThemeMode, override_dark: Option<bool>) -> bool {
+        if let Some(d) = override_dark {
+            return d;
+        }
+        match mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => detect_system_dark(),
+        }
+    }
+
+    fn resolve_glass_ui_font(pref: &str) -> &str {
+        let trimmed = pref.trim();
+        if trimmed.is_empty() {
+            "Segoe UI Variable Text"
+        } else {
+            trimmed
+        }
+    }
+
+    #[inline]
+    fn g_snap(v: f32, scale: f32) -> f32 {
+        ((v * scale).floor() + 0.5) / scale
+    }
+
+    fn estimate_label_w(label: &str) -> f32 {
+        let units: f32 = label
+            .chars()
+            .map(|c| if c.is_ascii() { 6.7 } else { 11.8 })
+            .sum();
+        (units + 22.0).max(46.0)
+    }
+
+    // ------------------------------------------------------------------------
+    // DirectWrite Font Set & Reusable Brush Cache (Zero Per-Frame COM Churn)
+    // ------------------------------------------------------------------------
+
+    struct GlassFonts {
+        ui_family: String,
+        title: IDWriteTextFormat,
+        subtitle: IDWriteTextFormat,
+        body_med: IDWriteTextFormat,
+        body_center: IDWriteTextFormat,
+        small_med: IDWriteTextFormat,
+        small_center: IDWriteTextFormat,
+        pill_bold: IDWriteTextFormat,
+        badge_center: IDWriteTextFormat,
+    }
+
+    impl GlassFonts {
+        fn create(dwrite: &IDWriteFactory, font_pref: &str) -> Result<Self, FeatureWindowError> {
+            let ui_fam = resolve_glass_ui_font(font_pref).to_string();
+            let mk = |fam: &str,
+                      size: f32,
+                      weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+                      align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+                      para: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
+                      wrap: bool|
+             -> Result<IDWriteTextFormat, FeatureWindowError> {
+                let fw = to_wide(fam);
+                let lw = to_wide("zh-CN");
+                unsafe {
+                    let fmt = dwrite
+                        .CreateTextFormat(
+                            PCWSTR(fw.as_ptr()),
+                            None,
+                            weight,
+                            DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            size,
+                            PCWSTR(lw.as_ptr()),
+                        )
+                        .map_err(|e| FeatureWindowError::Window(format!("CreateTextFormat: {e}")))?;
+                    let _ = fmt.SetTextAlignment(align);
+                    let _ = fmt.SetParagraphAlignment(para);
+                    if wrap {
+                        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    } else {
+                        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        if let Ok(el) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                            let trim = DWRITE_TRIMMING {
+                                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                                delimiter: 0,
+                                delimiterCount: 0,
+                            };
+                            let _ = fmt.SetTrimming(&trim, Some(&el));
+                        }
+                    }
+                    Ok(fmt)
+                }
+            };
+            Ok(Self {
+                title: mk(&ui_fam, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                subtitle: mk(&ui_fam, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                body_med: mk(&ui_fam, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                body_center: mk(&ui_fam, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                small_med: mk(&ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                small_center: mk(&ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                pill_bold: mk(&ui_fam, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                badge_center: mk(&ui_fam, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                ui_family: ui_fam,
+            })
+        }
+    }
+
+    unsafe fn make_lin_grad(
+        rt: &ID2D1RenderTarget,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stops: &[(f32, GColor)],
+    ) -> Option<ID2D1LinearGradientBrush> {
+        let mut s = [D2D1_GRADIENT_STOP::default(); 4];
+        let n = stops.len().min(4);
+        for (i, &(pos, col)) in stops.iter().take(n).enumerate() {
+            s[i] = D2D1_GRADIENT_STOP {
+                position: pos,
+                color: col.to_d2d(),
+            };
+        }
+        unsafe {
+            let coll = rt
+                .CreateGradientStopCollection(&s[..n], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .ok()?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: g_pt!(x0, y0),
+                endPoint: g_pt!(x1, y1),
+            };
+            rt.CreateLinearGradientBrush(&props, None, &coll).ok()
+        }
+    }
+
+    unsafe fn make_rad_glow(
+        rt: &ID2D1RenderTarget,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        col: GColor,
+    ) -> Option<ID2D1RadialGradientBrush> {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: col.to_d2d() },
+            D2D1_GRADIENT_STOP { position: 0.52, color: col.with_alpha(col.a * 0.35).to_d2d() },
+            D2D1_GRADIENT_STOP { position: 1.0, color: col.with_alpha(0.0).to_d2d() },
+        ];
+        unsafe {
+            let coll = rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .ok()?;
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: g_pt!(cx, cy),
+                gradientOriginOffset: g_pt!(0.0, 0.0),
+                radiusX: rx.max(1.0),
+                radiusY: ry.max(1.0),
+            };
+            rt.CreateRadialGradientBrush(&props, None, &coll).ok()
+        }
+    }
+
+    struct GlassBrushCache {
+        scratch: ID2D1SolidColorBrush,
+        round_stroke: Option<ID2D1StrokeStyle>,
+        bg_key: Option<(bool, bool, u32, u32)>,
+        shell_base_grad: Option<ID2D1LinearGradientBrush>,
+        shell_glows: Vec<ID2D1RadialGradientBrush>,
+        left_pane_grad: Option<ID2D1LinearGradientBrush>,
+        btn_pri_grad: Option<ID2D1LinearGradientBrush>,
+        btn_pri_hover_grad: Option<ID2D1LinearGradientBrush>,
+        badge_purple_grad: Option<ID2D1LinearGradientBrush>,
+        badge_cyan_grad: Option<ID2D1LinearGradientBrush>,
+        utf16_buf: Vec<u16>,
+    }
+
+    impl GlassBrushCache {
+        unsafe fn create(rt: &ID2D1RenderTarget, factory: &ID2D1Factory1) -> Option<Self> {
+            let white = GColor::rgb(255, 255, 255).to_d2d();
+            let scratch = unsafe { rt.CreateSolidColorBrush(&white, None).ok()? };
+            let sprops = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 2.0,
+                transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+                ..Default::default()
+            };
+            let round_stroke = unsafe {
+                factory
+                    .CreateStrokeStyle(&sprops, None)
+                    .ok()
+                    .and_then(|s| s.cast::<ID2D1StrokeStyle>().ok())
+            };
+            let badge_purple_grad = unsafe {
+                make_lin_grad(
+                    rt,
+                    0.0,
+                    0.0,
+                    0.0,
+                    28.0,
+                    &[(0.0, GColor::rgb(0xA7, 0x8B, 0xFA)), (1.0, GColor::rgb(0x6D, 0x5D, 0xFC))],
+                )
+            };
+            let badge_cyan_grad = unsafe {
+                make_lin_grad(
+                    rt,
+                    0.0,
+                    0.0,
+                    0.0,
+                    28.0,
+                    &[(0.0, GColor::rgb(0x38, 0xBD, 0xF8)), (1.0, GColor::rgb(0x00, 0x71, 0xE3))],
+                )
+            };
+            Some(Self {
+                scratch,
+                round_stroke,
+                bg_key: None,
+                shell_base_grad: None,
+                shell_glows: Vec::new(),
+                left_pane_grad: None,
+                btn_pri_grad: None,
+                btn_pri_hover_grad: None,
+                badge_purple_grad,
+                badge_cyan_grad,
+                utf16_buf: Vec::with_capacity(256),
+            })
+        }
+
+        fn invalidate(&mut self) {
+            self.bg_key = None;
+        }
+
+        #[inline]
+        unsafe fn brush(&self, c: GColor) -> &ID2D1SolidColorBrush {
+            unsafe {
+                self.scratch.SetColor(&c.to_d2d());
+            }
+            &self.scratch
+        }
+
+        unsafe fn ensure_bg(
+            &mut self,
+            rt: &ID2D1RenderTarget,
+            theme: &GTheme,
+            win_w: f32,
+            win_h: f32,
+            use_acrylic: bool,
+        ) {
+            let key = (theme.is_dark, use_acrylic, win_w.round().max(1.0) as u32, win_h.round().max(1.0) as u32);
+            if self.bg_key == Some(key) {
+                return;
+            }
+            self.bg_key = Some(key);
+            self.shell_glows.clear();
+            unsafe {
+                if use_acrylic {
+                    self.shell_base_grad = None;
+                    for g in &theme.acrylic_glows {
+                        if let Some(rb) = make_rad_glow(rt, win_w * g.cx, win_h * g.cy, win_w * g.rx, win_h * g.ry, g.color) {
+                            self.shell_glows.push(rb);
+                        }
+                    }
+                } else {
+                    self.shell_base_grad = make_lin_grad(
+                        rt,
+                        win_w * 0.22,
+                        0.0,
+                        win_w * 0.80,
+                        win_h,
+                        &[
+                            (0.0, theme.shell_base[0]),
+                            (0.54, theme.shell_base[1]),
+                            (1.0, theme.shell_base[2]),
+                        ],
+                    );
+                    for g in &theme.shell_glows {
+                        if let Some(rb) = make_rad_glow(rt, win_w * g.cx, win_h * g.cy, win_w * g.rx, win_h * g.ry, g.color) {
+                            self.shell_glows.push(rb);
+                        }
+                    }
+                }
+                self.left_pane_grad = make_lin_grad(
+                    rt,
+                    0.0,
+                    0.0,
+                    0.0,
+                    win_h.max(100.0),
+                    &[(0.0, theme.pane_left_top), (1.0, theme.pane_left_bot)],
+                );
+                self.btn_pri_grad = make_lin_grad(
+                    rt,
+                    0.0,
+                    0.0,
+                    0.0,
+                    32.0,
+                    &[(0.0, theme.btn_pri_top), (1.0, theme.btn_pri_bot)],
+                );
+                self.btn_pri_hover_grad = make_lin_grad(
+                    rt,
+                    0.0,
+                    0.0,
+                    0.0,
+                    32.0,
+                    &[
+                        (0.0, theme.btn_pri_top.lerp(GColor::rgb(255, 255, 255), 0.12)),
+                        (1.0, theme.btn_pri_bot.lerp(GColor::rgb(255, 255, 255), 0.08)),
+                    ],
+                );
+            }
+        }
+
+        unsafe fn draw_text(
+            &mut self,
+            rt: &ID2D1RenderTarget,
+            text: &str,
+            fmt: &IDWriteTextFormat,
+            rect: GRect,
+            color: GColor,
+        ) {
+            if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+                return;
+            }
+            self.utf16_buf.clear();
+            self.utf16_buf.extend(text.encode_utf16());
+            let dr = rect.to_d2d();
+            unsafe {
+                self.scratch.SetColor(&color.to_d2d());
+                rt.DrawText(
+                    &self.utf16_buf,
+                    fmt,
+                    &dr,
+                    &self.scratch,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // GPU Direct2D Bitmap Upload (Uploaded ONCE, ZERO StretchDIBits / to_bgra per paint!)
+    // ------------------------------------------------------------------------
+
+    fn rgba_to_premul_bgra(frame: &RgbaFrame) -> Vec<u8> {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let srow = y * frame.stride as usize;
+            let drow = y * w * 4;
+            for x in 0..w {
+                let s = srow + x * 4;
+                let d = drow + x * 4;
+                let r = frame.data[s];
+                let g = frame.data[s + 1];
+                let b = frame.data[s + 2];
+                let a = frame.data[s + 3];
+                if a == 255 {
+                    out[d] = b;
+                    out[d + 1] = g;
+                    out[d + 2] = r;
+                    out[d + 3] = 255;
+                } else if a > 0 {
+                    let af = a as u16;
+                    out[d] = ((b as u16 * af + 127) / 255) as u8;
+                    out[d + 1] = ((g as u16 * af + 127) / 255) as u8;
+                    out[d + 2] = ((r as u16 * af + 127) / 255) as u8;
+                    out[d + 3] = a;
+                }
+            }
+        }
+        out
+    }
+
+    unsafe fn upload_rgba_bitmap(rt: &ID2D1RenderTarget, frame: &RgbaFrame) -> Option<ID2D1Bitmap> {
+        if frame.width == 0 || frame.height == 0 {
+            return None;
+        }
+        let premul = rgba_to_premul_bgra(frame);
+        let size = D2D_SIZE_U {
+            width: frame.width,
+            height: frame.height,
+        };
+        if let Ok(d2d_ctx) = rt.cast::<ID2D1DeviceContext>() {
+            let props1 = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            if let Ok(bmp1) = unsafe {
+                d2d_ctx.CreateBitmap(size, Some(premul.as_ptr().cast()), frame.width * 4, &props1)
+            } && let Ok(bmp) = bmp1.cast::<ID2D1Bitmap>()
+            {
+                return Some(bmp);
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            rt.CreateBitmap(size, Some(premul.as_ptr().cast()), frame.width * 4, &props)
+                .ok()
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Direct3D 11 + Direct2D 1.1 + DirectComposition Renderer (Strict COM Drop Order!)
+    // ------------------------------------------------------------------------
+
+    enum GlassBackend {
+        DComp {
+            target_bitmap: Option<ID2D1Bitmap1>,
+            d2d_context: ID2D1DeviceContext,
+            _visual: IDCompositionVisual,
+            _target: IDCompositionTarget,
+            swapchain: IDXGISwapChain1,
+            dcomp_device: IDCompositionDevice,
+            _d2d_device: ID2D1Device,
+            _dxgi_device: IDXGIDevice,
+            _d3d11_context: ID3D11DeviceContext,
+            _d3d11_device: ID3D11Device,
+        },
+        HwndFallback {
+            rt: ID2D1HwndRenderTarget,
+        },
+    }
+
+    /// Child-before-parent field ordering guarantees EVERY bitmap/brush/layout drops BEFORE
+    /// `ID2D1DeviceContext::SetTarget(None)` and BEFORE `DestroyWindow`/`CoUninitialize`!
+    struct GlassRenderer {
+        bitmaps: Vec<Option<ID2D1Bitmap>>,
+        cache: Option<GlassBrushCache>,
+        fonts: GlassFonts,
+        backend: GlassBackend,
+        dwrite_factory: IDWriteFactory,
+        d2d1_factory: ID2D1Factory1,
+        dpi: f32,
+    }
+
+    impl Drop for GlassRenderer {
+        fn drop(&mut self) {
+            self.bitmaps.clear();
+            self.cache = None;
+            if let GlassBackend::DComp { d2d_context, .. } = &self.backend {
+                unsafe {
+                    d2d_context.SetTarget(None);
+                }
+            }
+        }
+    }
+
+    impl GlassRenderer {
+        fn create_factories(
+            font_pref: &str,
+        ) -> Result<(ID2D1Factory1, IDWriteFactory, GlassFonts), FeatureWindowError> {
+            let opts = D2D1_FACTORY_OPTIONS {
+                debugLevel: D2D1_DEBUG_LEVEL_NONE,
+            };
+            let d2d1_factory: ID2D1Factory1 = unsafe {
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&opts))
+            }
+            .map_err(|e| FeatureWindowError::Window(format!("D2D1CreateFactory: {e}")))?;
+            let dwrite_factory: IDWriteFactory =
+                unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+                    .map_err(|e| FeatureWindowError::Window(format!("DWriteCreateFactory: {e}")))?;
+            let fonts = GlassFonts::create(&dwrite_factory, font_pref)?;
+            Ok((d2d1_factory, dwrite_factory, fonts))
+        }
+
+        fn create_dcomp(
+            hwnd: HWND,
+            w: u32,
+            h: u32,
+            dpi: f32,
+            font_pref: &str,
+            bitmap_slots: usize,
+        ) -> Result<Self, FeatureWindowError> {
+            let (d2d1_factory, dwrite_factory, fonts) = Self::create_factories(font_pref)?;
+            let levels = [
+                D3D_FEATURE_LEVEL_11_1,
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_10_0,
+            ];
+            let mut dev: Option<ID3D11Device> = None;
+            let mut ctx: Option<ID3D11DeviceContext> = None;
+            let mut hr = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+            };
+            if hr.is_err() {
+                hr = unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_WARP,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        Some(&levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut dev),
+                        None,
+                        Some(&mut ctx),
+                    )
+                };
+            }
+            hr.map_err(|e| FeatureWindowError::Window(format!("D3D11CreateDevice: {e}")))?;
+            let d3d11_device = dev.ok_or_else(|| FeatureWindowError::Window("null d3d11".into()))?;
+            let d3d11_context = ctx.ok_or_else(|| FeatureWindowError::Window("null d3d11 ctx".into()))?;
+            let dxgi_device: IDXGIDevice = d3d11_device
+                .cast()
+                .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            let d2d_device = unsafe { d2d1_factory.CreateDevice(&dxgi_device) }
+                .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            let d2d_context = unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+                .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
+                .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            let adapter = unsafe { dxgi_device.GetAdapter() }
+                .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent() }
+                .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w.max(1),
+                Height: h.max(1),
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swapchain = unsafe {
+                dxgi_factory.CreateSwapChainForComposition(&d3d11_device, &desc, None)
+            }
+            .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            let back: IDXGISurface = unsafe { swapchain.GetBuffer(0) }
+                .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let target_bitmap = unsafe {
+                d2d_context.CreateBitmapFromDxgiSurface(&back, Some(&bmp_props))
+            }
+            .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            unsafe {
+                d2d_context.SetTarget(&target_bitmap);
+                d2d_context.SetDpi(dpi, dpi);
+            }
+            let target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true) }
+                .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            let visual = unsafe { dcomp_device.CreateVisual() }
+                .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            unsafe {
+                visual.SetContent(&swapchain).map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+                target.SetRoot(&visual).map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+                dcomp_device.Commit().map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            }
+            let cache = d2d_context
+                .cast::<ID2D1RenderTarget>()
+                .ok()
+                .and_then(|rt| unsafe { GlassBrushCache::create(&rt, &d2d1_factory) });
+            Ok(Self {
+                bitmaps: vec![None; bitmap_slots],
+                cache,
+                fonts,
+                backend: GlassBackend::DComp {
+                    target_bitmap: Some(target_bitmap),
+                    d2d_context,
+                    _visual: visual,
+                    _target: target,
+                    swapchain,
+                    dcomp_device,
+                    _d2d_device: d2d_device,
+                    _dxgi_device: dxgi_device,
+                    _d3d11_context: d3d11_context,
+                    _d3d11_device: d3d11_device,
+                },
+                dwrite_factory,
+                d2d1_factory,
+                dpi,
+            })
+        }
+
+        fn create_hwnd_fallback(
+            hwnd: HWND,
+            w: u32,
+            h: u32,
+            dpi: f32,
+            font_pref: &str,
+            bitmap_slots: usize,
+        ) -> Result<Self, FeatureWindowError> {
+            let (d2d1_factory, dwrite_factory, fonts) = Self::create_factories(font_pref)?;
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: w.max(1),
+                    height: h.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            let rt = unsafe { d2d1_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) }
+                .map_err(|e| FeatureWindowError::Window(format!("CreateHwndRenderTarget: {e}")))?;
+            let cache = rt
+                .cast::<ID2D1RenderTarget>()
+                .ok()
+                .and_then(|b| unsafe { GlassBrushCache::create(&b, &d2d1_factory) });
+            Ok(Self {
+                bitmaps: vec![None; bitmap_slots],
+                cache,
+                fonts,
+                backend: GlassBackend::HwndFallback { rt },
+                dwrite_factory,
+                d2d1_factory,
+                dpi,
+            })
+        }
+
+        fn render_target(&self) -> Option<ID2D1RenderTarget> {
+            match &self.backend {
+                GlassBackend::DComp { d2d_context, .. } => d2d_context.cast().ok(),
+                GlassBackend::HwndFallback { rt } => rt.cast().ok(),
+            }
+        }
+
+        fn upload_slot(&mut self, slot: usize, frame: &RgbaFrame) {
+            if slot >= self.bitmaps.len() {
+                self.bitmaps.resize(slot + 1, None);
+            }
+            self.bitmaps[slot] = self
+                .render_target()
+                .and_then(|rt| unsafe { upload_rgba_bitmap(&rt, frame) });
+        }
+
+        fn resize(&mut self, w_px: u32, h_px: u32, dpi: f32) {
+            self.dpi = dpi.max(96.0);
+            if let Some(ref mut c) = self.cache {
+                c.invalidate();
+            }
+            let w = w_px.max(1);
+            let h = h_px.max(1);
+            match &mut self.backend {
+                GlassBackend::DComp {
+                    target_bitmap,
+                    d2d_context,
+                    swapchain,
+                    dcomp_device,
+                    ..
+                } => unsafe {
+                    d2d_context.SetTarget(None);
+                    *target_bitmap = None;
+                    let _ = swapchain.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+                    if let Ok(back) = swapchain.GetBuffer::<IDXGISurface>(0) {
+                        let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: self.dpi,
+                            dpiY: self.dpi,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                            colorContext: std::mem::ManuallyDrop::new(None),
+                        };
+                        if let Ok(nb) = d2d_context.CreateBitmapFromDxgiSurface(&back, Some(&bmp_props)) {
+                            d2d_context.SetTarget(&nb);
+                            d2d_context.SetDpi(self.dpi, self.dpi);
+                            *target_bitmap = Some(nb);
+                            let _ = dcomp_device.Commit();
+                        }
+                    }
+                },
+                GlassBackend::HwndFallback { rt } => unsafe {
+                    let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
+                    rt.SetDpi(self.dpi, self.dpi);
+                },
+            }
+        }
+
+        fn present(&self) {
+            if let GlassBackend::DComp { swapchain, .. } = &self.backend {
+                unsafe {
+                    let _ = swapchain.Present(0, DXGI_PRESENT(0));
+                }
+            }
+        }
+    }
+
+    fn apply_glass_dwm_chrome(hwnd: HWND, is_dark: bool, enable_acrylic: bool) -> bool {
+        unsafe {
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const c_void,
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let dark_val = BOOL::from(is_dark);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_val as *const _ as *const c_void,
+                std::mem::size_of_val(&dark_val) as u32,
+            );
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let backdrop = if enable_acrylic {
+                DWMSBT_TRANSIENTWINDOW
+            } else {
+                DWMSBT_NONE
+            };
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const _ as *const c_void,
+                std::mem::size_of_val(&backdrop) as u32,
+            )
+            .is_ok()
+        }
+    }
+
+    unsafe fn query_hwnd_metrics(hwnd: HWND) -> (f32, u32, u32, f32, f32) {
+        unsafe {
+            let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+            let mut cr = RECT::default();
+            let _ = GetClientRect(hwnd, &mut cr);
+            let cw_px = (cr.right - cr.left).max(1) as u32;
+            let ch_px = (cr.bottom - cr.top).max(1) as u32;
+            (dpi, cw_px, ch_px, cw_px as f32 * 96.0 / dpi, ch_px as f32 * 96.0 / dpi)
+        }
+    }
+
+    unsafe fn create_frameless_glass_window(
+        class_name: &str,
+        title: &str,
+        wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        default_w_dip: f32,
+        default_h_dip: f32,
+        font_pref: &str,
+        bitmap_slots: usize,
+    ) -> Result<(HWND, GlassRenderer, bool, f32, f32, f32), FeatureWindowError> {
+        let cls_w = to_wide(class_name);
+        let title_w = to_wide(title);
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(PCWSTR::null())
+                .map_err(|e| FeatureWindowError::Window(format!("GetModuleHandleW: {e}")))?
+                .into();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: PCWSTR(cls_w.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let screen_w = GetSystemMetrics(SM_CXSCREEN).max(900);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN).max(640);
+            let sys_dpi = (GetDpiForSystem() as f32).max(96.0);
+            let scale = sys_dpi / 96.0;
+            let win_w = ((default_w_dip * scale).round() as i32).min(screen_w - 32);
+            let win_h = ((default_h_dip * scale).round() as i32).min(screen_h - 48);
+            let pos_x = ((screen_w - win_w) / 2).max(16);
+            let pos_y = ((screen_h - win_h) / 2).max(16);
+
+            let mk_hwnd = |ex: WINDOW_EX_STYLE| {
+                CreateWindowExW(
+                    ex,
+                    PCWSTR(cls_w.as_ptr()),
+                    PCWSTR(title_w.as_ptr()),
+                    WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
+                    pos_x,
+                    pos_y,
+                    win_w,
+                    win_h,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+                .map_err(|e| FeatureWindowError::Window(format!("CreateWindowExW: {e}")))
+            };
+
+            let dcomp = mk_hwnd(WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP).and_then(|hwnd| {
+                let (dpi, cw_px, ch_px, cw_dip, ch_dip) = query_hwnd_metrics(hwnd);
+                match GlassRenderer::create_dcomp(hwnd, cw_px, ch_px, dpi, font_pref, bitmap_slots) {
+                    Ok(r) => Ok((hwnd, r, true, dpi, cw_dip, ch_dip)),
+                    Err(e) => {
+                        let _ = DestroyWindow(hwnd);
+                        Err(e)
+                    }
+                }
+            });
+            match dcomp {
+                Ok(ok) => Ok(ok),
+                Err(_) => {
+                    let fb_hwnd = mk_hwnd(WS_EX_APPWINDOW)?;
+                    let (dpi, cw_px, ch_px, cw_dip, ch_dip) = query_hwnd_metrics(fb_hwnd);
+                    match GlassRenderer::create_hwnd_fallback(
+                        fb_hwnd,
+                        cw_px,
+                        ch_px,
+                        dpi,
+                        font_pref,
+                        bitmap_slots,
+                    ) {
+                        Ok(r) => Ok((fb_hwnd, r, false, dpi, cw_dip, ch_dip)),
+                        Err(e) => {
+                            let _ = DestroyWindow(fb_hwnd);
+                            Err(e)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Shared WinDeck Glass Drawing Primitives
+    // ------------------------------------------------------------------------
+
+    unsafe fn draw_g_specular_top(
+        rt: &ID2D1RenderTarget,
+        cache: &GlassBrushCache,
+        rect: GRect,
+        rx: f32,
+        color: GColor,
+        scale: f32,
+    ) {
+        if rect.w <= rx * 2.0 + 2.0 {
+            return;
+        }
+        unsafe {
+            let y = g_snap(rect.y + 0.75, scale);
+            rt.DrawLine(
+                g_pt!(rect.x + rx.min(rect.w * 0.4), y),
+                g_pt!(rect.right() - rx.min(rect.w * 0.4), y),
+                cache.brush(color),
+                1.0,
+                None,
+            );
+        }
+    }
+
+    unsafe fn draw_g_shadow(
+        rt: &ID2D1RenderTarget,
+        cache: &GlassBrushCache,
+        rect: GRect,
+        rx: f32,
+        dy: f32,
+        spread: f32,
+        color: GColor,
+    ) {
+        unsafe {
+            let outer = GRect::new(
+                rect.x - spread,
+                rect.y + dy - spread * 0.25,
+                rect.w + spread * 2.0,
+                rect.h + spread * 1.3,
+            );
+            rt.FillRoundedRectangle(
+                &outer.to_rounded(rx + spread),
+                cache.brush(color.with_alpha(color.a * 0.35)),
+            );
+            let inner = GRect::new(
+                rect.x - spread * 0.3,
+                rect.y + dy * 0.6,
+                rect.w + spread * 0.6,
+                rect.h + spread * 0.45,
+            );
+            rt.FillRoundedRectangle(
+                &inner.to_rounded(rx + spread * 0.3),
+                cache.brush(color.with_alpha(color.a * 0.55)),
+            );
+        }
+    }
+
+    unsafe fn draw_glass_shell_bg(
+        rt: &ID2D1RenderTarget,
+        cache: &mut GlassBrushCache,
+        theme: &GTheme,
+        win_w: f32,
+        win_h: f32,
+        scale: f32,
+        use_acrylic: bool,
+    ) {
+        unsafe {
+            cache.ensure_bg(rt, theme, win_w, win_h, use_acrylic);
+            let full = GRect::new(0.0, 0.0, win_w, win_h);
+            if use_acrylic {
+                rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                rt.FillRectangle(&full.to_d2d(), cache.brush(theme.acrylic_base));
+            } else if let Some(ref bg) = cache.shell_base_grad {
+                rt.FillRectangle(&full.to_d2d(), bg);
+            }
+            for rb in &cache.shell_glows {
+                rt.FillRectangle(&full.to_d2d(), rb);
+            }
+            rt.DrawRectangle(&full.inset(0.5, 0.5).to_d2d(), cache.brush(theme.shell_rim), 1.0, None);
+            draw_g_specular_top(rt, cache, full, 2.0, theme.shell_top_hl, scale);
+        }
+    }
+
+    unsafe fn draw_glass_pane(
+        rt: &ID2D1RenderTarget,
+        cache: &GlassBrushCache,
+        theme: &GTheme,
+        rect: GRect,
+        translucent_left: bool,
+        scale: f32,
+    ) {
+        unsafe {
+            draw_g_shadow(rt, cache, rect, PANE_RX, 4.0, 3.0, theme.shadow.with_alpha(theme.shadow.a * 0.72));
+            if translucent_left {
+                if let Some(ref lg) = cache.left_pane_grad {
+                    lg.SetStartPoint(g_pt!(rect.x, rect.y));
+                    lg.SetEndPoint(g_pt!(rect.x, rect.bottom()));
+                    rt.FillRoundedRectangle(&rect.to_rounded(PANE_RX), lg);
+                } else {
+                    rt.FillRoundedRectangle(&rect.to_rounded(PANE_RX), cache.brush(theme.pane_main_bg));
+                }
+                rt.DrawRoundedRectangle(
+                    &rect.inset(0.5, 0.5).to_rounded(PANE_RX - 0.5),
+                    cache.brush(theme.pane_left_border),
+                    1.0,
+                    None,
+                );
+            } else {
+                rt.FillRoundedRectangle(&rect.to_rounded(PANE_RX), cache.brush(theme.pane_main_bg));
+                rt.DrawRoundedRectangle(
+                    &rect.inset(0.5, 0.5).to_rounded(PANE_RX - 0.5),
+                    cache.brush(theme.pane_main_border),
+                    1.0,
+                    None,
+                );
+            }
+            draw_g_specular_top(rt, cache, rect, PANE_RX, theme.pane_top_hl, scale);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_g_pill_btn(
+        rt: &ID2D1RenderTarget,
+        cache: &mut GlassBrushCache,
+        fonts: &GlassFonts,
+        theme: &GTheme,
+        rect: GRect,
+        label: &str,
+        variant: GPillVariant,
+        hovered: bool,
+        pressed: bool,
+        pill: bool,
+        scale: f32,
+    ) {
+        let r = if pressed { rect.inset(0.5, 0.5) } else { rect };
+        let rx = if pill { r.h * 0.5 } else { 8.0 };
+        unsafe {
+            match variant {
+                GPillVariant::PrimaryGlass => {
+                    draw_g_shadow(rt, cache, r, rx, 2.5, 2.0, theme.accent_glow);
+                    let grad = if hovered {
+                        cache.btn_pri_hover_grad.as_ref()
+                    } else {
+                        cache.btn_pri_grad.as_ref()
+                    };
+                    if let Some(gb) = grad {
+                        gb.SetStartPoint(g_pt!(r.x, r.y));
+                        gb.SetEndPoint(g_pt!(r.x, r.bottom()));
+                        rt.FillRoundedRectangle(&r.to_rounded(rx), gb);
+                    }
+                    draw_g_specular_top(rt, cache, r, rx.min(10.0), GColor::rgba(255, 255, 255, 0.36), scale);
+                    cache.draw_text(rt, label, &fonts.body_center, r, GColor::rgb(255, 255, 255));
+                }
+                GPillVariant::Secondary => {
+                    let bg = if hovered { theme.card_bg } else { theme.panel_alt };
+                    let bd = if hovered { theme.card_border_strong } else { theme.card_border };
+                    rt.FillRoundedRectangle(&r.to_rounded(rx), cache.brush(bg));
+                    rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), cache.brush(bd), 1.0, None);
+                    cache.draw_text(rt, label, &fonts.small_center, r, if hovered { theme.text_ink } else { theme.text_muted });
+                }
+                GPillVariant::AccentSoft => {
+                    let bg = if hovered {
+                        theme.accent_soft.with_alpha((theme.accent_soft.a * 1.45).min(0.42))
+                    } else {
+                        theme.accent_soft
+                    };
+                    rt.FillRoundedRectangle(&r.to_rounded(rx), cache.brush(bg));
+                    rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), cache.brush(theme.accent.with_alpha(0.45)), 1.0, None);
+                    cache.draw_text(rt, label, &fonts.small_center, r, theme.accent);
+                }
+                GPillVariant::OkSoft => {
+                    let bg = theme.status_ok.with_alpha(if hovered { 0.24 } else { 0.15 });
+                    rt.FillRoundedRectangle(&r.to_rounded(rx), cache.brush(bg));
+                    rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), cache.brush(theme.status_ok.with_alpha(0.48)), 1.0, None);
+                    cache.draw_text(rt, label, &fonts.small_center, r, theme.status_ok);
+                }
+                GPillVariant::ActiveChip => {
+                    rt.FillRoundedRectangle(&r.to_rounded(rx), cache.brush(theme.accent_soft));
+                    rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), cache.brush(theme.accent.with_alpha(0.65)), 1.0, None);
+                    cache.draw_text(rt, label, &fonts.small_center, r, theme.accent);
+                }
+                GPillVariant::Ghost => {
+                    if hovered {
+                        rt.FillRoundedRectangle(&r.to_rounded(rx), cache.brush(theme.hover_bg));
+                    }
+                    cache.draw_text(rt, label, &fonts.small_center, r, if hovered { theme.text_ink } else { theme.text_muted });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_g_segmented(
+        rt: &ID2D1RenderTarget,
+        cache: &mut GlassBrushCache,
+        fonts: &GlassFonts,
+        theme: &GTheme,
+        track: GRect,
+        labels: &[&str],
+        selected: usize,
+        hovered_idx: Option<usize>,
+        scale: f32,
+    ) {
+        if labels.is_empty() {
+            return;
+        }
+        unsafe {
+            rt.FillRoundedRectangle(&track.to_rounded(9.0), cache.brush(theme.seg_bg));
+            rt.DrawRoundedRectangle(&track.inset(0.5, 0.5).to_rounded(8.5), cache.brush(theme.card_border), 0.85, None);
+            let seg_w = (track.w - 4.0) / labels.len() as f32;
+            for (i, lbl) in labels.iter().enumerate() {
+                let sr = GRect::new(track.x + 2.0 + i as f32 * seg_w, track.y + 2.0, seg_w, track.h - 4.0);
+                let is_sel = i == selected;
+                let is_hov = hovered_idx == Some(i);
+                if is_sel {
+                    draw_g_shadow(rt, cache, sr, 7.0, 1.5, 1.0, theme.shadow.with_alpha(theme.shadow.a * 0.65));
+                    rt.FillRoundedRectangle(&sr.to_rounded(7.0), cache.brush(theme.seg_active_bg));
+                    draw_g_specular_top(rt, cache, sr, 6.0, theme.seg_active_hl, scale);
+                } else if is_hov {
+                    rt.FillRoundedRectangle(&sr.to_rounded(7.0), cache.brush(theme.hover_bg));
+                }
+                cache.draw_text(
+                    rt,
+                    lbl,
+                    &fonts.small_center,
+                    sr,
+                    if is_sel || is_hov { theme.text_ink } else { theme.text_subtle },
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_g_caption_buttons(
+        rt: &ID2D1RenderTarget,
+        cache: &GlassBrushCache,
+        theme: &GTheme,
+        r_min: GRect,
+        r_max: GRect,
+        r_close: GRect,
+        hovered_kind: Option<u8>,
+        is_maximized: bool,
+        scale: f32,
+    ) {
+        let white = GColor::rgb(255, 255, 255);
+        let st = cache.round_stroke.as_ref();
+        unsafe {
+            let vdiv_x = g_snap(r_min.x - 8.0, scale);
+            rt.DrawLine(
+                g_pt!(vdiv_x, r_min.y + 6.0),
+                g_pt!(vdiv_x, r_min.bottom() - 6.0),
+                cache.brush(theme.card_border),
+                1.0,
+                None,
+            );
+            for (rect, kind) in [(r_min, 0u8), (r_max, 1u8), (r_close, 2u8)] {
+                let hov = hovered_kind == Some(kind);
+                if hov {
+                    let bg = if kind == 2 {
+                        GColor::rgb(0xE8, 0x11, 0x23)
+                    } else {
+                        theme.hover_bg
+                    };
+                    rt.FillRoundedRectangle(&rect.to_rounded(7.0), cache.brush(bg));
+                }
+                let gcol = if hov && kind == 2 {
+                    white
+                } else if hov {
+                    theme.text_ink
+                } else {
+                    theme.text_muted
+                };
+                let b = cache.brush(gcol);
+                let cx = rect.x + rect.w * 0.5;
+                let cy = rect.y + rect.h * 0.5;
+                match kind {
+                    0 => {
+                        let y = g_snap(cy, scale);
+                        rt.DrawLine(g_pt!(cx - 5.0, y), g_pt!(cx + 5.0, y), b, 1.25, st);
+                    }
+                    1 => {
+                        if is_maximized {
+                            let r1 = GRect::new(cx - 4.5, cy - 3.0, 7.5, 7.5);
+                            rt.DrawRoundedRectangle(&r1.to_rounded(1.5), b, 1.2, None);
+                            rt.DrawLine(g_pt!(cx - 2.0, cy - 5.0), g_pt!(cx + 5.0, cy - 5.0), b, 1.2, st);
+                            rt.DrawLine(g_pt!(cx + 5.0, cy - 5.0), g_pt!(cx + 5.0, cy + 2.0), b, 1.2, st);
+                        } else {
+                            let r1 = GRect::new(cx - 4.5, cy - 4.5, 9.0, 9.0);
+                            rt.DrawRoundedRectangle(&r1.to_rounded(1.5), b, 1.25, None);
+                        }
+                    }
+                    _ => {
+                        rt.DrawLine(g_pt!(cx - 4.5, cy - 4.5), g_pt!(cx + 4.5, cy + 4.5), b, 1.35, st);
+                        rt.DrawLine(g_pt!(cx + 4.5, cy - 4.5), g_pt!(cx - 4.5, cy + 4.5), b, 1.35, st);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_g_shimmer_skeleton(
+        rt: &ID2D1RenderTarget,
+        cache: &mut GlassBrushCache,
+        fonts: &GlassFonts,
+        theme: &GTheme,
+        area: GRect,
+        phase: f32,
+        caption: &str,
+    ) {
+        let widths = [0.92f32, 0.84, 0.72, 0.90, 0.66, 0.78, 0.52];
+        let pad_x = 18.0;
+        let mut y = area.y + 18.0;
+        unsafe {
+            // Pill status caption at top
+            let cap_r = GRect::new(area.x + pad_x, y, (area.w - pad_x * 2.0).min(280.0), 26.0);
+            rt.FillRoundedRectangle(&cap_r.to_rounded(13.0), cache.brush(theme.accent_soft));
+            rt.DrawRoundedRectangle(&cap_r.inset(0.5, 0.5).to_rounded(12.5), cache.brush(theme.accent.with_alpha(0.35)), 0.9, None);
+            cache.draw_text(rt, caption, &fonts.small_center, cap_r, theme.accent);
+            y += 42.0;
+
+            let avail_w = (area.w - pad_x * 2.0).max(40.0);
+            for (i, &frac) in widths.iter().enumerate() {
+                if y + 16.0 > area.bottom() - 14.0 {
+                    break;
+                }
+                let bar = GRect::new(area.x + pad_x, y, avail_w * frac, 13.0);
+                let wave = (((phase + i as f32 * 0.14) % 1.0) * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+                let col = theme.shimmer_base.lerp(theme.shimmer_hi, wave * 0.85);
+                rt.FillRoundedRectangle(&bar.to_rounded(6.5), cache.brush(col));
+                y += if i == 2 { 30.0 } else { 23.0 };
+            }
+        }
+    }
+
+    unsafe fn draw_g_image_scan_shimmer(
+        rt: &ID2D1RenderTarget,
+        cache: &GlassBrushCache,
+        theme: &GTheme,
+        area: GRect,
+        phase: f32,
+    ) {
+        let sweep_y = area.y + (area.h + 44.0) * (phase % 1.0) - 22.0;
+        let band = GRect::new(area.x + 8.0, sweep_y, (area.w - 16.0).max(10.0), 24.0);
+        unsafe {
+            rt.PushAxisAlignedClip(&area.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+            rt.FillRoundedRectangle(&band.to_rounded(12.0), cache.brush(theme.accent.with_alpha(0.14)));
+            rt.DrawLine(
+                g_pt!(band.x, sweep_y + 12.0),
+                g_pt!(band.right(), sweep_y + 12.0),
+                cache.brush(theme.accent.with_alpha(0.55)),
+                1.5,
+                None,
+            );
+            rt.PopAxisAlignedClip();
+        }
+    }
+
+    unsafe fn draw_g_toast(
+        rt: &ID2D1RenderTarget,
+        cache: &mut GlassBrushCache,
+        fonts: &GlassFonts,
+        theme: &GTheme,
+        win_w: f32,
+        anchor_bottom: f32,
+        toast: &GlassToast,
+    ) {
+        if Instant::now() >= toast.expires_at {
+            return;
+        }
+        let tw = (estimate_label_w(&toast.message) + 34.0).clamp(180.0, (win_w - 48.0).min(380.0));
+        let th = 38.0;
+        let tr = GRect::new(win_w - 22.0 - tw, anchor_bottom - th - 12.0, tw, th);
+        let sem = match toast.tone {
+            GTone::Ok => theme.status_ok,
+            GTone::Warn => theme.status_warn,
+            GTone::Danger => theme.status_danger,
+            GTone::Accent => theme.accent,
+        };
+        unsafe {
+            draw_g_shadow(rt, cache, tr, 11.0, 4.0, 3.0, GColor::rgba(0, 0, 0, if theme.is_dark { 0.45 } else { 0.14 }));
+            rt.FillRoundedRectangle(&tr.to_rounded(11.0), cache.brush(theme.popover_bg));
+            rt.DrawRoundedRectangle(&tr.inset(0.5, 0.5).to_rounded(10.5), cache.brush(sem.with_alpha(0.48)), 1.0, None);
+            let stripe = GRect::new(tr.x + 1.5, tr.y + 6.0, 4.0, tr.h - 12.0);
+            rt.FillRoundedRectangle(&stripe.to_rounded(2.0), cache.brush(sem));
+            let mr = GRect::new(tr.x + 15.0, tr.y, tr.w - 24.0, tr.h);
+            cache.draw_text(rt, &toast.message, &fonts.small_med, mr, theme.text_ink);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Floating Glass Dropdown Menu
+    // ------------------------------------------------------------------------
+
+    struct GlassDropdown {
+        tag: u8,
+        anchor: GRect,
+        options: Vec<(String, String)>, // (code, zh_label)
+        selected: usize,
+        scroll_idx: usize,
+    }
+
+    impl GlassDropdown {
+        fn max_vis(&self) -> usize {
+            self.options.len().clamp(1, 9)
+        }
+        fn menu_rect(&self, win_w: f32, win_h: f32) -> GRect {
+            let h = self.max_vis() as f32 * 30.0 + 10.0;
+            let w = self.anchor.w.max(162.0);
+            let x = self.anchor.x.min((win_w - w - 12.0).max(12.0));
+            let below = self.anchor.bottom() + 4.0;
+            let y = if below + h <= win_h - 12.0 {
+                below
+            } else {
+                (self.anchor.y - h - 4.0).max(12.0)
+            };
+            GRect::new(x, y, w, h)
+        }
+        fn hit_item(&self, win_w: f32, win_h: f32, px: f32, py: f32) -> Option<usize> {
+            let mr = self.menu_rect(win_w, win_h);
+            if !mr.contains(px, py) {
+                return None;
+            }
+            for vi in 0..self.max_vis() {
+                let idx = self.scroll_idx + vi;
+                if idx >= self.options.len() {
+                    break;
+                }
+                let ir = GRect::new(mr.x + 5.0, mr.y + 5.0 + vi as f32 * 30.0, mr.w - 10.0, 28.0);
+                if ir.contains(px, py) {
+                    return Some(idx);
+                }
+            }
+            None
+        }
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn paint(
+            &self,
+            rt: &ID2D1RenderTarget,
+            cache: &mut GlassBrushCache,
+            fonts: &GlassFonts,
+            theme: &GTheme,
+            win_w: f32,
+            win_h: f32,
+            hovered_opt: Option<usize>,
+            scale: f32,
+        ) {
+            let mr = self.menu_rect(win_w, win_h);
+            unsafe {
+                draw_g_shadow(rt, cache, mr, 10.0, 6.0, 5.0, GColor::rgba(0, 0, 0, if theme.is_dark { 0.52 } else { 0.16 }));
+                rt.FillRoundedRectangle(&mr.to_rounded(10.0), cache.brush(theme.popover_bg));
+                rt.DrawRoundedRectangle(&mr.inset(0.5, 0.5).to_rounded(9.5), cache.brush(theme.card_border_strong), 1.0, None);
+                draw_g_specular_top(rt, cache, mr, 9.0, theme.pane_top_hl, scale);
+                for vi in 0..self.max_vis() {
+                    let idx = self.scroll_idx + vi;
+                    let Some((_, lbl)) = self.options.get(idx) else { break };
+                    let ir = GRect::new(mr.x + 5.0, mr.y + 5.0 + vi as f32 * 30.0, mr.w - 10.0, 28.0);
+                    let is_sel = idx == self.selected;
+                    let is_hov = hovered_opt == Some(idx);
+                    if is_sel {
+                        rt.FillRoundedRectangle(&ir.to_rounded(6.0), cache.brush(theme.accent_soft));
+                    } else if is_hov {
+                        rt.FillRoundedRectangle(&ir.to_rounded(6.0), cache.brush(theme.hover_bg));
+                    }
+                    let tr = GRect::new(ir.x + 10.0, ir.y, ir.w - 24.0, ir.h);
+                    cache.draw_text(rt, lbl, &fonts.small_med, tr, if is_sel { theme.accent } else { theme.text_ink });
+                    if is_sel {
+                        let st = cache.round_stroke.as_ref();
+                        let b = cache.brush(theme.accent);
+                        let cx = ir.right() - 14.0;
+                        let cy = ir.y + ir.h * 0.5;
+                        rt.DrawLine(g_pt!(cx - 4.0, cy), g_pt!(cx - 1.0, cy + 3.2), b, 1.5, st);
+                        rt.DrawLine(g_pt!(cx - 1.0, cy + 3.2), g_pt!(cx + 4.5, cy - 3.5), b, 1.5, st);
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // GPU Image Viewport (Zoom, Pan, Coordinate Mapping, Nearest/Linear Switch)
+    // ------------------------------------------------------------------------
+
+    #[derive(Debug, Clone, Copy)]
+    struct GlassImageViewport {
+        zoom: f32,
+        pan_x: f32,
+        pan_y: f32,
+    }
+
+    impl Default for GlassImageViewport {
+        fn default() -> Self {
+            Self {
+                zoom: 1.0,
+                pan_x: 0.0,
+                pan_y: 0.0,
+            }
+        }
+    }
+
+    impl GlassImageViewport {
+        fn reset(&mut self) {
+            self.zoom = 1.0;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+        }
+
+        fn fit_scale(pane: GRect, img_w: u32, img_h: u32) -> f32 {
+            let pad = 16.0;
+            let aw = (pane.w - pad * 2.0).max(16.0);
+            let ah = (pane.h - pad * 2.0).max(16.0);
+            let fw = img_w.max(1) as f32;
+            let fh = img_h.max(1) as f32;
+            (aw / fw).min(ah / fh).min(2.0)
+        }
+
+        fn image_dest_rect(&self, pane: GRect, img_w: u32, img_h: u32) -> GRect {
+            let base = Self::fit_scale(pane, img_w, img_h);
+            let s = base * self.zoom.clamp(0.25, 8.0);
+            let dw = img_w.max(1) as f32 * s;
+            let dh = img_h.max(1) as f32 * s;
+            let cx = pane.x + pane.w * 0.5 + self.pan_x;
+            let cy = pane.y + pane.h * 0.5 + self.pan_y;
+            GRect::new(cx - dw * 0.5, cy - dh * 0.5, dw, dh)
+        }
+
+        fn screen_to_image(&self, pane: GRect, img_w: u32, img_h: u32, sx: f32, sy: f32) -> Option<(f32, f32)> {
+            let dr = self.image_dest_rect(pane, img_w, img_h);
+            if dr.w <= 1.0 || dr.h <= 1.0 || !pane.contains(sx, sy) {
+                return None;
+            }
+            let ix = ((sx - dr.x) / dr.w) * img_w as f32;
+            let iy = ((sy - dr.y) / dr.h) * img_h as f32;
+            if ix >= -6.0 && ix <= img_w as f32 + 6.0 && iy >= -6.0 && iy <= img_h as f32 + 6.0 {
+                Some((ix.clamp(0.0, img_w as f32), iy.clamp(0.0, img_h as f32)))
+            } else {
+                None
+            }
+        }
+
+        fn image_rect_to_screen(&self, pane: GRect, img_w: u32, img_h: u32, r: RectF) -> GRect {
+            let dr = self.image_dest_rect(pane, img_w, img_h);
+            let sx = dr.w / img_w.max(1) as f32;
+            let sy = dr.h / img_h.max(1) as f32;
+            GRect::new(dr.x + r.x * sx, dr.y + r.y * sy, r.width * sx, r.height * sy)
+        }
+
+        fn zoom_at(&mut self, pane: GRect, img_w: u32, img_h: u32, cursor_x: f32, cursor_y: f32, factor: f32) {
+            let old_z = self.zoom;
+            let new_z = (old_z * factor).clamp(0.25, 8.0);
+            if (new_z - old_z).abs() < 1e-4 {
+                return;
+            }
+            let old_r = self.image_dest_rect(pane, img_w, img_h);
+            let rel_x = (cursor_x - (old_r.x + old_r.w * 0.5)) / old_z;
+            let rel_y = (cursor_y - (old_r.y + old_r.h * 0.5)) / old_z;
+            self.zoom = new_z;
+            self.pan_x -= rel_x * (new_z - old_z);
+            self.pan_y -= rel_y * (new_z - old_z);
+            if (self.zoom - 1.0).abs() < 0.03 {
+                self.zoom = 1.0;
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+            }
+        }
+
+        unsafe fn paint_bitmap(
+            &self,
+            rt: &ID2D1RenderTarget,
+            cache: &GlassBrushCache,
+            theme: &GTheme,
+            pane: GRect,
+            bmp: &ID2D1Bitmap,
+            img_w: u32,
+            img_h: u32,
+        ) {
+            let dr = self.image_dest_rect(pane, img_w, img_h);
+            let src = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: img_w as f32,
+                bottom: img_h as f32,
+            };
+            let dst = dr.to_d2d();
+            let interp = if self.zoom >= 3.0 {
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+            } else {
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+            };
+            unsafe {
+                draw_g_shadow(rt, cache, dr, 6.0, 4.0, 4.0, GColor::rgba(0, 0, 0, if theme.is_dark { 0.42 } else { 0.14 }));
+                rt.DrawBitmap(bmp, Some(&dst), 1.0, interp, Some(&src));
+                rt.DrawRoundedRectangle(&dr.inset(-0.5, -0.5).to_rounded(4.0), cache.brush(theme.card_border_strong), 1.0, None);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Native DirectWrite Multiline Editable Text Surface (`GlassTextEditor`)
+    // ------------------------------------------------------------------------
+
+    fn utf16_to_byte(s: &str, u16_idx: usize) -> usize {
+        let mut units = 0usize;
+        for (bi, ch) in s.char_indices() {
+            if units >= u16_idx {
+                return bi;
+            }
+            units += ch.len_utf16();
+        }
+        s.len()
+    }
+
+    fn utf16_len(s: &str) -> usize {
+        s.encode_utf16().count()
+    }
+
+    struct GlassTextEditor {
+        text: String,
+        undo_stack: Vec<String>,
+        caret_u16: usize,
+        anchor_u16: usize,
+        scroll_y: f32,
+        content_h: f32,
+        focused: bool,
+        dragging_sel: bool,
+        read_only: bool,
+        pending_hi_surrogate: Option<u16>,
+        rev: u64,
+        cached_layout: Option<IDWriteTextLayout>,
+        cached_rev: u64,
+        cached_w: f32,
+        cached_font_sz: f32,
+    }
+
+    impl GlassTextEditor {
+        fn new(initial: String, read_only: bool) -> Self {
+            let len = utf16_len(&initial);
+            Self {
+                text: initial,
+                undo_stack: Vec::new(),
+                caret_u16: len,
+                anchor_u16: len,
+                scroll_y: 0.0,
+                content_h: 24.0,
+                focused: false,
+                dragging_sel: false,
+                read_only,
+                pending_hi_surrogate: None,
+                rev: 1,
+                cached_layout: None,
+                cached_rev: 0,
+                cached_w: 0.0,
+                cached_font_sz: 0.0,
+            }
+        }
+
+        fn clear_com(&mut self) {
+            self.cached_layout = None;
+            self.cached_rev = 0;
+        }
+
+        fn push_undo(&mut self) {
+            if self.undo_stack.last().map(String::as_str) != Some(self.text.as_str()) {
+                if self.undo_stack.len() >= 40 {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack.push(self.text.clone());
+            }
+        }
+
+        fn set_text_preserve_undo(&mut self, next: String) {
+            if next == self.text {
+                return;
+            }
+            self.push_undo();
+            self.text = next;
+            let len = utf16_len(&self.text);
+            self.caret_u16 = self.caret_u16.min(len);
+            self.anchor_u16 = self.caret_u16;
+            self.rev = self.rev.wrapping_add(1);
+        }
+
+        fn set_text_reset(&mut self, next: String) {
+            self.text = next;
+            self.undo_stack.clear();
+            self.caret_u16 = 0;
+            self.anchor_u16 = 0;
+            self.scroll_y = 0.0;
+            self.rev = self.rev.wrapping_add(1);
+        }
+
+        fn sel_u16(&self) -> (usize, usize) {
+            (self.anchor_u16.min(self.caret_u16), self.anchor_u16.max(self.caret_u16))
+        }
+
+        fn has_selection(&self) -> bool {
+            self.anchor_u16 != self.caret_u16
+        }
+
+        fn selected_text(&self) -> String {
+            let (lo, hi) = self.sel_u16();
+            if lo >= hi {
+                return String::new();
+            }
+            let b0 = utf16_to_byte(&self.text, lo);
+            let b1 = utf16_to_byte(&self.text, hi);
+            self.text[b0..b1].to_string()
+        }
+
+        fn set_selection_u16(&mut self, start: usize, end: usize) {
+            let max = utf16_len(&self.text);
+            self.anchor_u16 = start.min(max);
+            self.caret_u16 = end.min(max);
+        }
+
+        fn select_all(&mut self) {
+            self.anchor_u16 = 0;
+            self.caret_u16 = utf16_len(&self.text);
+        }
+
+        fn replace_selection(&mut self, insert: &str) -> bool {
+            if self.read_only {
+                return false;
+            }
+            self.push_undo();
+            let (lo, hi) = self.sel_u16();
+            let b0 = utf16_to_byte(&self.text, lo);
+            let b1 = utf16_to_byte(&self.text, hi);
+            self.text.replace_range(b0..b1, insert);
+            let next_pos = lo + utf16_len(insert);
+            self.caret_u16 = next_pos;
+            self.anchor_u16 = next_pos;
+            self.rev = self.rev.wrapping_add(1);
+            true
+        }
+
+        fn backspace(&mut self) -> bool {
+            if self.read_only {
+                return false;
+            }
+            if self.has_selection() {
+                return self.replace_selection("");
+            }
+            if self.caret_u16 == 0 {
+                return false;
+            }
+            self.push_undo();
+            let cur_b = utf16_to_byte(&self.text, self.caret_u16);
+            if let Some((prev_b, ch)) = self.text[..cur_b].char_indices().next_back() {
+                self.text.replace_range(prev_b..cur_b, "");
+                self.caret_u16 = self.caret_u16.saturating_sub(ch.len_utf16());
+                self.anchor_u16 = self.caret_u16;
+                self.rev = self.rev.wrapping_add(1);
+                return true;
+            }
+            false
+        }
+
+        fn delete_forward(&mut self) -> bool {
+            if self.read_only {
+                return false;
+            }
+            if self.has_selection() {
+                return self.replace_selection("");
+            }
+            let cur_b = utf16_to_byte(&self.text, self.caret_u16);
+            if cur_b >= self.text.len() {
+                return false;
+            }
+            self.push_undo();
+            if let Some(ch) = self.text[cur_b..].chars().next() {
+                self.text.replace_range(cur_b..cur_b + ch.len_utf8(), "");
+                self.rev = self.rev.wrapping_add(1);
+                return true;
+            }
+            false
+        }
+
+        fn undo(&mut self) -> bool {
+            if self.read_only {
+                return false;
+            }
+            if let Some(prev) = self.undo_stack.pop() {
+                self.text = prev;
+                let len = utf16_len(&self.text);
+                self.caret_u16 = self.caret_u16.min(len);
+                self.anchor_u16 = self.caret_u16;
+                self.rev = self.rev.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn move_left(&mut self, shift: bool) {
+            if !shift && self.has_selection() {
+                let (lo, _) = self.sel_u16();
+                self.caret_u16 = lo;
+                self.anchor_u16 = lo;
+                return;
+            }
+            let cur_b = utf16_to_byte(&self.text, self.caret_u16);
+            if let Some((_, ch)) = self.text[..cur_b].char_indices().next_back() {
+                self.caret_u16 = self.caret_u16.saturating_sub(ch.len_utf16());
+            }
+            if !shift {
+                self.anchor_u16 = self.caret_u16;
+            }
+        }
+
+        fn move_right(&mut self, shift: bool) {
+            if !shift && self.has_selection() {
+                let (_, hi) = self.sel_u16();
+                self.caret_u16 = hi;
+                self.anchor_u16 = hi;
+                return;
+            }
+            let cur_b = utf16_to_byte(&self.text, self.caret_u16);
+            if let Some(ch) = self.text[cur_b..].chars().next() {
+                self.caret_u16 += ch.len_utf16();
+            }
+            if !shift {
+                self.anchor_u16 = self.caret_u16;
+            }
+        }
+
+        fn handle_char_unit(&mut self, unit: u16) -> bool {
+            if self.read_only {
+                return false;
+            }
+            if (0xD800..=0xDBFF).contains(&unit) {
+                self.pending_hi_surrogate = Some(unit);
+                return false;
+            }
+            let ch = if let Some(hi) = self.pending_hi_surrogate.take() {
+                if (0xDC00..=0xDFFF).contains(&unit) {
+                    std::char::decode_utf16([hi, unit]).next().and_then(Result::ok)
+                } else {
+                    char::from_u32(unit as u32)
+                }
+            } else {
+                char::from_u32(unit as u32)
+            };
+            let Some(c) = ch else { return false };
+            if c.is_control() {
+                return false;
+            }
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            self.replace_selection(s)
+        }
+
+        fn ensure_layout(
+            &mut self,
+            dwrite: &IDWriteFactory,
+            font_family: &str,
+            font_size: f32,
+            inner_w: f32,
+        ) -> Option<&IDWriteTextLayout> {
+            let w = inner_w.max(40.0);
+            let needs = self.cached_layout.is_none()
+                || self.cached_rev != self.rev
+                || (self.cached_w - w).abs() > 0.75
+                || (self.cached_font_sz - font_size).abs() > 0.1;
+            if needs {
+                let fw = to_wide(font_family);
+                let lw = to_wide("zh-CN");
+                let wide: Vec<u16> = self.text.encode_utf16().collect();
+                let built = unsafe {
+                    let fmt = dwrite
+                        .CreateTextFormat(
+                            PCWSTR(fw.as_ptr()),
+                            None,
+                            DWRITE_FONT_WEIGHT_NORMAL,
+                            DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            font_size,
+                            PCWSTR(lw.as_ptr()),
+                        )
+                        .ok()?;
+                    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    let _ = fmt.SetLineSpacing(
+                        DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                        font_size * 1.56,
+                        font_size * 1.18,
+                    );
+                    let layout = dwrite.CreateTextLayout(&wide, &fmt, w, 100_000.0).ok()?;
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    if layout.GetMetrics(&mut m).is_ok() {
+                        self.content_h = m.height.max(font_size * 1.6);
+                    }
+                    layout
+                };
+                self.cached_layout = Some(built);
+                self.cached_rev = self.rev;
+                self.cached_w = w;
+                self.cached_font_sz = font_size;
+            }
+            self.cached_layout.as_ref()
+        }
+
+        fn clamp_scroll(&mut self, viewport_h: f32) {
+            let max_s = (self.content_h - viewport_h + 16.0).max(0.0);
+            self.scroll_y = self.scroll_y.clamp(0.0, max_s);
+        }
+
+        fn scroll_by(&mut self, dy: f32, viewport_h: f32) {
+            self.scroll_y += dy;
+            self.clamp_scroll(viewport_h);
+        }
+
+        fn hit_test_pos(
+            &mut self,
+            dwrite: &IDWriteFactory,
+            font_family: &str,
+            font_size: f32,
+            box_rect: GRect,
+            px: f32,
+            py: f32,
+        ) -> usize {
+            let inner = box_rect.inset(14.0, 12.0);
+            let scroll = self.scroll_y;
+            let Some(layout) = self.ensure_layout(dwrite, font_family, font_size, inner.w) else {
+                return utf16_len(&self.text);
+            };
+            let mut trailing = BOOL(0);
+            let mut inside = BOOL(0);
+            let mut hm = DWRITE_HIT_TEST_METRICS::default();
+            unsafe {
+                if layout
+                    .HitTestPoint(px - inner.x, py - inner.y + scroll, &mut trailing, &mut inside, &mut hm)
+                    .is_ok()
+                {
+                    let pos = hm.textPosition as usize + usize::from(trailing.as_bool());
+                    return pos.min(utf16_len(&self.text));
+                }
+            }
+            utf16_len(&self.text)
+        }
+
+        fn move_vertical(
+            &mut self,
+            dwrite: &IDWriteFactory,
+            font_family: &str,
+            font_size: f32,
+            box_rect: GRect,
+            up: bool,
+            shift: bool,
+        ) {
+            let inner = box_rect.inset(14.0, 12.0);
+            let caret = self.caret_u16 as u32;
+            let next_pos = {
+                let Some(layout) = self.ensure_layout(dwrite, font_family, font_size, inner.w) else {
+                    return;
+                };
+                let mut cx = 0.0f32;
+                let mut cy = 0.0f32;
+                let mut hm = DWRITE_HIT_TEST_METRICS::default();
+                unsafe {
+                    if layout.HitTestTextPosition(caret, false, &mut cx, &mut cy, &mut hm).is_err() {
+                        return;
+                    }
+                    let target_y = if up {
+                        (cy - hm.height * 0.7).max(0.0)
+                    } else {
+                        cy + hm.height * 1.4
+                    };
+                    let mut trailing = BOOL(0);
+                    let mut inside = BOOL(0);
+                    let mut hm2 = DWRITE_HIT_TEST_METRICS::default();
+                    if layout.HitTestPoint(cx, target_y, &mut trailing, &mut inside, &mut hm2).is_ok() {
+                        (hm2.textPosition as usize + usize::from(trailing.as_bool())).min(utf16_len(&self.text))
+                    } else {
+                        return;
+                    }
+                }
+            };
+            self.caret_u16 = next_pos;
+            if !shift {
+                self.anchor_u16 = next_pos;
+            }
+        }
+
+        fn ensure_caret_visible(
+            &mut self,
+            dwrite: &IDWriteFactory,
+            font_family: &str,
+            font_size: f32,
+            box_rect: GRect,
+        ) {
+            let inner = box_rect.inset(14.0, 12.0);
+            let caret = self.caret_u16 as u32;
+            let caret_span = {
+                let Some(layout) = self.ensure_layout(dwrite, font_family, font_size, inner.w) else {
+                    return;
+                };
+                let mut cx = 0.0f32;
+                let mut cy = 0.0f32;
+                let mut hm = DWRITE_HIT_TEST_METRICS::default();
+                unsafe {
+                    layout
+                        .HitTestTextPosition(caret, false, &mut cx, &mut cy, &mut hm)
+                        .ok()
+                        .map(|()| (cy, hm.height))
+                }
+            };
+            if let Some((cy, h)) = caret_span {
+                if cy < self.scroll_y {
+                    self.scroll_y = cy;
+                } else if cy + h > self.scroll_y + inner.h {
+                    self.scroll_y = (cy + h - inner.h + 8.0).max(0.0);
+                }
+            }
+            self.clamp_scroll(inner.h);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn paint(
+            &mut self,
+            rt: &ID2D1RenderTarget,
+            cache: &mut GlassBrushCache,
+            dwrite: &IDWriteFactory,
+            fonts: &GlassFonts,
+            theme: &GTheme,
+            rect: GRect,
+            font_size: f32,
+            caret_visible: bool,
+            placeholder: &str,
+        ) {
+            let inner = rect.inset(14.0, 12.0);
+            self.clamp_scroll(inner.h);
+            let scroll = self.scroll_y;
+            let (sel_lo, sel_hi) = self.sel_u16();
+            let caret = self.caret_u16;
+            let focused = self.focused;
+            let read_only = self.read_only;
+            let is_empty = self.text.is_empty();
+
+            unsafe {
+                // Recessed Liquid Glass surface
+                rt.FillRoundedRectangle(&rect.to_rounded(12.0), cache.brush(theme.surface_bg.with_alpha(if theme.is_dark { 0.88 } else { 0.94 })));
+                let bd = if focused { theme.accent.with_alpha(0.75) } else { theme.card_border };
+                rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded(11.5), cache.brush(bd), 1.0, None);
+
+                rt.PushAxisAlignedClip(&rect.inset(2.0, 2.0).to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+
+                if is_empty {
+                    let pr = GRect::new(inner.x, inner.y, inner.w, 24.0);
+                    cache.draw_text(rt, placeholder, &fonts.body_med, pr, theme.text_subtle);
+                }
+
+                if let Some(layout) = self.ensure_layout(dwrite, &fonts.ui_family, font_size, inner.w).cloned() {
+                    // Selection highlight capsules
+                    if sel_hi > sel_lo {
+                        let mut actual = 0u32;
+                        let mut buf = vec![DWRITE_HIT_TEST_METRICS::default(); 32];
+                        let _ = layout.HitTestTextRange(
+                            sel_lo as u32,
+                            (sel_hi - sel_lo) as u32,
+                            inner.x,
+                            inner.y - scroll,
+                            Some(&mut buf),
+                            &mut actual,
+                        );
+                        if actual as usize > buf.len() {
+                            buf.resize(actual as usize, DWRITE_HIT_TEST_METRICS::default());
+                            let _ = layout.HitTestTextRange(
+                                sel_lo as u32,
+                                (sel_hi - sel_lo) as u32,
+                                inner.x,
+                                inner.y - scroll,
+                                Some(&mut buf),
+                                &mut actual,
+                            );
+                        }
+                        let sel_col = if theme.is_dark {
+                            GColor::rgba(56, 152, 255, 0.34)
+                        } else {
+                            GColor::rgba(0, 113, 227, 0.22)
+                        };
+                        let sb = cache.brush(sel_col);
+                        for m in buf.iter().take(actual as usize) {
+                            let sr = GRect::new(m.left - 1.0, m.top, (m.width + 2.0).max(4.0), m.height);
+                            if sr.bottom() >= rect.y && sr.y <= rect.bottom() {
+                                rt.FillRoundedRectangle(&sr.to_rounded(3.5), sb);
+                            }
+                        }
+                    }
+
+                    // Crisp DirectWrite text layout
+                    if !is_empty {
+                        rt.DrawTextLayout(
+                            g_pt!(inner.x, inner.y - scroll),
+                            &layout,
+                            cache.brush(theme.text_ink),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+
+                    // Blinking accent caret
+                    if focused && caret_visible && !read_only {
+                        let mut cx = 0.0f32;
+                        let mut cy = 0.0f32;
+                        let mut hm = DWRITE_HIT_TEST_METRICS::default();
+                        if layout.HitTestTextPosition(caret as u32, false, &mut cx, &mut cy, &mut hm).is_ok() {
+                            let x = inner.x + cx;
+                            let y = inner.y - scroll + cy + 1.0;
+                            let h = hm.height.max(font_size * 1.15) - 2.0;
+                            rt.FillRoundedRectangle(
+                                &GRect::new(x - 0.8, y, 1.8, h).to_rounded(0.9),
+                                cache.brush(theme.accent),
+                            );
+                        }
+                    }
+                }
+
+                // Thin 6 DIP overlay pill scrollbar
+                if self.content_h > inner.h + 4.0 {
+                    let track_h = (rect.h - 14.0).max(20.0);
+                    let ratio = (inner.h / self.content_h).clamp(0.10, 1.0);
+                    let th = (track_h * ratio).max(24.0);
+                    let max_s = (self.content_h - inner.h + 16.0).max(1.0);
+                    let ty = rect.y + 7.0 + (track_h - th) * (scroll / max_s).clamp(0.0, 1.0);
+                    let thumb = GRect::new(rect.right() - 8.5, ty, 5.0, th);
+                    rt.FillRoundedRectangle(&thumb.to_rounded(2.5), cache.brush(theme.scroll_thumb));
+                }
+
+                rt.PopAxisAlignedClip();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Win32 Clipboard Read, Shell URL Open & Developer Text Cleanup Utilities
+    // ------------------------------------------------------------------------
+
+    fn read_clipboard_text_win32(owner: HWND) -> Option<String> {
+        unsafe {
+            if OpenClipboard(Some(owner)).is_err() {
+                return None;
+            }
+            let res = (|| -> Option<String> {
+                let h = GetClipboardData(13).ok()?;
+                let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0)) as *const u16;
+                if ptr.is_null() {
+                    return None;
+                }
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 262_144 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0));
+                Some(s)
+            })();
+            let _ = CloseClipboard();
+            res
+        }
+    }
+
+    fn open_url_win32(owner: HWND, url: &str) {
+        let verb = to_wide("open");
+        let target = to_wide(url);
+        unsafe {
+            let _ = ShellExecuteW(
+                Some(owner),
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    /// Bob-style identifier splitter: `renderTranslatedImage` / `win_http_pool` -> space-separated words.
+    fn split_code_identifiers(input: &str) -> String {
+        let mut out = String::with_capacity(input.len() + 16);
+        let chars: Vec<char> = input.chars().collect();
+        for (i, &c) in chars.iter().enumerate() {
+            if c == '_' || c == '-' {
+                out.push(' ');
+                continue;
+            }
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+                if (prev.is_ascii_lowercase() && c.is_ascii_uppercase())
+                    || (prev.is_ascii_uppercase() && c.is_ascii_uppercase() && next_lower)
+                {
+                    out.push(' ');
+                }
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    fn merge_hard_line_breaks(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for (i, raw_line) in input.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                if !out.ends_with("\n\n") && !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                continue;
+            }
+            if i > 0 && !out.is_empty() && !out.ends_with('\n') {
+                let last_c = out.chars().last().unwrap_or(' ');
+                let first_c = line.chars().next().unwrap_or(' ');
+                if last_c == '-' && first_c.is_ascii_lowercase() {
+                    out.pop();
+                } else if last_c.is_ascii_alphanumeric() && first_c.is_ascii_alphanumeric() {
+                    out.push(' ');
+                }
+            }
+            out.push_str(line);
+        }
+        out
+    }
+
+    #[inline]
+    fn span_bounds_f(s: &OcrTextSpan) -> RectF {
+        RectF::new(
+            s.bounds.x as f32,
+            s.bounds.y as f32,
+            s.bounds.width.max(1) as f32,
+            s.bounds.height.max(1) as f32,
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Offscreen WIC 150% HiDPI PNG Exporter (Shared by OCR & Translate Previews)
+    // ------------------------------------------------------------------------
+
+    fn render_wic_to_rgba<F>(
+        w_dip: f32,
+        h_dip: f32,
+        dpi: f32,
+        font_pref: &str,
+        paint_fn: F,
+    ) -> Result<(u32, u32, Vec<u8>), FeatureWindowError>
+    where
+        F: FnOnce(&ID2D1RenderTarget, &mut GlassBrushCache, &IDWriteFactory, &GlassFonts, f32) -> Result<(), FeatureWindowError>,
+    {
+        let scale = dpi / 96.0;
+        let px_w = (w_dip * scale).round().max(1.0) as u32;
+        let px_h = (h_dip * scale).round().max(1.0) as u32;
+
+        // SAFETY: Strictly scoped COM lifecycle; every D2D/DWrite/WIC interface drops BEFORE CoUninitialize!
+        let rgba = unsafe {
+            let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let com_owned = com_hr.is_ok();
+            if !com_owned && com_hr != RPC_E_CHANGED_MODE {
+                return Err(FeatureWindowError::Window(format!("CoInitializeEx: {com_hr:?}")));
+            }
+            let res = (|| -> Result<Vec<u8>, FeatureWindowError> {
+                let wic: IWICImagingFactory =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|e| FeatureWindowError::Window(format!("WIC: {e}")))?;
+                let bmp = wic
+                    .CreateBitmap(px_w, px_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)
+                    .map_err(|e| FeatureWindowError::Window(format!("CreateBitmap: {e}")))?;
+                let opts = D2D1_FACTORY_OPTIONS { debugLevel: D2D1_DEBUG_LEVEL_NONE };
+                let d2d_factory: ID2D1Factory1 =
+                    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&opts))
+                        .map_err(|e| FeatureWindowError::Window(format!("D2D1: {e}")))?;
+                let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                    .map_err(|e| FeatureWindowError::Window(format!("DWrite: {e}")))?;
+                let fonts = GlassFonts::create(&dwrite, font_pref)?;
+                let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                    minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                };
+                let rt: ID2D1RenderTarget = d2d_factory
+                    .CreateWicBitmapRenderTarget(&bmp, &rt_props)
+                    .map_err(|e| FeatureWindowError::Window(format!("CreateWicBitmapRenderTarget: {e}")))?;
+                let mut cache = GlassBrushCache::create(&rt, &d2d_factory)
+                    .ok_or_else(|| FeatureWindowError::Window("GlassBrushCache init".into()))?;
+
+                paint_fn(&rt, &mut cache, &dwrite, &fonts, scale)?;
+
+                drop(cache);
+                drop(rt);
+                drop(fonts);
+
+                let rc = WICRect { X: 0, Y: 0, Width: px_w as i32, Height: px_h as i32 };
+                let lock = bmp
+                    .Lock(&rc, WICBitmapLockRead.0 as u32)
+                    .map_err(|e| FeatureWindowError::Window(format!("WIC Lock: {e}")))?;
+                let stride = lock
+                    .GetStride()
+                    .map_err(|e| FeatureWindowError::Window(format!("GetStride: {e}")))?
+                    as usize;
+                let mut buf_size = 0u32;
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                lock.GetDataPointer(&mut buf_size, &mut data_ptr)
+                    .map_err(|e| FeatureWindowError::Window(format!("GetDataPointer: {e}")))?;
+                let src = std::slice::from_raw_parts(data_ptr, buf_size as usize);
+                let mut out = vec![0u8; (px_w as usize) * (px_h as usize) * 4];
+                for y in 0..px_h as usize {
+                    let srow = &src[y * stride..y * stride + (px_w as usize) * 4];
+                    let drow = &mut out[y * (px_w as usize) * 4..(y + 1) * (px_w as usize) * 4];
+                    for x in 0..px_w as usize {
+                        let b = srow[x * 4];
+                        let g = srow[x * 4 + 1];
+                        let r = srow[x * 4 + 2];
+                        let a = srow[x * 4 + 3];
+                        if a == 255 {
+                            drow[x * 4] = r;
+                            drow[x * 4 + 1] = g;
+                            drow[x * 4 + 2] = b;
+                            drow[x * 4 + 3] = 255;
+                        } else if a > 0 {
+                            let af = a as f32 / 255.0;
+                            drow[x * 4] = (r as f32 / af).round().clamp(0.0, 255.0) as u8;
+                            drow[x * 4 + 1] = (g as f32 / af).round().clamp(0.0, 255.0) as u8;
+                            drow[x * 4 + 2] = (b as f32 / af).round().clamp(0.0, 255.0) as u8;
+                            drow[x * 4 + 3] = a;
+                        }
+                    }
+                }
+                drop(lock);
+                drop(bmp);
+                drop(dwrite);
+                drop(d2d_factory);
+                drop(wic);
+                Ok(out)
+            })();
+            if com_owned {
+                CoUninitialize();
+            }
+            res?
+        };
+        Ok((px_w, px_h, rgba))
+    }
+
+    fn write_rgba_png(out_path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), FeatureWindowError> {
+        if let Some(p) = out_path.parent()
+            && !p.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let file = std::fs::File::create(out_path)?;
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc
+            .write_header()
+            .map_err(|e| FeatureWindowError::Other(format!("PNG header: {e}")))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| FeatureWindowError::Other(format!("PNG data: {e}")))?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // A. Liquid Glass Async OCR Window (`open_ocr_window_async_impl`)
+    // ========================================================================
+
+    const OCR_DEFAULT_W: f32 = 1060.0;
+    const OCR_DEFAULT_H: f32 = 680.0;
+    const OCR_MIN_W: f32 = 780.0;
+    const OCR_MIN_H: f32 = 500.0;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OcrHit {
+        CapMin,
+        CapMax,
+        CapClose,
+        LangPicker,
+        ToggleImage,
+        FontDec,
+        FontInc,
+        Topmost,
+        QrOpen,
+        QrCopy,
+        QrDismiss,
+        Splitter,
+        ImageCanvas,
+        ZoomOut,
+        ZoomReset,
+        ZoomIn,
+        CopyImage,
+        LayoutSeg(usize),
+        ToggleSpaces,
+        CyclePunct,
+        ToggleVertical,
+        TranslateBtn,
+        TtsBtn,
+        ExportWavBtn,
+        Editor,
+        ToggleCopyCloses,
+        CopySelBtn,
+        CopyAllBtn,
+        CopyAndCloseBtn,
+        DropdownItem(usize),
+    }
+
+    enum DeferredOcrAction {
+        Minimize,
+        ToggleMaximize,
+        ToggleTopmost,
+        OpenQrUrl(String),
+        TranslateText(String, Option<OcrResult>),
+        ExportWav,
+        CopyImageToClipboard,
+    }
+
+    struct OcrGlassLayout {
+        win_w: f32,
+        win_h: f32,
+        topbar: GRect,
+        badge: GRect,
+        lang_btn: GRect,
+        status_pill: GRect,
+        toggle_img_btn: GRect,
+        font_dec_btn: GRect,
+        font_inc_btn: GRect,
+        topmost_btn: GRect,
+        cap_min: GRect,
+        cap_max: GRect,
+        cap_close: GRect,
+        qr_banner: Option<GRect>,
+        qr_open_btn: Option<GRect>,
+        qr_copy_btn: Option<GRect>,
+        qr_dismiss_btn: Option<GRect>,
+        left_pane: Option<GRect>,
+        image_canvas: Option<GRect>,
+        splitter: Option<GRect>,
+        zoom_hud: Option<GRect>,
+        zoom_out_btn: Option<GRect>,
+        zoom_reset_btn: Option<GRect>,
+        zoom_in_btn: Option<GRect>,
+        copy_img_btn: Option<GRect>,
+        right_pane: GRect,
+        layout_seg: GRect,
+        spaces_chip: GRect,
+        punct_chip: GRect,
+        vert_chip: GRect,
+        translate_btn: GRect,
+        tts_btn: GRect,
+        wav_btn: GRect,
+        editor_rect: GRect,
+        footer_rect: GRect,
+        copy_closes_chip: GRect,
+        copy_sel_btn: Option<GRect>,
+        copy_all_btn: GRect,
+        copy_close_btn: GRect,
+    }
+
+    struct OcrGlassState {
+        frame: RgbaFrame,
+        ctrl: OcrWindowState,
+        spans: Vec<OcrTextSpan>,
+        qr_results: Vec<BarcodeResult>,
+        qr_dismissed: bool,
+        editor: GlassTextEditor,
+        viewport: GlassImageViewport,
+        is_dark: bool,
+        backdrop_active: bool,
+        is_maximized: bool,
+        topmost: bool,
+        splitter_ratio: f32,
+        font_size: f32,
+        loading_ocr: bool,
+        ocr_elapsed_ms: Option<u64>,
+        ocr_error: Option<String>,
+        shimmer_phase: f32,
+        caret_visible: bool,
+        hovered_span: Option<usize>,
+        sel_anchor_span: Option<usize>,
+        sel_focus_span: Option<usize>,
+        dragging_text_on_image: bool,
+        dragging_pan: Option<(f32, f32, f32, f32)>,
+        dragging_splitter: bool,
+        hover: Option<OcrHit>,
+        pressed: Option<OcrHit>,
+        dropdown: Option<GlassDropdown>,
+        toast: Option<GlassToast>,
+        tts_busy: Arc<AtomicBool>,
+        active_gen: Arc<AtomicU64>,
+    }
+
+    impl OcrGlassState {
+        fn new(
+            frame: RgbaFrame,
+            cached_ocr: Option<OcrResult>,
+            initial_lang: Option<String>,
+            config: &AppConfig,
+            dark_override: Option<bool>,
+        ) -> Self {
+            let has_cached = cached_ocr.is_some();
+            let initial_ocr = cached_ocr.unwrap_or_else(|| OcrResult {
+                language_tag: initial_lang
+                    .clone()
+                    .unwrap_or_else(|| config.system.ocr.default_language.clone()),
+                image_width: frame.width,
+                image_height: frame.height,
+                blocks: Vec::new(),
+            });
+            let mut ctrl = OcrWindowState::new(initial_ocr, config);
+            if let Some(l) = initial_lang {
+                ctrl.language_tag = l;
+            }
+            let (formatted, spans) = if has_cached {
+                format_ocr_with_spans(
+                    &ctrl.ocr,
+                    ctrl.layout,
+                    ctrl.remove_spaces,
+                    ctrl.punctuation,
+                    ctrl.vertical_order,
+                )
+            } else {
+                (String::new(), Vec::new())
+            };
+            ctrl.text = formatted.clone();
+            Self {
+                frame,
+                ctrl,
+                spans,
+                qr_results: Vec::new(),
+                qr_dismissed: false,
+                editor: GlassTextEditor::new(formatted, false),
+                viewport: GlassImageViewport::default(),
+                is_dark: resolve_dark(config.appearance.theme_mode, dark_override),
+                backdrop_active: false,
+                is_maximized: false,
+                topmost: false,
+                splitter_ratio: 0.46,
+                font_size: 13.5,
+                loading_ocr: !has_cached,
+                ocr_elapsed_ms: if has_cached { Some(0) } else { None },
+                ocr_error: None,
+                shimmer_phase: 0.0,
+                caret_visible: true,
+                hovered_span: None,
+                sel_anchor_span: None,
+                sel_focus_span: None,
+                dragging_text_on_image: false,
+                dragging_pan: None,
+                dragging_splitter: false,
+                hover: None,
+                pressed: None,
+                dropdown: None,
+                toast: None,
+                tts_busy: Arc::new(AtomicBool::new(false)),
+                active_gen: Arc::new(AtomicU64::new(1)),
+            }
+        }
+
+        fn apply_ocr_result(&mut self, ocr: OcrResult, elapsed_ms: u64) {
+            self.loading_ocr = false;
+            self.ocr_error = None;
+            self.ocr_elapsed_ms = Some(elapsed_ms);
+            self.ctrl.set_ocr_result(ocr);
+            self.rebuild_formatted_spans(true);
+        }
+
+        fn rebuild_formatted_spans(&mut self, reset_undo: bool) {
+            let (formatted, spans) = format_ocr_with_spans(
+                &self.ctrl.ocr,
+                self.ctrl.layout,
+                self.ctrl.remove_spaces,
+                self.ctrl.punctuation,
+                self.ctrl.vertical_order,
+            );
+            self.ctrl.text = formatted.clone();
+            self.spans = spans;
+            if reset_undo {
+                self.editor.set_text_reset(formatted);
+            } else {
+                self.editor.set_text_preserve_undo(formatted);
+            }
+            self.sel_anchor_span = None;
+            self.sel_focus_span = None;
+        }
+
+        fn hit_test_span(&self, ix: f32, iy: f32) -> Option<usize> {
+            let mut best: Option<(usize, f32)> = None;
+            for (i, sp) in self.spans.iter().enumerate() {
+                let b = span_bounds_f(sp);
+                let px = 4.0;
+                let py = 2.5;
+                if ix >= b.x - px && ix <= b.right() + px && iy >= b.y - py && iy <= b.bottom() + py {
+                    let cx = b.x + b.width * 0.5;
+                    let cy = b.y + b.height * 0.5;
+                    let d2 = (ix - cx).powi(2) + (iy - cy).powi(2);
+                    if best.is_none_or(|(_, bd)| d2 < bd) {
+                        best = Some((i, d2));
+                    }
+                }
+            }
+            best.map(|(i, _)| i)
+        }
+
+        fn nearest_span_for_drag(&self, ix: f32, iy: f32) -> Option<usize> {
+            if let Some(exact) = self.hit_test_span(ix, iy) {
+                return Some(exact);
+            }
+            let mut best: Option<(usize, f32)> = None;
+            for (i, sp) in self.spans.iter().enumerate() {
+                let b = span_bounds_f(sp);
+                let cx = ix.clamp(b.x, b.right());
+                let cy = iy.clamp(b.y, b.bottom());
+                let d2 = (ix - cx).powi(2) + ((iy - cy) * 2.2).powi(2);
+                if best.is_none_or(|(_, bd)| d2 < bd) {
+                    best = Some((i, d2));
+                }
+            }
+            best.map(|(i, _)| i)
+        }
+
+        fn sync_image_selection_to_editor(&mut self) {
+            let (Some(a), Some(b)) = (self.sel_anchor_span, self.sel_focus_span) else {
+                return;
+            };
+            if self.spans.is_empty() {
+                return;
+            }
+            let lo = a.min(b).min(self.spans.len() - 1);
+            let hi = a.max(b).min(self.spans.len() - 1);
+            let u16_s = self.spans[lo].utf16_start;
+            let u16_e = self.spans[hi].utf16_end;
+            self.editor.set_selection_u16(u16_s, u16_e);
+        }
+
+        fn active_selected_spans(&self) -> Vec<OcrTextSpan> {
+            let (lo, hi) = self.editor.sel_u16();
+            if hi > lo && !self.spans.is_empty() {
+                return find_spans_in_utf16_range(&self.spans, lo, hi);
+            }
+            if let (Some(a), Some(b)) = (self.sel_anchor_span, self.sel_focus_span)
+                && !self.spans.is_empty()
+            {
+                let s0 = a.min(b).min(self.spans.len() - 1);
+                let s1 = a.max(b).min(self.spans.len() - 1);
+                return self.spans[s0..=s1].to_vec();
+            }
+            Vec::new()
+        }
+
+        fn lang_display_label(&self) -> &'static str {
+            OCR_WINDOW_LANGUAGES
+                .iter()
+                .find(|(c, _)| c.eq_ignore_ascii_case(&self.ctrl.language_tag))
+                .map(|(_, l)| *l)
+                .unwrap_or("自动识别")
+        }
+
+        fn active_qr(&self) -> Option<&BarcodeResult> {
+            if self.qr_dismissed {
+                None
+            } else {
+                self.qr_results.first()
+            }
+        }
+
+        fn compute_layout(&self, win_w: f32, win_h: f32) -> OcrGlassLayout {
+            let topbar = GRect::new(SHELL_PAD, SHELL_PAD, (win_w - SHELL_PAD * 2.0).max(320.0), TOPBAR_H);
+            let badge = GRect::new(topbar.x + 12.0, topbar.y + 10.0, 26.0, 26.0);
+            let lang_btn = GRect::new(badge.right() + 128.0, topbar.y + 9.0, 126.0, 28.0);
+
+            let cap_sz = 32.0;
+            let cap_y = topbar.y + (TOPBAR_H - cap_sz) * 0.5;
+            let cap_close = GRect::new(topbar.right() - 8.0 - cap_sz, cap_y, cap_sz, cap_sz);
+            let cap_max = GRect::new(cap_close.x - 2.0 - cap_sz, cap_y, cap_sz, cap_sz);
+            let cap_min = GRect::new(cap_max.x - 2.0 - cap_sz, cap_y, cap_sz, cap_sz);
+
+            let btn_y = topbar.y + 9.0;
+            let topmost_btn = GRect::new(cap_min.x - 16.0 - 54.0, btn_y, 54.0, 28.0);
+            let font_inc_btn = GRect::new(topmost_btn.x - 6.0 - 34.0, btn_y, 34.0, 28.0);
+            let font_dec_btn = GRect::new(font_inc_btn.x - 4.0 - 34.0, btn_y, 34.0, 28.0);
+            let toggle_img_btn = GRect::new(font_dec_btn.x - 8.0 - 76.0, btn_y, 76.0, 28.0);
+            let status_w = (toggle_img_btn.x - 10.0 - (lang_btn.right() + 8.0)).clamp(0.0, 146.0);
+            let status_pill = GRect::new(lang_btn.right() + 8.0, topbar.y + 11.0, status_w, 24.0);
+
+            let mut body_top = topbar.bottom() + 8.0;
+            let (qr_banner, qr_open_btn, qr_copy_btn, qr_dismiss_btn) = if let Some(qr) = self.active_qr() {
+                let br = GRect::new(SHELL_PAD, body_top, (win_w - SHELL_PAD * 2.0).max(320.0), 36.0);
+                body_top = br.bottom() + 8.0;
+                let dis = GRect::new(br.right() - 32.0, br.y + 6.0, 24.0, 24.0);
+                let copy = GRect::new(dis.x - 6.0 - 76.0, br.y + 5.0, 76.0, 26.0);
+                let open = if qr.is_url {
+                    Some(GRect::new(copy.x - 6.0 - 76.0, br.y + 5.0, 76.0, 26.0))
+                } else {
+                    None
+                };
+                (Some(br), open, Some(copy), Some(dis))
+            } else {
+                (None, None, None, None)
+            };
+
+            let body_h = (win_h - SHELL_PAD - body_top).max(200.0);
+            let total_w = (win_w - SHELL_PAD * 2.0).max(320.0);
+
+            let (left_pane, image_canvas, splitter, zoom_hud, zoom_out_btn, zoom_reset_btn, zoom_in_btn, copy_img_btn, right_pane) =
+                if self.ctrl.show_original_image {
+                    let lw = (total_w * self.splitter_ratio.clamp(0.28, 0.65)).round();
+                    let lp = GRect::new(SHELL_PAD, body_top, lw, body_h);
+                    let sp = GRect::new(lp.right(), body_top, PANE_GAP, body_h);
+                    let rp = GRect::new(sp.right(), body_top, (total_w - lw - PANE_GAP).max(300.0), body_h);
+                    let canvas = GRect::new(lp.x + 8.0, lp.y + 8.0, lp.w - 16.0, (lp.h - 56.0).max(80.0));
+                    let hud_w = (lp.w - 24.0).min(276.0);
+                    let hud = GRect::new(lp.x + 12.0, lp.bottom() - 42.0, hud_w, 32.0);
+                    let zo = GRect::new(hud.x + 4.0, hud.y + 3.0, 28.0, 26.0);
+                    let zr = GRect::new(zo.right() + 4.0, hud.y + 3.0, 56.0, 26.0);
+                    let zi = GRect::new(zr.right() + 4.0, hud.y + 3.0, 28.0, 26.0);
+                    let ci = GRect::new(zi.right() + 8.0, hud.y + 3.0, (hud.right() - zi.right() - 12.0).max(58.0), 26.0);
+                    (Some(lp), Some(canvas), Some(sp), Some(hud), Some(zo), Some(zr), Some(zi), Some(ci), rp)
+                } else {
+                    let rp = GRect::new(SHELL_PAD, body_top, total_w, body_h);
+                    (None, None, None, None, None, None, None, None, rp)
+                };
+
+            // Right Pane Top Pill Strip (2 tidy rows: formatting + action utilities)
+            let pad = 12.0;
+            let row1_y = right_pane.y + 10.0;
+            let layout_seg = GRect::new(right_pane.x + pad, row1_y, 212.0, 28.0);
+            let spaces_chip = GRect::new(layout_seg.right() + 8.0, row1_y, 62.0, 28.0);
+            let punct_chip = GRect::new(spaces_chip.right() + 6.0, row1_y, 92.0, 28.0);
+            let vert_chip = GRect::new(punct_chip.right() + 6.0, row1_y, (right_pane.right() - pad - (punct_chip.right() + 6.0)).clamp(56.0, 88.0), 28.0);
+
+            let row2_y = row1_y + 36.0;
+            let translate_btn = GRect::new(right_pane.x + pad, row2_y, 92.0, 28.0);
+            let tts_btn = GRect::new(translate_btn.right() + 8.0, row2_y, 88.0, 28.0);
+            let wav_btn = GRect::new(tts_btn.right() + 8.0, row2_y, 84.0, 28.0);
+
+            let footer_rect = GRect::new(right_pane.x, right_pane.bottom() - FOOTER_H, right_pane.w, FOOTER_H);
+            let editor_top = row2_y + 38.0;
+            let editor_rect = GRect::new(
+                right_pane.x + pad,
+                editor_top,
+                (right_pane.w - pad * 2.0).max(120.0),
+                (footer_rect.y - editor_top - 10.0).max(80.0),
+            );
+
+            let fy = footer_rect.y + (FOOTER_H - 32.0) * 0.5;
+            let copy_close_btn = GRect::new(footer_rect.right() - pad - 102.0, fy, 102.0, 32.0);
+            let copy_all_btn = GRect::new(copy_close_btn.x - 8.0 - 82.0, fy, 82.0, 32.0);
+            let copy_sel_btn = if self.editor.has_selection() {
+                Some(GRect::new(copy_all_btn.x - 8.0 - 78.0, fy, 78.0, 32.0))
+            } else {
+                None
+            };
+            let copy_closes_chip = GRect::new(footer_rect.x + pad, fy + 2.0, 104.0, 28.0);
+
+            OcrGlassLayout {
+                win_w,
+                win_h,
+                topbar,
+                badge,
+                lang_btn,
+                status_pill,
+                toggle_img_btn,
+                font_dec_btn,
+                font_inc_btn,
+                topmost_btn,
+                cap_min,
+                cap_max,
+                cap_close,
+                qr_banner,
+                qr_open_btn,
+                qr_copy_btn,
+                qr_dismiss_btn,
+                left_pane,
+                image_canvas,
+                splitter,
+                zoom_hud,
+                zoom_out_btn,
+                zoom_reset_btn,
+                zoom_in_btn,
+                copy_img_btn,
+                right_pane,
+                layout_seg,
+                spaces_chip,
+                punct_chip,
+                vert_chip,
+                translate_btn,
+                tts_btn,
+                wav_btn,
+                editor_rect,
+                footer_rect,
+                copy_closes_chip,
+                copy_sel_btn,
+                copy_all_btn,
+                copy_close_btn,
+            }
+        }
+
+        fn hit_test(&self, l: &OcrGlassLayout, px: f32, py: f32) -> Option<OcrHit> {
+            if let Some(ref dd) = self.dropdown {
+                if let Some(idx) = dd.hit_item(l.win_w, l.win_h, px, py) {
+                    return Some(OcrHit::DropdownItem(idx));
+                }
+            }
+            if l.cap_close.contains(px, py) { return Some(OcrHit::CapClose); }
+            if l.cap_max.contains(px, py) { return Some(OcrHit::CapMax); }
+            if l.cap_min.contains(px, py) { return Some(OcrHit::CapMin); }
+            if l.lang_btn.contains(px, py) { return Some(OcrHit::LangPicker); }
+            if l.toggle_img_btn.contains(px, py) { return Some(OcrHit::ToggleImage); }
+            if l.font_dec_btn.contains(px, py) { return Some(OcrHit::FontDec); }
+            if l.font_inc_btn.contains(px, py) { return Some(OcrHit::FontInc); }
+            if l.topmost_btn.contains(px, py) { return Some(OcrHit::Topmost); }
+
+            if l.qr_dismiss_btn.is_some_and(|r| r.contains(px, py)) { return Some(OcrHit::QrDismiss); }
+            if l.qr_copy_btn.is_some_and(|r| r.contains(px, py)) { return Some(OcrHit::QrCopy); }
+            if l.qr_open_btn.is_some_and(|r| r.contains(px, py)) { return Some(OcrHit::QrOpen); }
+
+            if l.splitter.is_some_and(|r| r.inset(-2.0, 0.0).contains(px, py)) { return Some(OcrHit::Splitter); }
+            if l.zoom_out_btn.is_some_and(|r| r.contains(px, py)) { return Some(OcrHit::ZoomOut); }
+            if l.zoom_reset_btn.is_some_and(|r| r.contains(px, py)) { return Some(OcrHit::ZoomReset); }
+            if l.zoom_in_btn.is_some_and(|r| r.contains(px, py)) { return Some(OcrHit::ZoomIn); }
+            if l.copy_img_btn.is_some_and(|r| r.contains(px, py)) { return Some(OcrHit::CopyImage); }
+            if l.image_canvas.is_some_and(|r| r.contains(px, py)) { return Some(OcrHit::ImageCanvas); }
+
+            if l.layout_seg.contains(px, py) {
+                let sw = (l.layout_seg.w - 4.0) / 3.0;
+                let idx = (((px - (l.layout_seg.x + 2.0)) / sw).floor() as isize).clamp(0, 2) as usize;
+                return Some(OcrHit::LayoutSeg(idx));
+            }
+            if l.spaces_chip.contains(px, py) { return Some(OcrHit::ToggleSpaces); }
+            if l.punct_chip.contains(px, py) { return Some(OcrHit::CyclePunct); }
+            if l.vert_chip.contains(px, py) { return Some(OcrHit::ToggleVertical); }
+            if l.translate_btn.contains(px, py) { return Some(OcrHit::TranslateBtn); }
+            if l.tts_btn.contains(px, py) { return Some(OcrHit::TtsBtn); }
+            if l.wav_btn.contains(px, py) { return Some(OcrHit::ExportWavBtn); }
+            if l.editor_rect.contains(px, py) { return Some(OcrHit::Editor); }
+            if l.copy_closes_chip.contains(px, py) { return Some(OcrHit::ToggleCopyCloses); }
+            if l.copy_sel_btn.is_some_and(|r| r.contains(px, py)) { return Some(OcrHit::CopySelBtn); }
+            if l.copy_all_btn.contains(px, py) { return Some(OcrHit::CopyAllBtn); }
+            if l.copy_close_btn.contains(px, py) { return Some(OcrHit::CopyAndCloseBtn); }
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_ocr_glass_frame(
+        rt: &ID2D1RenderTarget,
+        cache: &mut GlassBrushCache,
+        dwrite: &IDWriteFactory,
+        fonts: &GlassFonts,
+        state: &mut OcrGlassState,
+        layout: &OcrGlassLayout,
+        img_bmp: Option<&ID2D1Bitmap>,
+        scale: f32,
+        use_acrylic: bool,
+    ) -> Result<(), FeatureWindowError> {
+        let theme = GTheme::resolve(state.is_dark);
+        let white = GColor::rgb(255, 255, 255);
+        unsafe {
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.BeginDraw();
+
+            // 1. Ambient Liquid Glass Shell
+            draw_glass_shell_bg(rt, cache, &theme, layout.win_w, layout.win_h, scale, use_acrylic);
+
+            // 2. Topbar Glass Pill Header
+            draw_glass_pane(rt, cache, &theme, layout.topbar, false, scale);
+            // Purple OCR macOS squircle icon
+            let br = layout.badge;
+            draw_g_shadow(rt, cache, br, 7.0, 1.5, 1.5, GColor::rgba(0, 0, 0, 0.25));
+            if let Some(ref bg) = cache.badge_purple_grad {
+                bg.SetStartPoint(g_pt!(br.x, br.y));
+                bg.SetEndPoint(g_pt!(br.x, br.bottom()));
+                rt.FillRoundedRectangle(&br.to_rounded(7.0), bg);
+            }
+            draw_g_specular_top(rt, cache, br, 5.0, GColor::rgba(255, 255, 255, 0.42), scale);
+            cache.draw_text(rt, "文", &fonts.badge_center, br, white);
+
+            cache.draw_text(
+                rt,
+                "文字识别 (OCR)",
+                &fonts.title,
+                GRect::new(br.right() + 10.0, layout.topbar.y, 114.0, TOPBAR_H),
+                theme.text_ink,
+            );
+
+            // Language picker pill
+            let lang_lbl = format!("{} ▾", state.lang_display_label());
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.lang_btn,
+                &lang_lbl,
+                if state.dropdown.is_some() { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
+                state.hover == Some(OcrHit::LangPicker),
+                state.pressed == Some(OcrHit::LangPicker),
+                true,
+                scale,
+            );
+
+            // Live status metric pill
+            let status_txt = if state.loading_ocr {
+                "离线 OCR 识别中…".to_string()
+            } else if state.ocr_error.is_some() {
+                "识别遇到问题".to_string()
+            } else {
+                let chars = state.editor.text.chars().filter(|c| !c.is_whitespace()).count();
+                match state.ocr_elapsed_ms {
+                    Some(ms) if ms > 0 => format!("{chars} 字 · {ms} ms"),
+                    _ => format!("{chars} 字 · 缓存瞬开"),
+                }
+            };
+            let st_bg = if state.loading_ocr {
+                theme.accent_soft
+            } else if state.ocr_error.is_some() {
+                theme.status_danger.with_alpha(0.15)
+            } else {
+                theme.panel_alt
+            };
+            let st_fg = if state.loading_ocr {
+                theme.accent
+            } else if state.ocr_error.is_some() {
+                theme.status_danger
+            } else {
+                theme.text_muted
+            };
+            if layout.status_pill.w >= 48.0 {
+                rt.FillRoundedRectangle(&layout.status_pill.to_rounded(12.0), cache.brush(st_bg));
+                cache.draw_text(rt, &status_txt, &fonts.pill_bold, layout.status_pill, st_fg);
+            }
+
+            // Topbar right utilities
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.toggle_img_btn,
+                if state.ctrl.show_original_image { "隐藏原图" } else { "显示原图" },
+                GPillVariant::Secondary,
+                state.hover == Some(OcrHit::ToggleImage),
+                state.pressed == Some(OcrHit::ToggleImage),
+                true,
+                scale,
+            );
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.font_dec_btn,
+                "A-",
+                GPillVariant::Secondary,
+                state.hover == Some(OcrHit::FontDec),
+                state.pressed == Some(OcrHit::FontDec),
+                true,
+                scale,
+            );
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.font_inc_btn,
+                "A+",
+                GPillVariant::Secondary,
+                state.hover == Some(OcrHit::FontInc),
+                state.pressed == Some(OcrHit::FontInc),
+                true,
+                scale,
+            );
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.topmost_btn,
+                "置顶",
+                if state.topmost { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
+                state.hover == Some(OcrHit::Topmost),
+                state.pressed == Some(OcrHit::Topmost),
+                true,
+                scale,
+            );
+            let cap_hov = match state.hover {
+                Some(OcrHit::CapMin) => Some(0),
+                Some(OcrHit::CapMax) => Some(1),
+                Some(OcrHit::CapClose) => Some(2),
+                _ => None,
+            };
+            draw_g_caption_buttons(
+                rt,
+                cache,
+                &theme,
+                layout.cap_min,
+                layout.cap_max,
+                layout.cap_close,
+                cap_hov,
+                state.is_maximized,
+                scale,
+            );
+
+            // 3. Optional Clickable QR Banner
+            if let (Some(br), Some(qr)) = (layout.qr_banner, state.active_qr()) {
+                rt.FillRoundedRectangle(&br.to_rounded(11.0), cache.brush(theme.status_ok.with_alpha(if theme.is_dark { 0.14 } else { 0.11 })));
+                rt.DrawRoundedRectangle(&br.inset(0.5, 0.5).to_rounded(10.5), cache.brush(theme.status_ok.with_alpha(0.42)), 1.0, None);
+                draw_g_specular_top(rt, cache, br, 9.0, GColor::rgba(255, 255, 255, 0.25), scale);
+                let qr_tag = GRect::new(br.x + 10.0, br.y + 7.0, 56.0, 22.0);
+                rt.FillRoundedRectangle(&qr_tag.to_rounded(11.0), cache.brush(theme.status_ok.with_alpha(0.24)));
+                cache.draw_text(rt, "二维码", &fonts.pill_bold, qr_tag, theme.status_ok);
+                let text_right = layout
+                    .qr_open_btn
+                    .or(layout.qr_copy_btn)
+                    .map(|r| r.x - 10.0)
+                    .unwrap_or(br.right() - 12.0);
+                let payload_r = GRect::new(qr_tag.right() + 10.0, br.y, (text_right - qr_tag.right() - 10.0).max(60.0), br.h);
+                cache.draw_text(rt, &qr.payload, &fonts.small_med, payload_r, theme.text_ink);
+
+                if let Some(or) = layout.qr_open_btn {
+                    draw_g_pill_btn(rt, cache, fonts, &theme, or, "打开链接", GPillVariant::OkSoft, state.hover == Some(OcrHit::QrOpen), state.pressed == Some(OcrHit::QrOpen), true, scale);
+                }
+                if let Some(cr) = layout.qr_copy_btn {
+                    draw_g_pill_btn(rt, cache, fonts, &theme, cr, "复制内容", GPillVariant::Secondary, state.hover == Some(OcrHit::QrCopy), state.pressed == Some(OcrHit::QrCopy), true, scale);
+                }
+                if let Some(dr) = layout.qr_dismiss_btn {
+                    draw_g_pill_btn(rt, cache, fonts, &theme, dr, "×", GPillVariant::Ghost, state.hover == Some(OcrHit::QrDismiss), state.pressed == Some(OcrHit::QrDismiss), true, scale);
+                }
+            }
+
+            // 4. Left GPU Direct2D Interactive Image Canvas (WeChat / macOS Live Text)
+            if let (Some(lp), Some(canvas)) = (layout.left_pane, layout.image_canvas) {
+                draw_glass_pane(rt, cache, &theme, lp, true, scale);
+                rt.PushAxisAlignedClip(&canvas.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+
+                if let Some(bmp) = img_bmp {
+                    state.viewport.paint_bitmap(rt, cache, &theme, canvas, bmp, state.frame.width, state.frame.height);
+                }
+
+                if state.loading_ocr {
+                    draw_g_image_scan_shimmer(rt, cache, &theme, canvas, state.shimmer_phase);
+                } else {
+                    let selected_spans = state.active_selected_spans();
+                    // Subtle whisper underlines on recognized text boxes (never visually noisy!)
+                    let whisper_col = theme.accent.with_alpha(if theme.is_dark { 0.24 } else { 0.20 });
+                    let hover_fill = theme.accent.with_alpha(if theme.is_dark { 0.19 } else { 0.13 });
+                    let sel_fill = theme.accent.with_alpha(if theme.is_dark { 0.36 } else { 0.26 });
+                    let sel_bd = theme.accent.with_alpha(0.82);
+
+                    for (i, sp) in state.spans.iter().enumerate() {
+                        let sr = state.viewport.image_rect_to_screen(
+                            canvas,
+                            state.frame.width,
+                            state.frame.height,
+                            span_bounds_f(sp),
+                        );
+                        if sr.right() < canvas.x || sr.x > canvas.right() || sr.bottom() < canvas.y || sr.y > canvas.bottom() {
+                            continue;
+                        }
+                        if state.hovered_span == Some(i) {
+                            let pad_r = sr.inset(-2.0, -1.5);
+                            rt.FillRoundedRectangle(&pad_r.to_rounded(3.5), cache.brush(hover_fill));
+                            rt.DrawRoundedRectangle(&pad_r.to_rounded(3.5), cache.brush(theme.accent.with_alpha(0.55)), 1.0, None);
+                        } else {
+                            let uy = g_snap(sr.bottom() + 0.5, scale);
+                            rt.DrawLine(g_pt!(sr.x, uy), g_pt!(sr.right(), uy), cache.brush(whisper_col), 1.0, None);
+                        }
+                    }
+
+                    // Active bidirectional selection highlight capsules
+                    for sp in &selected_spans {
+                        let sr = state.viewport.image_rect_to_screen(
+                            canvas,
+                            state.frame.width,
+                            state.frame.height,
+                            span_bounds_f(sp),
+                        );
+                        let pad_r = sr.inset(-2.0, -1.5);
+                        rt.FillRoundedRectangle(&pad_r.to_rounded(3.5), cache.brush(sel_fill));
+                        rt.DrawRoundedRectangle(&pad_r.to_rounded(3.5), cache.brush(sel_bd), 1.2, None);
+                    }
+                }
+
+                // Green corner brackets on any detected QR code on the image
+                if let Some(qr) = state.active_qr()
+                    && qr.bounds.width > 4.0
+                    && qr.bounds.height > 4.0
+                {
+                    let qr_r = state.viewport.image_rect_to_screen(canvas, state.frame.width, state.frame.height, qr.bounds);
+                    let arm = (qr_r.w.min(qr_r.h) * 0.24).clamp(6.0, 18.0);
+                    let gb = cache.brush(theme.status_ok);
+                    let st = cache.round_stroke.as_ref();
+                    // TL
+                    rt.DrawLine(g_pt!(qr_r.x, qr_r.y + arm), g_pt!(qr_r.x, qr_r.y), gb, 2.2, st);
+                    rt.DrawLine(g_pt!(qr_r.x, qr_r.y), g_pt!(qr_r.x + arm, qr_r.y), gb, 2.2, st);
+                    // TR
+                    rt.DrawLine(g_pt!(qr_r.right() - arm, qr_r.y), g_pt!(qr_r.right(), qr_r.y), gb, 2.2, st);
+                    rt.DrawLine(g_pt!(qr_r.right(), qr_r.y), g_pt!(qr_r.right(), qr_r.y + arm), gb, 2.2, st);
+                    // BL
+                    rt.DrawLine(g_pt!(qr_r.x, qr_r.bottom() - arm), g_pt!(qr_r.x, qr_r.bottom()), gb, 2.2, st);
+                    rt.DrawLine(g_pt!(qr_r.x, qr_r.bottom()), g_pt!(qr_r.x + arm, qr_r.bottom()), gb, 2.2, st);
+                    // BR
+                    rt.DrawLine(g_pt!(qr_r.right() - arm, qr_r.bottom()), g_pt!(qr_r.right(), qr_r.bottom()), gb, 2.2, st);
+                    rt.DrawLine(g_pt!(qr_r.right(), qr_r.bottom() - arm), g_pt!(qr_r.right(), qr_r.bottom()), gb, 2.2, st);
+                }
+
+                rt.PopAxisAlignedClip();
+
+                // Bottom-Left Floating Zoom HUD Pill
+                if let Some(hud) = layout.zoom_hud {
+                    rt.FillRoundedRectangle(&hud.to_rounded(16.0), cache.brush(theme.popover_bg.with_alpha(0.86)));
+                    rt.DrawRoundedRectangle(&hud.inset(0.5, 0.5).to_rounded(15.5), cache.brush(theme.card_border_strong), 0.9, None);
+                    if let Some(r) = layout.zoom_out_btn {
+                        draw_g_pill_btn(rt, cache, fonts, &theme, r, "−", GPillVariant::Ghost, state.hover == Some(OcrHit::ZoomOut), state.pressed == Some(OcrHit::ZoomOut), true, scale);
+                    }
+                    if let Some(r) = layout.zoom_reset_btn {
+                        let ztxt = format!("{:.0}%", state.viewport.zoom * 100.0);
+                        draw_g_pill_btn(rt, cache, fonts, &theme, r, &ztxt, GPillVariant::Ghost, state.hover == Some(OcrHit::ZoomReset), state.pressed == Some(OcrHit::ZoomReset), true, scale);
+                    }
+                    if let Some(r) = layout.zoom_in_btn {
+                        draw_g_pill_btn(rt, cache, fonts, &theme, r, "+", GPillVariant::Ghost, state.hover == Some(OcrHit::ZoomIn), state.pressed == Some(OcrHit::ZoomIn), true, scale);
+                    }
+                    if let Some(r) = layout.copy_img_btn {
+                        draw_g_pill_btn(rt, cache, fonts, &theme, r, "复制原图", GPillVariant::Secondary, state.hover == Some(OcrHit::CopyImage), state.pressed == Some(OcrHit::CopyImage), true, scale);
+                    }
+                }
+            }
+
+            // Draggable splitter subtle grip pill
+            if let Some(sp) = layout.splitter {
+                let active = state.hover == Some(OcrHit::Splitter) || state.dragging_splitter;
+                let grip = GRect::new(sp.x + 3.5, sp.y + sp.h * 0.5 - 22.0, 3.0, 44.0);
+                rt.FillRoundedRectangle(
+                    &grip.to_rounded(1.5),
+                    cache.brush(if active { theme.accent } else { theme.card_border_strong }),
+                );
+            }
+
+            // 5. Right Liquid Glass Control & Editable Text Pane
+            draw_glass_pane(rt, cache, &theme, layout.right_pane, false, scale);
+
+            // Formatting segmented pill (`智能分段 | 合并换行 | 保留换行`)
+            let seg_idx = match state.ctrl.layout {
+                OcrLayoutMode::SmartParagraph => 0,
+                OcrLayoutMode::MergeLines => 1,
+                OcrLayoutMode::PreserveLines => 2,
+            };
+            let seg_hov = match state.hover {
+                Some(OcrHit::LayoutSeg(i)) => Some(i),
+                _ => None,
+            };
+            draw_g_segmented(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.layout_seg,
+                &["智能分段", "合并换行", "保留换行"],
+                seg_idx,
+                seg_hov,
+                scale,
+            );
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.spaces_chip,
+                "去空格",
+                if state.ctrl.remove_spaces { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
+                state.hover == Some(OcrHit::ToggleSpaces),
+                state.pressed == Some(OcrHit::ToggleSpaces),
+                true,
+                scale,
+            );
+            let punct_lbl = match state.ctrl.punctuation {
+                PunctuationMode::KeepOriginal => "标点: 原样",
+                PunctuationMode::HalfWidthAscii => "标点: 半角",
+                PunctuationMode::FullWidthCjk => "标点: 全角",
+            };
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.punct_chip,
+                punct_lbl,
+                if state.ctrl.punctuation != PunctuationMode::KeepOriginal { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
+                state.hover == Some(OcrHit::CyclePunct),
+                state.pressed == Some(OcrHit::CyclePunct),
+                true,
+                scale,
+            );
+            let vert_lbl = if state.ctrl.vertical_order == VerticalOrder::RightToLeft {
+                "竖排: 右→左"
+            } else {
+                "竖排: 左→右"
+            };
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.vert_chip,
+                vert_lbl,
+                GPillVariant::Secondary,
+                state.hover == Some(OcrHit::ToggleVertical),
+                state.pressed == Some(OcrHit::ToggleVertical),
+                true,
+                scale,
+            );
+
+            // Row 2 action utility pills (`翻译此段`, `朗读 TTS`, `导出 WAV`)
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.translate_btn,
+                "翻译此段",
+                GPillVariant::AccentSoft,
+                state.hover == Some(OcrHit::TranslateBtn),
+                state.pressed == Some(OcrHit::TranslateBtn),
+                true,
+                scale,
+            );
+            let tts_lbl = if state.tts_busy.load(Ordering::Relaxed) { "朗读中…" } else { "朗读 TTS" };
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.tts_btn,
+                tts_lbl,
+                GPillVariant::Secondary,
+                state.hover == Some(OcrHit::TtsBtn),
+                state.pressed == Some(OcrHit::TtsBtn),
+                true,
+                scale,
+            );
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.wav_btn,
+                "导出 WAV",
+                GPillVariant::Secondary,
+                state.hover == Some(OcrHit::ExportWavBtn),
+                state.pressed == Some(OcrHit::ExportWavBtn),
+                true,
+                scale,
+            );
+
+            // Right Editor OR Animated Liquid Glass Shimmer Skeleton
+            if state.loading_ocr {
+                rt.FillRoundedRectangle(
+                    &layout.editor_rect.to_rounded(12.0),
+                    cache.brush(theme.surface_bg.with_alpha(if theme.is_dark { 0.85 } else { 0.94 })),
+                );
+                rt.DrawRoundedRectangle(
+                    &layout.editor_rect.inset(0.5, 0.5).to_rounded(11.5),
+                    cache.brush(theme.card_border),
+                    1.0,
+                    None,
+                );
+                draw_g_shimmer_skeleton(
+                    rt,
+                    cache,
+                    fonts,
+                    &theme,
+                    layout.editor_rect,
+                    state.shimmer_phase,
+                    "正在调用 Windows 离线文字识别引擎…",
+                );
+            } else {
+                let ph = state
+                    .ocr_error
+                    .as_deref()
+                    .unwrap_or("未检测到可识别文本，可尝试切换左上角识别语言。");
+                state.editor.paint(
+                    rt,
+                    cache,
+                    dwrite,
+                    fonts,
+                    &theme,
+                    layout.editor_rect,
+                    state.font_size,
+                    state.caret_visible,
+                    ph,
+                );
+            }
+
+            // Right Pane Sticky Bottom Footer
+            let fy = g_snap(layout.footer_rect.y, scale);
+            rt.DrawLine(
+                g_pt!(layout.right_pane.x + 1.0, fy),
+                g_pt!(layout.right_pane.right() - 1.0, fy),
+                cache.brush(theme.card_border),
+                1.0,
+                None,
+            );
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.copy_closes_chip,
+                if state.ctrl.copy_all_closes { "✓ 复制后关闭" } else { "复制后关闭" },
+                if state.ctrl.copy_all_closes { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
+                state.hover == Some(OcrHit::ToggleCopyCloses),
+                state.pressed == Some(OcrHit::ToggleCopyCloses),
+                true,
+                scale,
+            );
+
+            // Selection counter hint in footer middle
+            let sel_txt = state.editor.selected_text();
+            let count_hint = if !sel_txt.is_empty() {
+                format!("已选 {} 字 · Ctrl+L 布局", sel_txt.chars().count())
+            } else {
+                "拖选左侧原图或右侧文本 · Ctrl+L".to_string()
+            };
+            let hint_right = layout
+                .copy_sel_btn
+                .map(|r| r.x - 8.0)
+                .unwrap_or(layout.copy_all_btn.x - 8.0);
+            let hint_r = GRect::new(
+                layout.copy_closes_chip.right() + 10.0,
+                layout.footer_rect.y,
+                (hint_right - (layout.copy_closes_chip.right() + 10.0)).max(20.0),
+                FOOTER_H,
+            );
+            if hint_r.w > 60.0 {
+                cache.draw_text(rt, &count_hint, &fonts.subtitle, hint_r, theme.text_subtle);
+            }
+
+            if let Some(sr) = layout.copy_sel_btn {
+                draw_g_pill_btn(rt, cache, fonts, &theme, sr, "复制选中", GPillVariant::AccentSoft, state.hover == Some(OcrHit::CopySelBtn), state.pressed == Some(OcrHit::CopySelBtn), true, scale);
+            }
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.copy_all_btn, "复制全文", GPillVariant::Secondary, state.hover == Some(OcrHit::CopyAllBtn), state.pressed == Some(OcrHit::CopyAllBtn), true, scale);
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.copy_close_btn, "复制并关闭", GPillVariant::PrimaryGlass, state.hover == Some(OcrHit::CopyAndCloseBtn), state.pressed == Some(OcrHit::CopyAndCloseBtn), true, scale);
+
+            // 6. Floating Language Dropdown (if open)
+            if let Some(ref dd) = state.dropdown {
+                let hov_opt = match state.hover {
+                    Some(OcrHit::DropdownItem(i)) => Some(i),
+                    _ => None,
+                };
+                dd.paint(rt, cache, fonts, &theme, layout.win_w, layout.win_h, hov_opt, scale);
+            }
+
+            // 7. Floating Toast
+            if let Some(ref toast) = state.toast {
+                draw_g_toast(rt, cache, fonts, &theme, layout.win_w, layout.footer_rect.y, toast);
+            }
+
+            rt.EndDraw(None, None)
+                .map_err(|e| FeatureWindowError::Window(format!("OCR EndDraw: {e}")))?;
+        }
+        Ok(())
+    }
+
+    struct OcrReadyPayload {
+        result: Result<OcrResult, String>,
+        elapsed_ms: u64,
+    }
+
+    fn spawn_ocr_bg_worker(
+        hwnd: HWND,
+        frame: RgbaFrame,
+        lang_tag: String,
+        gen_id: u64,
+        active_gen: Arc<AtomicU64>,
+        run_ocr: bool,
+        run_qr: bool,
+    ) {
+        let hwnd_raw = hwnd.0 as usize;
+        if run_qr {
+            let qr_frame = frame.clone();
+            let qr_gen = Arc::clone(&active_gen);
+            std::thread::spawn(move || {
+                let found = scan_qr_fast(&qr_frame);
+                if qr_gen.load(Ordering::Acquire) != gen_id {
+                    return;
+                }
+                let h = HWND(hwnd_raw as *mut c_void);
+                let boxed = Box::into_raw(Box::new(found));
+                let ok = unsafe {
+                    IsWindow(Some(h)).as_bool()
+                        && PostMessageW(
+                            Some(h),
+                            WM_APP_OCR_QR_READY,
+                            WPARAM(gen_id as usize),
+                            LPARAM(boxed as isize),
+                        )
+                        .is_ok()
+                };
+                if !ok {
+                    unsafe { drop(Box::from_raw(boxed)); }
+                }
+            });
+        }
+        if run_ocr {
+            std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let lang_opt = (lang_tag != "auto" && !lang_tag.is_empty()).then_some(lang_tag.as_str());
+                let res = WinRtOcrEngine::new()
+                    .recognize(&frame, lang_opt)
+                    .map_err(|e| e.to_string());
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                if active_gen.load(Ordering::Acquire) != gen_id {
+                    return;
+                }
+                let h = HWND(hwnd_raw as *mut c_void);
+                let boxed = Box::into_raw(Box::new(OcrReadyPayload { result: res, elapsed_ms }));
+                let ok = unsafe {
+                    IsWindow(Some(h)).as_bool()
+                        && PostMessageW(
+                            Some(h),
+                            WM_APP_OCR_READY,
+                            WPARAM(gen_id as usize),
+                            LPARAM(boxed as isize),
+                        )
+                        .is_ok()
+                };
+                if !ok {
+                    unsafe { drop(Box::from_raw(boxed)); }
+                }
+            });
+        }
+    }
+
+    struct LiveOcrWindow {
+        state: OcrGlassState,
+        layout: OcrGlassLayout,
+        dpi: f32,
+        w_dip: f32,
+        h_dip: f32,
+        renderer: Option<GlassRenderer>,
+        pending: VecDeque<DeferredOcrAction>,
+        closed: bool,
+        tracking_mouse: bool,
+        cur_arrow: HCURSOR,
+        cur_hand: HCURSOR,
+        cur_ibeam: HCURSOR,
+        cur_sizewe: HCURSOR,
+        cur_sizeall: HCURSOR,
+    }
+
+    impl LiveOcrWindow {
+        fn rebuild_layout(&mut self) {
+            self.layout = self.state.compute_layout(self.w_dip, self.h_dip);
+        }
+
+        fn invalidate(&self, hwnd: HWND) {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+
+        fn show_toast(&mut self, hwnd: HWND, msg: impl Into<String>, tone: GTone) {
+            self.state.toast = Some(GlassToast {
+                message: msg.into(),
+                tone,
+                expires_at: Instant::now() + Duration::from_millis(2100),
+            });
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_TOAST_ID, 2200, None);
+            }
+        }
+
+        fn sync_timers(&self, hwnd: HWND) {
+            unsafe {
+                if self.state.loading_ocr {
+                    let _ = SetTimer(Some(hwnd), TIMER_SHIMMER_ID, 33, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
+                }
+                if self.state.editor.focused {
+                    let _ = SetTimer(Some(hwnd), TIMER_CARET_ID, 530, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_CARET_ID);
+                }
+            }
+        }
+
+        fn paint_now(&mut self) {
+            let Some(ref mut r) = self.renderer else { return };
+            let Some(rt) = r.render_target() else { return };
+            if r.cache.is_none() {
+                r.cache = unsafe { GlassBrushCache::create(&rt, &r.d2d1_factory) };
+            }
+            let Some(ref mut cache) = r.cache else { return };
+            let bmp = r.bitmaps.first().and_then(|b| b.as_ref());
+            let scale = (self.dpi / 96.0).max(1.0);
+            let use_acrylic = self.state.backdrop_active;
+            let _ = paint_ocr_glass_frame(
+                &rt,
+                cache,
+                &r.dwrite_factory,
+                &r.fonts,
+                &mut self.state,
+                &self.layout,
+                bmp,
+                scale,
+                use_acrylic,
+            );
+            r.present();
+        }
+
+        fn trigger_language_reocr(&mut self, hwnd: HWND, code: &str, label: &str) {
+            self.state.ctrl.language_tag = code.to_string();
+            self.state.loading_ocr = true;
+            self.state.ocr_error = None;
+            self.state.shimmer_phase = 0.0;
+            let gen_id = self.state.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            self.sync_timers(hwnd);
+            self.show_toast(hwnd, format!("正在使用「{label}」后台重新识别…"), GTone::Accent);
+            spawn_ocr_bg_worker(
+                hwnd,
+                self.state.frame.clone(),
+                code.to_string(),
+                gen_id,
+                Arc::clone(&self.state.active_gen),
+                true,
+                false,
+            );
+        }
+    }
+
+    pub(super) fn open_ocr_window_async_impl(
+        mut source: OcrAsyncSource<'_>,
+        config: &AppConfig,
+    ) -> Result<OcrWindowOutcome, FeatureWindowError> {
+        let on_translate = source.on_translate_text.take();
+        let frame = source.frame;
+        let cached_ocr = source.cached_ocr;
+        let initial_lang = source.initial_lang;
+        let font_pref = config.appearance.theme_font.clone();
+
+        unsafe {
+            let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let com_owned = com_hr.is_ok();
+            if !com_owned && com_hr != RPC_E_CHANGED_MODE {
+                return Err(FeatureWindowError::Window(format!("CoInitializeEx: {com_hr:?}")));
+            }
+            let res = run_ocr_window_inner(
+                frame,
+                cached_ocr,
+                initial_lang,
+                on_translate,
+                config,
+                &font_pref,
+            );
+            if com_owned {
+                CoUninitialize();
+            }
+            res
+        }
+    }
+
+    unsafe fn run_ocr_window_inner(
+        frame: RgbaFrame,
+        cached_ocr: Option<OcrResult>,
+        initial_lang: Option<String>,
+        mut on_translate: Option<crate::ui_contract::OcrTranslateCallback<'_>>,
+        config: &AppConfig,
+        font_pref: &str,
+    ) -> Result<OcrWindowOutcome, FeatureWindowError> {
+        unsafe {
+            let (hwnd, mut renderer, supports_alpha, dpi, w_dip, h_dip) =
+                create_frameless_glass_window(
+                    "SwiftPin_LiquidGlassOcr_v2",
+                    "SwiftPin 瞬贴 — 文字识别 (OCR)",
+                    ocr_glass_wnd_proc,
+                    OCR_DEFAULT_W,
+                    OCR_DEFAULT_H,
+                    font_pref,
+                    1,
+                )?;
+
+            // Upload screenshot ONCE onto GPU ID2D1Bitmap1 (< 2 ms)
+            renderer.upload_slot(0, &frame);
+
+            let mut state = OcrGlassState::new(frame.clone(), cached_ocr, initial_lang, config, None);
+            let acrylic_ok = supports_alpha && apply_glass_dwm_chrome(hwnd, state.is_dark, true);
+            state.backdrop_active = acrylic_ok;
+            if !acrylic_ok {
+                let _ = apply_glass_dwm_chrome(hwnd, state.is_dark, false);
+            }
+            let layout = state.compute_layout(w_dip, h_dip);
+            let needs_ocr = state.loading_ocr;
+            let init_lang_tag = state.ctrl.language_tag.clone();
+            let active_gen = Arc::clone(&state.active_gen);
+            let gen_id = active_gen.load(Ordering::Acquire);
+
+            let live_raw = Box::into_raw(Box::new(RefCell::new(LiveOcrWindow {
+                state,
+                layout,
+                dpi,
+                w_dip,
+                h_dip,
+                renderer: Some(renderer),
+                pending: VecDeque::new(),
+                closed: false,
+                tracking_mouse: false,
+                cur_arrow: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                cur_hand: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                cur_ibeam: LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
+                cur_sizewe: LoadCursorW(None, IDC_SIZEWE).unwrap_or_default(),
+                cur_sizeall: LoadCursorW(None, IDC_SIZEALL).unwrap_or_default(),
+            })));
+            let cell: &RefCell<LiveOcrWindow> = &*live_raw;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, live_raw as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            {
+                let mut w = cell.borrow_mut();
+                w.sync_timers(hwnd);
+                w.paint_now();
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+
+            // Spawn background OCR + parallel fast QR worker AFTER window is already painted & visible (< 12 ms!)
+            spawn_ocr_bg_worker(hwnd, frame, init_lang_tag, gen_id, active_gen, needs_ocr, true);
+
+            let mut msg = MSG::default();
+            while !cell.borrow().closed {
+                let ret = GetMessageW(&mut msg, None, 0, 0).0;
+                if ret == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    break;
+                }
+                if ret < 0 {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+
+                // Drain deferred actions strictly OUTSIDE RefCell borrows!
+                while let Some(act) = { cell.borrow_mut().pending.pop_front() } {
+                    match act {
+                        DeferredOcrAction::Minimize => {
+                            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                        }
+                        DeferredOcrAction::ToggleMaximize => {
+                            if IsZoomed(hwnd).as_bool() {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                            } else {
+                                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                            }
+                        }
+                        DeferredOcrAction::ToggleTopmost => {
+                            let top = cell.borrow().state.topmost;
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(if top { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                        DeferredOcrAction::OpenQrUrl(url) => {
+                            open_url_win32(hwnd, &url);
+                        }
+                        DeferredOcrAction::TranslateText(text, ocr_opt) => {
+                            if let Some(ref mut cb) = on_translate {
+                                cb(text, ocr_opt);
+                            } else {
+                                let fr = cell.borrow().state.frame.clone();
+                                let tr_src = TranslateAsyncSource::new(fr, config.system.proxy.clone())
+                                    .with_cached_ocr(ocr_opt)
+                                    .with_initial_source_text(Some(text));
+                                let _ = open_translation_window_async_impl(tr_src, config);
+                            }
+                        }
+                        DeferredOcrAction::ExportWav => {
+                            if let Some(path) = browse_save_file(
+                                hwnd,
+                                "WAV 音频文件 (*.wav)\0*.wav\0\0",
+                                "wav",
+                                "ocr_speech.wav",
+                            ) {
+                                let mut w = cell.borrow_mut();
+                                w.state.ctrl.text = w.state.editor.text.clone();
+                                let lang = w.state.ctrl.language_tag.clone();
+                                match w.state.ctrl.save_tts_wav(&path, &lang) {
+                                    Ok(n) => w.show_toast(hwnd, format!("已导出语音 WAV ({} KB) ✓", n.div_ceil(1024)), GTone::Ok),
+                                    Err(e) => w.show_toast(hwnd, format!("导出 WAV 失败：{e}"), GTone::Danger),
+                                }
+                                w.invalidate(hwnd);
+                            }
+                        }
+                        DeferredOcrAction::CopyImageToClipboard => {
+                            let fr = cell.borrow().state.frame.clone();
+                            let _ = write_image_to_clipboard(
+                                &fr,
+                                ClipboardImageFileMode::Disabled,
+                                None,
+                                &std::env::temp_dir(),
+                            );
+                            let mut w = cell.borrow_mut();
+                            w.show_toast(hwnd, "已复制原图到剪贴板 ✓", GTone::Ok);
+                            w.invalidate(hwnd);
+                        }
+                    }
+                }
+            }
+
+            // Strict zero-idle-RAM teardown: cancel in-flight workers -> kill timers -> drop ALL COM/D2D/DWrite -> DestroyWindow!
+            let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
+            let _ = KillTimer(Some(hwnd), TIMER_CARET_ID);
+            let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+            {
+                let mut w = cell.borrow_mut();
+                w.state.active_gen.fetch_add(1, Ordering::AcqRel);
+                w.state.editor.clear_com();
+                w.renderer = None;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = DestroyWindow(hwnd);
+            }
+            let live = Box::from_raw(live_raw).into_inner();
+            Ok(live.state.ctrl.outcome)
+        }
+    }
+
+    unsafe extern "system" fn ocr_glass_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+                if IsZoomed(hwnd).as_bool() {
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        params.rgrc[0] = mi.rcWork;
+                    }
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_ERASEBKGND {
+                return LRESULT(1);
+            }
+            // Always reclaim posted Box payloads even if userdata is gone!
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<LiveOcrWindow>;
+            if ptr.is_null() {
+                if msg == WM_APP_OCR_READY && lparam.0 != 0 {
+                    drop(Box::from_raw(lparam.0 as *mut OcrReadyPayload));
+                    return LRESULT(0);
+                }
+                if msg == WM_APP_OCR_QR_READY && lparam.0 != 0 {
+                    drop(Box::from_raw(lparam.0 as *mut Vec<BarcodeResult>));
+                    return LRESULT(0);
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let cell = &*ptr;
+
+            match msg {
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.paint_now();
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                    LRESULT(0)
+                }
+                WM_DPICHANGED => {
+                    let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.dpi = new_dpi;
+                    }
+                    let sug = &*(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        sug.left,
+                        sug.top,
+                        sug.right - sug.left,
+                        sug.bottom - sug.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    LRESULT(0)
+                }
+                WM_APP_OCR_READY => {
+                    let payload = if lparam.0 != 0 {
+                        Some(Box::from_raw(lparam.0 as *mut OcrReadyPayload))
+                    } else {
+                        None
+                    };
+                    if let (Some(p), Ok(mut w)) = (payload, cell.try_borrow_mut()) {
+                        let gen_id = wparam.0 as u64;
+                        if gen_id == w.state.active_gen.load(Ordering::Acquire) {
+                            match p.result {
+                                Ok(ocr) => w.state.apply_ocr_result(ocr, p.elapsed_ms),
+                                Err(e) => {
+                                    w.state.loading_ocr = false;
+                                    w.state.ocr_error = Some(format!("识别失败：{e}"));
+                                }
+                            }
+                            w.sync_timers(hwnd);
+                            w.rebuild_layout();
+                            w.invalidate(hwnd);
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_APP_OCR_QR_READY => {
+                    let payload = if lparam.0 != 0 {
+                        Some(Box::from_raw(lparam.0 as *mut Vec<BarcodeResult>))
+                    } else {
+                        None
+                    };
+                    if let (Some(qrs), Ok(mut w)) = (payload, cell.try_borrow_mut())
+                        && !qrs.is_empty()
+                    {
+                        w.state.qr_results = *qrs;
+                        w.rebuild_layout();
+                        w.invalidate(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_APP_TTS_DONE => {
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        let ok = wparam.0 != 0;
+                        w.show_toast(
+                            hwnd,
+                            if ok { "语音朗读完成 ✓" } else { "未找到可用本地语音包" },
+                            if ok { GTone::Ok } else { GTone::Warn },
+                        );
+                        w.invalidate(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONDOWN => {
+                    let needs_cap = if let Ok(mut w_guard) = cell.try_borrow_mut() {
+                        let w = &mut *w_guard;
+                        let scale = w.dpi / 96.0;
+                        let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                        let hit = w.state.hit_test(&w.layout, px, py);
+                        w.state.pressed = hit;
+                        let mut cap = false;
+
+                        if w.state.dropdown.is_some()
+                            && !matches!(hit, Some(OcrHit::DropdownItem(_)) | Some(OcrHit::LangPicker))
+                        {
+                            w.state.dropdown = None;
+                        }
+                        if hit != Some(OcrHit::Editor) && w.state.editor.focused {
+                            w.state.editor.focused = false;
+                            w.sync_timers(hwnd);
+                        }
+
+                        match hit {
+                            Some(OcrHit::CapMin) => w.pending.push_back(DeferredOcrAction::Minimize),
+                            Some(OcrHit::CapMax) => w.pending.push_back(DeferredOcrAction::ToggleMaximize),
+                            Some(OcrHit::CapClose) => w.closed = true,
+                            Some(OcrHit::LangPicker) => {
+                                if w.state.dropdown.is_some() {
+                                    w.state.dropdown = None;
+                                } else {
+                                    let sel = OCR_WINDOW_LANGUAGES
+                                        .iter()
+                                        .position(|(c, _)| c.eq_ignore_ascii_case(&w.state.ctrl.language_tag))
+                                        .unwrap_or(0);
+                                    w.state.dropdown = Some(GlassDropdown {
+                                        tag: 0,
+                                        anchor: w.layout.lang_btn,
+                                        options: OCR_WINDOW_LANGUAGES
+                                            .iter()
+                                            .map(|(c, l)| ((*c).to_string(), (*l).to_string()))
+                                            .collect(),
+                                        selected: sel,
+                                        scroll_idx: 0,
+                                    });
+                                }
+                            }
+                            Some(OcrHit::DropdownItem(idx)) => {
+                                if let Some(dd) = w.state.dropdown.take()
+                                    && let Some((code, label)) = dd.options.get(idx)
+                                {
+                                    w.trigger_language_reocr(hwnd, code, label);
+                                }
+                            }
+                            Some(OcrHit::ToggleImage) => {
+                                w.state.ctrl.show_original_image = !w.state.ctrl.show_original_image;
+                                w.rebuild_layout();
+                            }
+                            Some(OcrHit::FontDec) => {
+                                w.state.font_size = (w.state.font_size - 1.0).clamp(11.0, 22.0);
+                            }
+                            Some(OcrHit::FontInc) => {
+                                w.state.font_size = (w.state.font_size + 1.0).clamp(11.0, 22.0);
+                            }
+                            Some(OcrHit::Topmost) => {
+                                w.state.topmost = !w.state.topmost;
+                                w.pending.push_back(DeferredOcrAction::ToggleTopmost);
+                            }
+                            Some(OcrHit::QrOpen) => {
+                                if let Some(qr) = w.state.active_qr() {
+                                    let url = qr.payload.clone();
+                                    w.pending.push_back(DeferredOcrAction::OpenQrUrl(url));
+                                }
+                            }
+                            Some(OcrHit::QrCopy) => {
+                                if let Some(qr) = w.state.active_qr() {
+                                    let p = qr.payload.clone();
+                                    copy_text_to_clipboard(hwnd, &p);
+                                    w.show_toast(hwnd, "已复制二维码内容 ✓", GTone::Ok);
+                                }
+                            }
+                            Some(OcrHit::QrDismiss) => {
+                                w.state.qr_dismissed = true;
+                                w.rebuild_layout();
+                            }
+                            Some(OcrHit::Splitter) => {
+                                w.state.dragging_splitter = true;
+                                cap = true;
+                            }
+                            Some(OcrHit::ZoomOut) => {
+                                if let Some(c) = w.layout.image_canvas {
+                                    w.state.viewport.zoom_at(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 0.8);
+                                }
+                            }
+                            Some(OcrHit::ZoomReset) => w.state.viewport.reset(),
+                            Some(OcrHit::ZoomIn) => {
+                                if let Some(c) = w.layout.image_canvas {
+                                    w.state.viewport.zoom_at(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 1.25);
+                                }
+                            }
+                            Some(OcrHit::CopyImage) => {
+                                w.pending.push_back(DeferredOcrAction::CopyImageToClipboard);
+                            }
+                            Some(OcrHit::ImageCanvas) => {
+                                if let Some(canvas) = w.layout.image_canvas {
+                                    let space = (GetKeyState(VK_SPACE.0 as i32) as u16 & 0x8000) != 0;
+                                    if !space
+                                        && let Some((ix, iy)) = w.state.viewport.screen_to_image(
+                                            canvas,
+                                            w.state.frame.width,
+                                            w.state.frame.height,
+                                            px,
+                                            py,
+                                        )
+                                        && let Some(sp_idx) = w.state.hit_test_span(ix, iy)
+                                    {
+                                        w.state.sel_anchor_span = Some(sp_idx);
+                                        w.state.sel_focus_span = Some(sp_idx);
+                                        w.state.dragging_text_on_image = true;
+                                        w.state.sync_image_selection_to_editor();
+                                        w.rebuild_layout();
+                                        cap = true;
+                                    } else {
+                                        w.state.sel_anchor_span = None;
+                                        w.state.sel_focus_span = None;
+                                        w.state.dragging_pan = Some((px, py, w.state.viewport.pan_x, w.state.viewport.pan_y));
+                                        cap = true;
+                                    }
+                                }
+                            }
+                            Some(OcrHit::LayoutSeg(i)) => {
+                                w.state.ctrl.layout = match i {
+                                    1 => OcrLayoutMode::MergeLines,
+                                    2 => OcrLayoutMode::PreserveLines,
+                                    _ => OcrLayoutMode::SmartParagraph,
+                                };
+                                w.state.rebuild_formatted_spans(false);
+                                w.rebuild_layout();
+                            }
+                            Some(OcrHit::ToggleSpaces) => {
+                                w.state.ctrl.remove_spaces = !w.state.ctrl.remove_spaces;
+                                w.state.rebuild_formatted_spans(false);
+                                w.rebuild_layout();
+                            }
+                            Some(OcrHit::CyclePunct) => {
+                                w.state.ctrl.punctuation = match w.state.ctrl.punctuation {
+                                    PunctuationMode::KeepOriginal => PunctuationMode::HalfWidthAscii,
+                                    PunctuationMode::HalfWidthAscii => PunctuationMode::FullWidthCjk,
+                                    PunctuationMode::FullWidthCjk => PunctuationMode::KeepOriginal,
+                                };
+                                w.state.rebuild_formatted_spans(false);
+                                w.rebuild_layout();
+                            }
+                            Some(OcrHit::ToggleVertical) => {
+                                w.state.ctrl.vertical_order = if w.state.ctrl.vertical_order == VerticalOrder::RightToLeft {
+                                    VerticalOrder::LeftToRight
+                                } else {
+                                    VerticalOrder::RightToLeft
+                                };
+                                w.state.rebuild_formatted_spans(false);
+                                w.rebuild_layout();
+                            }
+                            Some(OcrHit::TranslateBtn) => {
+                                let sel = w.state.editor.selected_text();
+                                let text = if !sel.trim().is_empty() {
+                                    sel
+                                } else {
+                                    w.state.editor.text.clone()
+                                };
+                                let ocr_opt = (!w.state.loading_ocr && !w.state.ctrl.ocr.blocks.is_empty())
+                                    .then(|| w.state.ctrl.ocr.clone());
+                                w.pending.push_back(DeferredOcrAction::TranslateText(text, ocr_opt));
+                            }
+                            Some(OcrHit::TtsBtn) => {
+                                let sel = w.state.editor.selected_text();
+                                let txt = if !sel.trim().is_empty() { sel } else { w.state.editor.text.clone() };
+                                if spawn_background_tts(
+                                    hwnd,
+                                    Arc::clone(&w.state.tts_busy),
+                                    txt,
+                                    w.state.ctrl.language_tag.clone(),
+                                ) {
+                                    w.show_toast(hwnd, "正在后台朗读语音…", GTone::Accent);
+                                }
+                            }
+                            Some(OcrHit::ExportWavBtn) => w.pending.push_back(DeferredOcrAction::ExportWav),
+                            Some(OcrHit::Editor) => {
+                                let rect = w.layout.editor_rect;
+                                let fsz = w.state.font_size;
+                                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                                if let Some(ref r) = w.renderer {
+                                    let pos = w.state.editor.hit_test_pos(&r.dwrite_factory, &r.fonts.ui_family, fsz, rect, px, py);
+                                    w.state.editor.caret_u16 = pos;
+                                    if !shift {
+                                        w.state.editor.anchor_u16 = pos;
+                                    }
+                                }
+                                w.state.editor.focused = true;
+                                w.state.editor.dragging_sel = true;
+                                w.state.caret_visible = true;
+                                w.state.sel_anchor_span = None;
+                                w.state.sel_focus_span = None;
+                                w.sync_timers(hwnd);
+                                w.rebuild_layout();
+                                cap = true;
+                            }
+                            Some(OcrHit::ToggleCopyCloses) => {
+                                w.state.ctrl.copy_all_closes = !w.state.ctrl.copy_all_closes;
+                            }
+                            Some(OcrHit::CopySelBtn) => {
+                                let sel = w.state.editor.selected_text();
+                                if !sel.is_empty() {
+                                    let n = sel.chars().count();
+                                    copy_text_to_clipboard(hwnd, &sel);
+                                    w.state.ctrl.outcome.copied_text = Some(sel);
+                                    if w.state.ctrl.copy_selected_closes {
+                                        w.state.ctrl.outcome.closed_after_copy = true;
+                                        w.closed = true;
+                                    } else {
+                                        w.show_toast(hwnd, format!("✓ 已复制选中 {n} 字"), GTone::Ok);
+                                    }
+                                }
+                            }
+                            Some(OcrHit::CopyAllBtn) => {
+                                let txt = w.state.editor.text.clone();
+                                let n = txt.chars().count();
+                                copy_text_to_clipboard(hwnd, &txt);
+                                w.state.ctrl.outcome.copied_text = Some(txt);
+                                if w.state.ctrl.copy_all_closes {
+                                    w.state.ctrl.outcome.closed_after_copy = true;
+                                    w.closed = true;
+                                } else {
+                                    w.show_toast(hwnd, format!("✓ 已复制全文 {n} 字"), GTone::Ok);
+                                }
+                            }
+                            Some(OcrHit::CopyAndCloseBtn) => {
+                                let sel = w.state.editor.selected_text();
+                                let txt = if !sel.is_empty() { sel } else { w.state.editor.text.clone() };
+                                copy_text_to_clipboard(hwnd, &txt);
+                                w.state.ctrl.outcome.copied_text = Some(txt);
+                                w.state.ctrl.outcome.closed_after_copy = true;
+                                w.closed = true;
+                            }
+                            None => {}
+                        }
+                        w.invalidate(hwnd);
+                        cap
+                    } else {
+                        false
+                    };
+                    if needs_cap {
+                        SetCapture(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let rel = if let Ok(mut w) = cell.try_borrow_mut() {
+                        let was = w.state.dragging_text_on_image
+                            || w.state.dragging_pan.is_some()
+                            || w.state.dragging_splitter
+                            || w.state.editor.dragging_sel;
+                        w.state.dragging_text_on_image = false;
+                        w.state.dragging_pan = None;
+                        w.state.dragging_splitter = false;
+                        w.state.editor.dragging_sel = false;
+                        if w.state.pressed.take().is_some() || was {
+                            w.invalidate(hwnd);
+                        }
+                        was
+                    } else {
+                        false
+                    };
+                    if rel {
+                        let _ = ReleaseCapture();
+                    }
+                    LRESULT(0)
+                }
+                WM_MBUTTONDOWN => {
+                    let cap = if let Ok(mut w) = cell.try_borrow_mut() {
+                        let scale = w.dpi / 96.0;
+                        let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                        if w.layout.image_canvas.is_some_and(|r| r.contains(px, py)) {
+                            w.state.dragging_pan = Some((px, py, w.state.viewport.pan_x, w.state.viewport.pan_y));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if cap {
+                        SetCapture(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_MBUTTONUP => {
+                    let rel = if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.state.dragging_pan.take().is_some()
+                    } else {
+                        false
+                    };
+                    if rel {
+                        let _ = ReleaseCapture();
+                    }
+                    LRESULT(0)
+                }
+                _ => {
+                    let Ok(mut w_guard) = cell.try_borrow_mut() else {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    };
+                    let w = &mut *w_guard;
+                    match msg {
+                        WM_GETMINMAXINFO => {
+                            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                            let scale = w.dpi / 96.0;
+                            mmi.ptMinTrackSize.x = (OCR_MIN_W * scale).round() as i32;
+                            mmi.ptMinTrackSize.y = (OCR_MIN_H * scale).round() as i32;
+                            LRESULT(0)
+                        }
+                        WM_NCHITTEST => {
+                            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                            let mut pt = POINT { x: sx, y: sy };
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                            let scale = w.dpi / 96.0;
+                            let dx = pt.x as f32 / scale;
+                            let dy = pt.y as f32 / scale;
+                            if !IsZoomed(hwnd).as_bool() {
+                                let b = 6.0;
+                                let l = dx < b;
+                                let r = dx >= w.w_dip - b;
+                                let t = dy < b;
+                                let bt = dy >= w.h_dip - b;
+                                if t && l { return LRESULT(HTTOPLEFT as isize); }
+                                if t && r { return LRESULT(HTTOPRIGHT as isize); }
+                                if bt && l { return LRESULT(HTBOTTOMLEFT as isize); }
+                                if bt && r { return LRESULT(HTBOTTOMRIGHT as isize); }
+                                if l { return LRESULT(HTLEFT as isize); }
+                                if r { return LRESULT(HTRIGHT as isize); }
+                                if t { return LRESULT(HTTOP as isize); }
+                                if bt { return LRESULT(HTBOTTOM as isize); }
+                            }
+                            if w.layout.topbar.contains(dx, dy)
+                                && w.state.hit_test(&w.layout, dx, dy).is_none()
+                            {
+                                return LRESULT(HTCAPTION as isize);
+                            }
+                            LRESULT(HTCLIENT as isize)
+                        }
+                        WM_SIZE => {
+                            let wp = (lparam.0 & 0xFFFF) as u32;
+                            let hp = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                            if wp > 0 && hp > 0 {
+                                let dpi = w.dpi;
+                                w.state.is_maximized = IsZoomed(hwnd).as_bool();
+                                w.w_dip = wp as f32 * 96.0 / dpi;
+                                w.h_dip = hp as f32 * 96.0 / dpi;
+                                if let Some(ref mut r) = w.renderer {
+                                    r.resize(wp, hp, dpi);
+                                }
+                                w.rebuild_layout();
+                                w.paint_now();
+                            }
+                            LRESULT(0)
+                        }
+                        WM_LBUTTONDBLCLK => {
+                            let scale = w.dpi / 96.0;
+                            let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                            if w.layout.topbar.contains(px, py)
+                                && w.state.hit_test(&w.layout, px, py).is_none()
+                            {
+                                w.pending.push_back(DeferredOcrAction::ToggleMaximize);
+                                return LRESULT(0);
+                            }
+                            // Double-click on OCR image selects entire line/paragraph!
+                            if let Some(canvas) = w.layout.image_canvas
+                                && let Some((ix, iy)) = w.state.viewport.screen_to_image(
+                                    canvas,
+                                    w.state.frame.width,
+                                    w.state.frame.height,
+                                    px,
+                                    py,
+                                )
+                                && let Some(sp_idx) = w.state.hit_test_span(ix, iy)
+                            {
+                                let blk = w.state.spans[sp_idx].block_idx;
+                                let line = w.state.spans[sp_idx].line_idx;
+                                let first = w.state.spans.iter().position(|s| s.block_idx == blk && s.line_idx == line).unwrap_or(sp_idx);
+                                let last = w.state.spans.iter().rposition(|s| s.block_idx == blk && s.line_idx == line).unwrap_or(sp_idx);
+                                w.state.sel_anchor_span = Some(first);
+                                w.state.sel_focus_span = Some(last);
+                                w.state.sync_image_selection_to_editor();
+                                w.rebuild_layout();
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_MOUSEMOVE => {
+                            if !w.tracking_mouse {
+                                let mut tme = TRACKMOUSEEVENT {
+                                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                    dwFlags: TME_LEAVE,
+                                    hwndTrack: hwnd,
+                                    dwHoverTime: 0,
+                                };
+                                let _ = TrackMouseEvent(&mut tme);
+                                w.tracking_mouse = true;
+                            }
+                            let scale = w.dpi / 96.0;
+                            let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+
+                            if w.state.dragging_splitter {
+                                let total_w = (w.w_dip - SHELL_PAD * 2.0).max(320.0);
+                                w.state.splitter_ratio = ((px - SHELL_PAD) / total_w).clamp(0.28, 0.65);
+                                w.rebuild_layout();
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if let Some((sx, sy, spx, spy)) = w.state.dragging_pan {
+                                w.state.viewport.pan_x = spx + (px - sx);
+                                w.state.viewport.pan_y = spy + (py - sy);
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if w.state.dragging_text_on_image {
+                                if let Some(canvas) = w.layout.image_canvas
+                                    && let Some((ix, iy)) = w.state.viewport.screen_to_image(
+                                        canvas,
+                                        w.state.frame.width,
+                                        w.state.frame.height,
+                                        px,
+                                        py,
+                                    )
+                                    && let Some(sp_idx) = w.state.nearest_span_for_drag(ix, iy)
+                                {
+                                    if w.state.sel_focus_span != Some(sp_idx) {
+                                        w.state.sel_focus_span = Some(sp_idx);
+                                        w.state.sync_image_selection_to_editor();
+                                        w.rebuild_layout();
+                                        w.invalidate(hwnd);
+                                    }
+                                }
+                                return LRESULT(0);
+                            }
+                            if w.state.editor.dragging_sel {
+                                let rect = w.layout.editor_rect;
+                                let fsz = w.state.font_size;
+                                if let Some(ref r) = w.renderer {
+                                    let pos = w.state.editor.hit_test_pos(&r.dwrite_factory, &r.fonts.ui_family, fsz, rect, px, py);
+                                    if w.state.editor.caret_u16 != pos {
+                                        w.state.editor.caret_u16 = pos;
+                                        w.rebuild_layout();
+                                        w.invalidate(hwnd);
+                                    }
+                                }
+                                return LRESULT(0);
+                            }
+
+                            let next_hover = w.state.hit_test(&w.layout, px, py);
+                            let next_span = if next_hover == Some(OcrHit::ImageCanvas)
+                                && let Some(canvas) = w.layout.image_canvas
+                                && let Some((ix, iy)) = w.state.viewport.screen_to_image(
+                                    canvas,
+                                    w.state.frame.width,
+                                    w.state.frame.height,
+                                    px,
+                                    py,
+                                ) {
+                                w.state.hit_test_span(ix, iy)
+                            } else {
+                                None
+                            };
+                            if next_hover != w.state.hover || next_span != w.state.hovered_span {
+                                w.state.hover = next_hover;
+                                w.state.hovered_span = next_span;
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_MOUSELEAVE => {
+                            w.tracking_mouse = false;
+                            if w.state.hover.is_some() || w.state.hovered_span.is_some() {
+                                w.state.hover = None;
+                                w.state.hovered_span = None;
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_SETCURSOR => {
+                            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                                let hc = if w.state.dragging_pan.is_some() {
+                                    w.cur_sizeall
+                                } else if w.state.dragging_splitter || w.state.hover == Some(OcrHit::Splitter) {
+                                    w.cur_sizewe
+                                } else if w.state.hovered_span.is_some() || w.state.hover == Some(OcrHit::Editor) {
+                                    w.cur_ibeam
+                                } else if w.state.hover.is_some() && w.state.hover != Some(OcrHit::ImageCanvas) {
+                                    w.cur_hand
+                                } else {
+                                    w.cur_arrow
+                                };
+                                if !hc.is_invalid() {
+                                    SetCursor(Some(hc));
+                                    return LRESULT(1);
+                                }
+                            }
+                            DefWindowProcW(hwnd, msg, wparam, lparam)
+                        }
+                        WM_MOUSEWHEEL => {
+                            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                            let steps = delta / 120.0;
+                            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                            let mut pt = POINT { x: sx, y: sy };
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                            let scale = w.dpi / 96.0;
+                            let px = pt.x as f32 / scale;
+                            let py = pt.y as f32 / scale;
+
+                            if let Some(ref mut dd) = w.state.dropdown {
+                                let max_off = dd.options.len().saturating_sub(dd.max_vis());
+                                if steps < 0.0 {
+                                    dd.scroll_idx = (dd.scroll_idx + 1).min(max_off);
+                                } else if steps > 0.0 {
+                                    dd.scroll_idx = dd.scroll_idx.saturating_sub(1);
+                                }
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if let Some(canvas) = w.layout.image_canvas
+                                && canvas.contains(px, py)
+                            {
+                                let factor = if steps > 0.0 { 1.15f32.powf(steps) } else { (1.0 / 1.15f32).powf(-steps) };
+                                w.state.viewport.zoom_at(canvas, w.state.frame.width, w.state.frame.height, px, py, factor);
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if w.layout.editor_rect.contains(px, py) {
+                                let vh = (w.layout.editor_rect.h - 24.0).max(40.0);
+                                w.state.editor.scroll_by(-steps * 48.0, vh);
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_CHAR => {
+                            if w.state.editor.focused {
+                                let unit = (wparam.0 & 0xFFFF) as u16;
+                                if w.state.editor.handle_char_unit(unit) {
+                                    w.state.caret_visible = true;
+                                    w.rebuild_layout();
+                                    w.invalidate(hwnd);
+                                }
+                            }
+                            LRESULT(0)
+                        }
+                        WM_KEYDOWN => {
+                            let vk = (wparam.0 & 0xFFFF) as u16;
+                            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+
+                            if vk == VK_ESCAPE.0 {
+                                if w.state.dropdown.is_some() {
+                                    w.state.dropdown = None;
+                                    w.invalidate(hwnd);
+                                } else {
+                                    w.closed = true;
+                                }
+                                return LRESULT(0);
+                            }
+                            if ctrl && vk == b'L' as u16 {
+                                w.state.ctrl.cycle_layout();
+                                w.state.rebuild_formatted_spans(false);
+                                let lbl = match w.state.ctrl.layout {
+                                    OcrLayoutMode::SmartParagraph => "智能分段",
+                                    OcrLayoutMode::MergeLines => "合并换行",
+                                    OcrLayoutMode::PreserveLines => "保留换行",
+                                };
+                                w.show_toast(hwnd, format!("已切换布局：{lbl} (Ctrl+L)"), GTone::Accent);
+                                w.rebuild_layout();
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if ctrl && vk == b'Q' as u16 {
+                                let sel = w.state.editor.selected_text();
+                                let text = if !sel.trim().is_empty() { sel } else { w.state.editor.text.clone() };
+                                let ocr_opt = (!w.state.loading_ocr && !w.state.ctrl.ocr.blocks.is_empty())
+                                    .then(|| w.state.ctrl.ocr.clone());
+                                w.pending.push_back(DeferredOcrAction::TranslateText(text, ocr_opt));
+                                return LRESULT(0);
+                            }
+                            if ctrl && vk == b'C' as u16 {
+                                let sel = w.state.editor.selected_text();
+                                let txt = if !sel.is_empty() { sel } else { w.state.editor.text.clone() };
+                                let n = txt.chars().count();
+                                copy_text_to_clipboard(hwnd, &txt);
+                                w.state.ctrl.outcome.copied_text = Some(txt);
+                                if shift {
+                                    w.state.ctrl.outcome.closed_after_copy = true;
+                                    w.closed = true;
+                                } else {
+                                    w.show_toast(hwnd, format!("✓ 已复制 {n} 字"), GTone::Ok);
+                                }
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if ctrl && vk == b'A' as u16 {
+                                w.state.editor.select_all();
+                                w.rebuild_layout();
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if w.state.editor.focused {
+                                let rect = w.layout.editor_rect;
+                                let fsz = w.state.font_size;
+                                if ctrl && vk == b'V' as u16 {
+                                    if let Some(p) = read_clipboard_text_win32(hwnd) {
+                                        let _ = w.state.editor.replace_selection(&p.replace("\r\n", "\n"));
+                                    }
+                                } else if ctrl && vk == b'X' as u16 {
+                                    let sel = w.state.editor.selected_text();
+                                    if !sel.is_empty() {
+                                        copy_text_to_clipboard(hwnd, &sel);
+                                        let _ = w.state.editor.replace_selection("");
+                                    }
+                                } else if ctrl && vk == b'Z' as u16 {
+                                    let _ = w.state.editor.undo();
+                                } else if vk == VK_BACK.0 {
+                                    let _ = w.state.editor.backspace();
+                                } else if vk == VK_DELETE.0 {
+                                    let _ = w.state.editor.delete_forward();
+                                } else if vk == VK_RETURN.0 {
+                                    let _ = w.state.editor.replace_selection("\n");
+                                } else if vk == VK_LEFT.0 {
+                                    w.state.editor.move_left(shift);
+                                } else if vk == VK_RIGHT.0 {
+                                    w.state.editor.move_right(shift);
+                                } else if vk == VK_UP.0 || vk == VK_DOWN.0 {
+                                    if let Some(ref r) = w.renderer {
+                                        w.state.editor.move_vertical(&r.dwrite_factory, &r.fonts.ui_family, fsz, rect, vk == VK_UP.0, shift);
+                                    }
+                                } else if vk == VK_HOME.0 {
+                                    w.state.editor.caret_u16 = 0;
+                                    if !shift { w.state.editor.anchor_u16 = 0; }
+                                } else if vk == VK_END.0 {
+                                    let len = utf16_len(&w.state.editor.text);
+                                    w.state.editor.caret_u16 = len;
+                                    if !shift { w.state.editor.anchor_u16 = len; }
+                                }
+                                if let Some(ref r) = w.renderer {
+                                    w.state.editor.ensure_caret_visible(&r.dwrite_factory, &r.fonts.ui_family, fsz, rect);
+                                }
+                                w.state.caret_visible = true;
+                                w.rebuild_layout();
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_TIMER => {
+                            if wparam.0 == TIMER_SHIMMER_ID {
+                                if w.state.loading_ocr {
+                                    w.state.shimmer_phase = (w.state.shimmer_phase + 0.035) % 1.0;
+                                    w.invalidate(hwnd);
+                                } else {
+                                    let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
+                                }
+                            } else if wparam.0 == TIMER_CARET_ID {
+                                w.state.caret_visible = !w.state.caret_visible;
+                                w.invalidate(hwnd);
+                            } else if wparam.0 == TIMER_TOAST_ID {
+                                let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+                                w.state.toast = None;
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_ACTIVATE => {
+                            w.invalidate(hwnd);
+                            LRESULT(0)
+                        }
+                        WM_CLOSE | WM_DESTROY => {
+                            w.closed = true;
+                            LRESULT(0)
+                        }
+                        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // B. Liquid Glass Async AI Translation Window (`open_translation_window_async_impl`)
+    // ========================================================================
+
+    const TR_DEFAULT_W: f32 = 1080.0;
+    const TR_DEFAULT_H: f32 = 700.0;
+    const TR_MIN_W: f32 = 820.0;
+    const TR_MIN_H: f32 = 520.0;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TrDisplayMode {
+        InPlaceImage = 0,
+        CardText = 1,
+        DualSplit = 2,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TrHit {
+        CapMin,
+        CapMax,
+        CapClose,
+        ModeSeg(usize),
+        Topmost,
+        SwapLangs,
+        TargetLangBtn,
+        FallbackLangBtn,
+        PeekOriginalBtn,
+        RetranslateBtn,
+        ImageSingleCanvas,
+        ImageLeftCanvas,
+        ImageRightCanvas,
+        SrcMergeLines,
+        SrcSplitIdents,
+        SrcTts,
+        SrcCopy,
+        SrcEditor,
+        DstRetry,
+        DstTts,
+        DstCopy,
+        DstEditor,
+        ZoomOut,
+        ZoomReset,
+        ZoomIn,
+        PinToDesktop,
+        CopyTrImage,
+        SaveTrImage,
+        FooterTts,
+        FooterCopyText,
+        DropdownItem(usize),
+    }
+
+    enum DeferredTrAction {
+        Minimize,
+        ToggleMaximize,
+        ToggleTopmost,
+        PinTranslatedImage(RgbaFrame),
+        CopyTranslatedImage(RgbaFrame),
+        SaveTranslatedImage(RgbaFrame),
+    }
+
+    struct TrGlassLayout {
+        win_w: f32,
+        win_h: f32,
+        topbar: GRect,
+        badge: GRect,
+        mode_seg: GRect,
+        topmost_btn: GRect,
+        cap_min: GRect,
+        cap_max: GRect,
+        cap_close: GRect,
+        lang_bar: GRect,
+        src_lang_pill: GRect,
+        swap_btn: GRect,
+        target_lang_btn: GRect,
+        fallback_lang_btn: GRect,
+        peek_btn: GRect,
+        retranslate_btn: GRect,
+        body_rect: GRect,
+        // Image modes
+        single_canvas: Option<GRect>,
+        left_pane: Option<GRect>,
+        left_canvas: Option<GRect>,
+        right_pane: Option<GRect>,
+        right_canvas: Option<GRect>,
+        // Text mode
+        src_card: Option<GRect>,
+        src_merge_btn: Option<GRect>,
+        src_split_btn: Option<GRect>,
+        src_tts_btn: Option<GRect>,
+        src_copy_btn: Option<GRect>,
+        src_editor_rect: Option<GRect>,
+        dst_card: Option<GRect>,
+        dst_retry_btn: Option<GRect>,
+        dst_tts_btn: Option<GRect>,
+        dst_copy_btn: Option<GRect>,
+        dst_editor_rect: Option<GRect>,
+        // Bottom action bar
+        bottom_bar: GRect,
+        zoom_out_btn: Option<GRect>,
+        zoom_reset_btn: Option<GRect>,
+        zoom_in_btn: Option<GRect>,
+        pin_btn: GRect,
+        copy_img_btn: GRect,
+        save_img_btn: GRect,
+        footer_tts_btn: GRect,
+        footer_copy_btn: GRect,
+    }
+
+    struct TrGlassState {
+        frame: RgbaFrame,
+        cached_ocr: Option<OcrResult>,
+        ctrl: TranslationWindowState,
+        provider: TranslationProviderConfig,
+        proxy: ProxyConfig,
+        display_mode: TrDisplayMode,
+        src_editor: GlassTextEditor,
+        dst_editor: GlassTextEditor,
+        viewport: GlassImageViewport,
+        is_dark: bool,
+        backdrop_active: bool,
+        is_maximized: bool,
+        topmost: bool,
+        peek_original: bool,
+        loading_stage: Option<String>,
+        streaming_active: bool,
+        elapsed_ms: Option<u64>,
+        error_msg: Option<String>,
+        shimmer_phase: f32,
+        caret_visible: bool,
+        hovered_region: Option<usize>,
+        dragging_pan: Option<(f32, f32, f32, f32)>,
+        hover: Option<TrHit>,
+        pressed: Option<TrHit>,
+        dropdown: Option<GlassDropdown>,
+        toast: Option<GlassToast>,
+        tts_busy: Arc<AtomicBool>,
+        active_gen: Arc<AtomicU64>,
+    }
+
+    impl TrGlassState {
+        fn new(
+            frame: RgbaFrame,
+            cached_ocr: Option<OcrResult>,
+            initial_source_text: Option<String>,
+            initial_result: Option<TranslationResult>,
+            initial_mode: Option<TranslationMode>,
+            proxy: ProxyConfig,
+            config: &AppConfig,
+            dark_override: Option<bool>,
+        ) -> Self {
+            let mut ctrl = TranslationWindowState::new(&frame, initial_result.as_ref(), config);
+            if let Some(m) = initial_mode {
+                ctrl.mode = m;
+            }
+            let display_mode = if ctrl.mode == TranslationMode::ImageToImage {
+                TrDisplayMode::InPlaceImage
+            } else {
+                TrDisplayMode::CardText
+            };
+            let src_txt = if !ctrl.result.source_text.is_empty() {
+                ctrl.result.source_text.clone()
+            } else if let Some(s) = initial_source_text {
+                ctrl.result.source_text = s.clone();
+                s
+            } else if let Some(ref ocr) = cached_ocr {
+                let t = ocr.format_text(
+                    OcrLayoutMode::SmartParagraph,
+                    false,
+                    PunctuationMode::KeepOriginal,
+                    VerticalOrder::RightToLeft,
+                );
+                ctrl.result.source_text = t.clone();
+                t
+            } else {
+                String::new()
+            };
+            let dst_txt = ctrl.result.translated_text.clone();
+            let has_ready = initial_result
+                .as_ref()
+                .is_some_and(|r| !r.translated_text.trim().is_empty());
+            let loading_stage = if has_ready {
+                None
+            } else if src_txt.trim().is_empty() && cached_ocr.is_none() {
+                Some("正在离线识别截图文字…".to_string())
+            } else {
+                Some("正在批量翻译中…".to_string())
+            };
+            Self {
+                frame,
+                cached_ocr,
+                ctrl,
+                provider: config.system.translation.provider.clone(),
+                proxy,
+                display_mode,
+                src_editor: GlassTextEditor::new(src_txt, false),
+                dst_editor: GlassTextEditor::new(dst_txt, true),
+                viewport: GlassImageViewport::default(),
+                is_dark: resolve_dark(config.appearance.theme_mode, dark_override),
+                backdrop_active: false,
+                is_maximized: false,
+                topmost: false,
+                peek_original: false,
+                loading_stage,
+                streaming_active: false,
+                elapsed_ms: if has_ready { Some(0) } else { None },
+                error_msg: None,
+                shimmer_phase: 0.0,
+                caret_visible: true,
+                hovered_region: None,
+                dragging_pan: None,
+                hover: None,
+                pressed: None,
+                dropdown: None,
+                toast: None,
+                tts_busy: Arc::new(AtomicBool::new(false)),
+                active_gen: Arc::new(AtomicU64::new(1)),
+            }
+        }
+
+        fn provider_label(&self) -> &'static str {
+            match self.provider {
+                TranslationProviderConfig::BuiltInDefault => "内置极速引擎",
+                TranslationProviderConfig::OpenAiCompatible { .. } => "OpenAI / AI 模型",
+                TranslationProviderConfig::Youdao { .. } => "有道智云",
+                TranslationProviderConfig::Baidu { .. } => "百度翻译",
+                TranslationProviderConfig::CustomHttp { .. } => "自定义接口",
+            }
+        }
+
+        fn hit_test_region(&self, ix: f32, iy: f32) -> Option<usize> {
+            for (i, reg) in self.ctrl.result.regions.iter().enumerate() {
+                if ix >= reg.bounds.x - 3.0
+                    && ix <= reg.bounds.right() + 3.0
+                    && iy >= reg.bounds.y - 3.0
+                    && iy <= reg.bounds.bottom() + 3.0
+                {
+                    return Some(i);
+                }
+            }
+            None
+        }
+
+        fn compute_layout(&self, win_w: f32, win_h: f32) -> TrGlassLayout {
+            let full_w = (win_w - SHELL_PAD * 2.0).max(360.0);
+            let topbar = GRect::new(SHELL_PAD, SHELL_PAD, full_w, TOPBAR_H);
+            let badge = GRect::new(topbar.x + 12.0, topbar.y + 10.0, 26.0, 26.0);
+
+            let cap_sz = 32.0;
+            let cap_y = topbar.y + (TOPBAR_H - cap_sz) * 0.5;
+            let cap_close = GRect::new(topbar.right() - 8.0 - cap_sz, cap_y, cap_sz, cap_sz);
+            let cap_max = GRect::new(cap_close.x - 2.0 - cap_sz, cap_y, cap_sz, cap_sz);
+            let cap_min = GRect::new(cap_max.x - 2.0 - cap_sz, cap_y, cap_sz, cap_sz);
+            let topmost_btn = GRect::new(cap_min.x - 16.0 - 54.0, topbar.y + 9.0, 54.0, 28.0);
+
+            let seg_w = (topmost_btn.x - (badge.right() + 92.0) - 16.0).clamp(300.0, 420.0);
+            let mode_seg = GRect::new(
+                badge.right() + 86.0,
+                topbar.y + 8.0,
+                seg_w,
+                30.0,
+            );
+
+            // Second bar: Language selectors + Hold-to-Peek + Retranslate
+            let lang_bar = GRect::new(SHELL_PAD, topbar.bottom() + 8.0, full_w, 42.0);
+            let ly = lang_bar.y + 7.0;
+            let src_lang_pill = GRect::new(lang_bar.x + 12.0, ly, 128.0, 28.0);
+            let swap_btn = GRect::new(src_lang_pill.right() + 6.0, ly, 32.0, 28.0);
+            let target_lang_btn = GRect::new(swap_btn.right() + 6.0, ly, 118.0, 28.0);
+            let fallback_lang_btn = GRect::new(target_lang_btn.right() + 8.0, ly, 128.0, 28.0);
+
+            let retranslate_btn = GRect::new(lang_bar.right() - 12.0 - 92.0, ly, 92.0, 28.0);
+            let peek_btn = GRect::new(retranslate_btn.x - 8.0 - 154.0, ly, 154.0, 28.0);
+
+            let bottom_bar = GRect::new(SHELL_PAD, win_h - SHELL_PAD - FOOTER_H, full_w, FOOTER_H);
+            let body_top = lang_bar.bottom() + 8.0;
+            let body_h = (bottom_bar.y - 8.0 - body_top).max(160.0);
+            let body_rect = GRect::new(SHELL_PAD, body_top, full_w, body_h);
+
+            let mut single_canvas = None;
+            let mut left_pane = None;
+            let mut left_canvas = None;
+            let mut right_pane = None;
+            let mut right_canvas = None;
+            let mut src_card = None;
+            let mut src_merge_btn = None;
+            let mut src_split_btn = None;
+            let mut src_tts_btn = None;
+            let mut src_copy_btn = None;
+            let mut src_editor_rect = None;
+            let mut dst_card = None;
+            let mut dst_retry_btn = None;
+            let mut dst_tts_btn = None;
+            let mut dst_copy_btn = None;
+            let mut dst_editor_rect = None;
+
+            match self.display_mode {
+                TrDisplayMode::InPlaceImage => {
+                    single_canvas = Some(GRect::new(
+                        body_rect.x + 10.0,
+                        body_rect.y + 10.0,
+                        body_rect.w - 20.0,
+                        body_rect.h - 20.0,
+                    ));
+                }
+                TrDisplayMode::DualSplit => {
+                    let half = ((body_rect.w - PANE_GAP) * 0.5).floor();
+                    let lp = GRect::new(body_rect.x, body_rect.y, half, body_rect.h);
+                    let rp = GRect::new(lp.right() + PANE_GAP, body_rect.y, body_rect.w - half - PANE_GAP, body_rect.h);
+                    left_canvas = Some(GRect::new(lp.x + 10.0, lp.y + 36.0, lp.w - 20.0, (lp.h - 46.0).max(60.0)));
+                    right_canvas = Some(GRect::new(rp.x + 10.0, rp.y + 36.0, rp.w - 20.0, (rp.h - 46.0).max(60.0)));
+                    left_pane = Some(lp);
+                    right_pane = Some(rp);
+                }
+                TrDisplayMode::CardText => {
+                    let half = ((body_rect.w - PANE_GAP) * 0.5).floor();
+                    let sc = GRect::new(body_rect.x, body_rect.y, half, body_rect.h);
+                    let dc = GRect::new(sc.right() + PANE_GAP, body_rect.y, body_rect.w - half - PANE_GAP, body_rect.h);
+                    let hy = sc.y + 10.0;
+                    let s_copy = GRect::new(sc.right() - 12.0 - 54.0, hy, 54.0, 26.0);
+                    let s_tts = GRect::new(s_copy.x - 6.0 - 54.0, hy, 54.0, 26.0);
+                    let s_split = GRect::new(s_tts.x - 6.0 - 68.0, hy, 68.0, 26.0);
+                    let s_merge = GRect::new(s_split.x - 6.0 - 68.0, hy, 68.0, 26.0);
+                    src_editor_rect = Some(GRect::new(sc.x + 12.0, sc.y + 44.0, sc.w - 24.0, (sc.h - 56.0).max(60.0)));
+                    src_card = Some(sc);
+                    src_merge_btn = Some(s_merge);
+                    src_split_btn = Some(s_split);
+                    src_tts_btn = Some(s_tts);
+                    src_copy_btn = Some(s_copy);
+
+                    let d_copy = GRect::new(dc.right() - 12.0 - 72.0, hy, 72.0, 26.0);
+                    let d_tts = GRect::new(d_copy.x - 6.0 - 54.0, hy, 54.0, 26.0);
+                    dst_retry_btn = self.error_msg.as_ref().map(|_| {
+                        GRect::new(dc.x + 24.0, dc.y + 124.0, 88.0, 30.0)
+                    });
+                    dst_editor_rect = Some(GRect::new(dc.x + 12.0, dc.y + 44.0, dc.w - 24.0, (dc.h - 56.0).max(60.0)));
+                    dst_card = Some(dc);
+                    dst_tts_btn = Some(d_tts);
+                    dst_copy_btn = Some(d_copy);
+                }
+            }
+
+            // Bottom bar buttons
+            let by = bottom_bar.y + (FOOTER_H - 32.0) * 0.5;
+            let (zoom_out_btn, zoom_reset_btn, zoom_in_btn) = if self.display_mode != TrDisplayMode::CardText {
+                let zo = GRect::new(bottom_bar.x + 12.0, by + 2.0, 30.0, 28.0);
+                let zr = GRect::new(zo.right() + 4.0, by + 2.0, 62.0, 28.0);
+                let zi = GRect::new(zr.right() + 4.0, by + 2.0, 30.0, 28.0);
+                (Some(zo), Some(zr), Some(zi))
+            } else {
+                (None, None, None)
+            };
+
+            let footer_copy_btn = GRect::new(bottom_bar.right() - 12.0 - 94.0, by, 94.0, 32.0);
+            let footer_tts_btn = GRect::new(footer_copy_btn.x - 8.0 - 84.0, by, 84.0, 32.0);
+            let save_img_btn = GRect::new(footer_tts_btn.x - 8.0 - 82.0, by, 82.0, 32.0);
+            let copy_img_btn = GRect::new(save_img_btn.x - 8.0 - 82.0, by, 82.0, 32.0);
+            let pin_btn = GRect::new(copy_img_btn.x - 8.0 - 88.0, by, 88.0, 32.0);
+
+            TrGlassLayout {
+                win_w,
+                win_h,
+                topbar,
+                badge,
+                mode_seg,
+                topmost_btn,
+                cap_min,
+                cap_max,
+                cap_close,
+                lang_bar,
+                src_lang_pill,
+                swap_btn,
+                target_lang_btn,
+                fallback_lang_btn,
+                peek_btn,
+                retranslate_btn,
+                body_rect,
+                single_canvas,
+                left_pane,
+                left_canvas,
+                right_pane,
+                right_canvas,
+                src_card,
+                src_merge_btn,
+                src_split_btn,
+                src_tts_btn,
+                src_copy_btn,
+                src_editor_rect,
+                dst_card,
+                dst_retry_btn,
+                dst_tts_btn,
+                dst_copy_btn,
+                dst_editor_rect,
+                bottom_bar,
+                zoom_out_btn,
+                zoom_reset_btn,
+                zoom_in_btn,
+                pin_btn,
+                copy_img_btn,
+                save_img_btn,
+                footer_tts_btn,
+                footer_copy_btn,
+            }
+        }
+
+        fn hit_test(&self, l: &TrGlassLayout, px: f32, py: f32) -> Option<TrHit> {
+            if let Some(ref dd) = self.dropdown
+                && let Some(idx) = dd.hit_item(l.win_w, l.win_h, px, py)
+            {
+                return Some(TrHit::DropdownItem(idx));
+            }
+            if l.cap_close.contains(px, py) { return Some(TrHit::CapClose); }
+            if l.cap_max.contains(px, py) { return Some(TrHit::CapMax); }
+            if l.cap_min.contains(px, py) { return Some(TrHit::CapMin); }
+            if l.topmost_btn.contains(px, py) { return Some(TrHit::Topmost); }
+            if l.mode_seg.contains(px, py) {
+                let sw = (l.mode_seg.w - 4.0) / 3.0;
+                let idx = (((px - (l.mode_seg.x + 2.0)) / sw).floor() as isize).clamp(0, 2) as usize;
+                return Some(TrHit::ModeSeg(idx));
+            }
+            if l.swap_btn.contains(px, py) { return Some(TrHit::SwapLangs); }
+            if l.target_lang_btn.contains(px, py) { return Some(TrHit::TargetLangBtn); }
+            if l.fallback_lang_btn.contains(px, py) { return Some(TrHit::FallbackLangBtn); }
+            if l.peek_btn.contains(px, py) { return Some(TrHit::PeekOriginalBtn); }
+            if l.retranslate_btn.contains(px, py) { return Some(TrHit::RetranslateBtn); }
+
+            if l.single_canvas.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::ImageSingleCanvas); }
+            if l.left_canvas.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::ImageLeftCanvas); }
+            if l.right_canvas.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::ImageRightCanvas); }
+
+            if l.src_merge_btn.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::SrcMergeLines); }
+            if l.src_split_btn.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::SrcSplitIdents); }
+            if l.src_tts_btn.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::SrcTts); }
+            if l.src_copy_btn.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::SrcCopy); }
+            if l.src_editor_rect.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::SrcEditor); }
+
+            if l.dst_retry_btn.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::DstRetry); }
+            if l.dst_tts_btn.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::DstTts); }
+            if l.dst_copy_btn.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::DstCopy); }
+            if l.dst_editor_rect.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::DstEditor); }
+
+            if l.zoom_out_btn.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::ZoomOut); }
+            if l.zoom_reset_btn.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::ZoomReset); }
+            if l.zoom_in_btn.is_some_and(|r| r.contains(px, py)) { return Some(TrHit::ZoomIn); }
+            if l.pin_btn.contains(px, py) { return Some(TrHit::PinToDesktop); }
+            if l.copy_img_btn.contains(px, py) { return Some(TrHit::CopyTrImage); }
+            if l.save_img_btn.contains(px, py) { return Some(TrHit::SaveTrImage); }
+            if l.footer_tts_btn.contains(px, py) { return Some(TrHit::FooterTts); }
+            if l.footer_copy_btn.contains(px, py) { return Some(TrHit::FooterCopyText); }
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_tr_glass_frame(
+        rt: &ID2D1RenderTarget,
+        cache: &mut GlassBrushCache,
+        dwrite: &IDWriteFactory,
+        fonts: &GlassFonts,
+        state: &mut TrGlassState,
+        layout: &TrGlassLayout,
+        orig_bmp: Option<&ID2D1Bitmap>,
+        tr_bmp: Option<&ID2D1Bitmap>,
+        scale: f32,
+        use_acrylic: bool,
+    ) -> Result<(), FeatureWindowError> {
+        let theme = GTheme::resolve(state.is_dark);
+        let white = GColor::rgb(255, 255, 255);
+        unsafe {
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.BeginDraw();
+
+            // 1. Ambient Liquid Glass Shell
+            draw_glass_shell_bg(rt, cache, &theme, layout.win_w, layout.win_h, scale, use_acrylic);
+
+            // 2. Topbar (`AI 翻译` + Mode Segmented Pill + Pin + Caption Buttons)
+            draw_glass_pane(rt, cache, &theme, layout.topbar, false, scale);
+            let br = layout.badge;
+            draw_g_shadow(rt, cache, br, 7.0, 1.5, 1.5, GColor::rgba(0, 0, 0, 0.25));
+            if let Some(ref bg) = cache.badge_cyan_grad {
+                bg.SetStartPoint(g_pt!(br.x, br.y));
+                bg.SetEndPoint(g_pt!(br.x, br.bottom()));
+                rt.FillRoundedRectangle(&br.to_rounded(7.0), bg);
+            }
+            draw_g_specular_top(rt, cache, br, 5.0, GColor::rgba(255, 255, 255, 0.44), scale);
+            cache.draw_text(rt, "译", &fonts.badge_center, br, white);
+            cache.draw_text(
+                rt,
+                "AI 翻译",
+                &fonts.title,
+                GRect::new(br.right() + 10.0, layout.topbar.y, 72.0, TOPBAR_H),
+                theme.text_ink,
+            );
+
+            let mode_hov = match state.hover {
+                Some(TrHit::ModeSeg(i)) => Some(i),
+                _ => None,
+            };
+            draw_g_segmented(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.mode_seg,
+                &["图译图 (原位覆盖)", "图译文 (对照)", "原图译图 (双屏)"],
+                state.display_mode as usize,
+                mode_hov,
+                scale,
+            );
+
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.topmost_btn,
+                "置顶",
+                if state.topmost { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
+                state.hover == Some(TrHit::Topmost),
+                state.pressed == Some(TrHit::Topmost),
+                true,
+                scale,
+            );
+            let cap_hov = match state.hover {
+                Some(TrHit::CapMin) => Some(0),
+                Some(TrHit::CapMax) => Some(1),
+                Some(TrHit::CapClose) => Some(2),
+                _ => None,
+            };
+            draw_g_caption_buttons(
+                rt,
+                cache,
+                &theme,
+                layout.cap_min,
+                layout.cap_max,
+                layout.cap_close,
+                cap_hov,
+                state.is_maximized,
+                scale,
+            );
+
+            // 3. Language & Hold-to-Peek Control Bar
+            draw_glass_pane(rt, cache, &theme, layout.lang_bar, true, scale);
+            let det = &state.ctrl.result.detected_source_lang;
+            let src_lbl = if det.is_empty() {
+                "自动检测".to_string()
+            } else {
+                format!("自动 · {}", translation_lang_label_zh(det))
+            };
+            rt.FillRoundedRectangle(&layout.src_lang_pill.to_rounded(14.0), cache.brush(theme.panel_alt));
+            rt.DrawRoundedRectangle(&layout.src_lang_pill.inset(0.5, 0.5).to_rounded(13.5), cache.brush(theme.card_border), 0.9, None);
+            cache.draw_text(rt, &src_lbl, &fonts.small_center, layout.src_lang_pill, theme.text_ink);
+
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.swap_btn,
+                "⇄",
+                GPillVariant::AccentSoft,
+                state.hover == Some(TrHit::SwapLangs),
+                state.pressed == Some(TrHit::SwapLangs),
+                true,
+                scale,
+            );
+
+            let tgt_lbl = format!("{} ▾", translation_lang_label_zh(&state.ctrl.target_lang));
+            let tgt_open = state.dropdown.as_ref().is_some_and(|d| d.tag == 1);
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.target_lang_btn,
+                &tgt_lbl,
+                if tgt_open { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
+                state.hover == Some(TrHit::TargetLangBtn),
+                state.pressed == Some(TrHit::TargetLangBtn),
+                true,
+                scale,
+            );
+
+            let fb_triggered = !state.ctrl.result.effective_target_lang.is_empty()
+                && !state.ctrl.result.effective_target_lang.eq_ignore_ascii_case(&state.ctrl.target_lang)
+                && state.ctrl.target_lang != "auto";
+            let fb_lbl = if fb_triggered {
+                format!("已回退: {}", translation_lang_label_zh(&state.ctrl.result.effective_target_lang))
+            } else {
+                format!("备用: {} ▾", translation_lang_label_zh(&state.ctrl.fallback_lang))
+            };
+            let fb_open = state.dropdown.as_ref().is_some_and(|d| d.tag == 2);
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.fallback_lang_btn,
+                &fb_lbl,
+                if fb_triggered || fb_open { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
+                state.hover == Some(TrHit::FallbackLangBtn),
+                state.pressed == Some(TrHit::FallbackLangBtn),
+                true,
+                scale,
+            );
+
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.peek_btn,
+                if state.peek_original { "👁 正在查看原图" } else { "按住对比原图 (Space)" },
+                if state.peek_original { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
+                state.hover == Some(TrHit::PeekOriginalBtn),
+                state.pressed == Some(TrHit::PeekOriginalBtn) || state.peek_original,
+                true,
+                scale,
+            );
+            draw_g_pill_btn(
+                rt,
+                cache,
+                fonts,
+                &theme,
+                layout.retranslate_btn,
+                if state.loading_stage.is_some() { "翻译中…" } else { "重新翻译" },
+                GPillVariant::AccentSoft,
+                state.hover == Some(TrHit::RetranslateBtn),
+                state.pressed == Some(TrHit::RetranslateBtn),
+                true,
+                scale,
+            );
+
+            // 4. Main Content Surface (3 Modes!)
+            match state.display_mode {
+                TrDisplayMode::InPlaceImage => {
+                    draw_glass_pane(rt, cache, &theme, layout.body_rect, false, scale);
+                    if let Some(canvas) = layout.single_canvas {
+                        rt.PushAxisAlignedClip(&canvas.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+                        let showing_orig = state.peek_original || tr_bmp.is_none();
+                        let active_bmp = if showing_orig { orig_bmp } else { tr_bmp };
+                        if let Some(bmp) = active_bmp {
+                            state.viewport.paint_bitmap(rt, cache, &theme, canvas, bmp, state.frame.width, state.frame.height);
+                        }
+                        if !showing_orig {
+                            if let Some(hi) = state.hovered_region
+                                && let Some(reg) = state.ctrl.result.regions.get(hi)
+                            {
+                                let sr = state.viewport.image_rect_to_screen(canvas, state.frame.width, state.frame.height, reg.bounds);
+                                rt.FillRoundedRectangle(&sr.inset(-2.0, -2.0).to_rounded(4.0), cache.brush(theme.accent.with_alpha(0.16)));
+                                rt.DrawRoundedRectangle(&sr.inset(-2.0, -2.0).to_rounded(4.0), cache.brush(theme.accent.with_alpha(0.75)), 1.3, None);
+                            }
+                        }
+                        if let Some(ref stage) = state.loading_stage {
+                            draw_g_image_scan_shimmer(rt, cache, &theme, canvas, state.shimmer_phase);
+                            let pill = GRect::new(canvas.x + (canvas.w - 236.0) * 0.5, canvas.y + 16.0, 236.0, 30.0);
+                            draw_g_shadow(rt, cache, pill, 15.0, 3.0, 2.0, theme.shadow);
+                            rt.FillRoundedRectangle(&pill.to_rounded(15.0), cache.brush(theme.popover_bg.with_alpha(0.92)));
+                            rt.DrawRoundedRectangle(&pill.inset(0.5, 0.5).to_rounded(14.5), cache.brush(theme.accent.with_alpha(0.55)), 1.0, None);
+                            cache.draw_text(rt, stage, &fonts.small_center, pill, theme.accent);
+                        } else if state.peek_original {
+                            let badge_r = GRect::new(canvas.right() - 126.0, canvas.y + 12.0, 114.0, 26.0);
+                            rt.FillRoundedRectangle(&badge_r.to_rounded(13.0), cache.brush(theme.accent));
+                            cache.draw_text(rt, "原图对比预览", &fonts.pill_bold, badge_r, white);
+                        }
+                        rt.PopAxisAlignedClip();
+                    }
+                }
+                TrDisplayMode::DualSplit => {
+                    if let (Some(lp), Some(lc), Some(rp), Some(rc)) =
+                        (layout.left_pane, layout.left_canvas, layout.right_pane, layout.right_canvas)
+                    {
+                        draw_glass_pane(rt, cache, &theme, lp, true, scale);
+                        draw_glass_pane(rt, cache, &theme, rp, false, scale);
+
+                        // Headers
+                        let lh_r = GRect::new(lp.x + 14.0, lp.y + 7.0, 140.0, 22.0);
+                        rt.FillRoundedRectangle(&lh_r.to_rounded(11.0), cache.brush(theme.panel_alt));
+                        cache.draw_text(rt, "原图 · Original", &fonts.pill_bold, lh_r, theme.text_muted);
+
+                        let rh_txt = if state.loading_stage.is_some() {
+                            "译图 · 正在生成…"
+                        } else {
+                            "译图 · Translated (WCAG)"
+                        };
+                        let rh_r = GRect::new(rp.x + 14.0, rp.y + 7.0, 174.0, 22.0);
+                        rt.FillRoundedRectangle(&rh_r.to_rounded(11.0), cache.brush(theme.accent_soft));
+                        cache.draw_text(rt, rh_txt, &fonts.pill_bold, rh_r, theme.accent);
+
+                        // Left: Original GPU bitmap
+                        rt.PushAxisAlignedClip(&lc.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+                        if let Some(bmp) = orig_bmp {
+                            state.viewport.paint_bitmap(rt, cache, &theme, lc, bmp, state.frame.width, state.frame.height);
+                        }
+                        if let Some(hi) = state.hovered_region
+                            && let Some(reg) = state.ctrl.result.regions.get(hi)
+                        {
+                            let sr = state.viewport.image_rect_to_screen(lc, state.frame.width, state.frame.height, reg.bounds);
+                            rt.FillRoundedRectangle(&sr.inset(-2.0, -2.0).to_rounded(4.0), cache.brush(theme.accent.with_alpha(0.18)));
+                            rt.DrawRoundedRectangle(&sr.inset(-2.0, -2.0).to_rounded(4.0), cache.brush(theme.accent.with_alpha(0.85)), 1.4, None);
+                        }
+                        rt.PopAxisAlignedClip();
+
+                        // Right: Translated GPU bitmap (or peek original if holding Space!)
+                        rt.PushAxisAlignedClip(&rc.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+                        let right_bmp = if state.peek_original { orig_bmp } else { tr_bmp.or(orig_bmp) };
+                        if let Some(bmp) = right_bmp {
+                            state.viewport.paint_bitmap(rt, cache, &theme, rc, bmp, state.frame.width, state.frame.height);
+                        }
+                        if let Some(hi) = state.hovered_region
+                            && let Some(reg) = state.ctrl.result.regions.get(hi)
+                        {
+                            let sr = state.viewport.image_rect_to_screen(rc, state.frame.width, state.frame.height, reg.bounds);
+                            rt.FillRoundedRectangle(&sr.inset(-2.0, -2.0).to_rounded(4.0), cache.brush(theme.status_ok.with_alpha(0.16)));
+                            rt.DrawRoundedRectangle(&sr.inset(-2.0, -2.0).to_rounded(4.0), cache.brush(theme.status_ok.with_alpha(0.85)), 1.4, None);
+                        }
+                        if let Some(ref stage) = state.loading_stage {
+                            draw_g_image_scan_shimmer(rt, cache, &theme, rc, state.shimmer_phase);
+                            let pill = GRect::new(rc.x + (rc.w - 220.0) * 0.5, rc.y + 14.0, 220.0, 28.0);
+                            rt.FillRoundedRectangle(&pill.to_rounded(14.0), cache.brush(theme.popover_bg.with_alpha(0.92)));
+                            cache.draw_text(rt, stage, &fonts.small_center, pill, theme.accent);
+                        }
+                        rt.PopAxisAlignedClip();
+                    }
+                }
+                TrDisplayMode::CardText => {
+                    if let (Some(sc), Some(se), Some(dc), Some(de)) =
+                        (layout.src_card, layout.src_editor_rect, layout.dst_card, layout.dst_editor_rect)
+                    {
+                        draw_glass_pane(rt, cache, &theme, sc, true, scale);
+                        draw_glass_pane(rt, cache, &theme, dc, false, scale);
+
+                        let src_title_w = layout
+                            .src_merge_btn
+                            .map(|m| (m.x - (sc.x + 14.0) - 8.0).max(40.0))
+                            .unwrap_or(168.0);
+                        cache.draw_text(
+                            rt,
+                            "原文 · Ctrl+Enter 重译",
+                            &fonts.body_med,
+                            GRect::new(sc.x + 14.0, sc.y + 10.0, src_title_w, 26.0),
+                            theme.text_ink,
+                        );
+                        if let Some(r) = layout.src_merge_btn {
+                            draw_g_pill_btn(rt, cache, fonts, &theme, r, "合并换行", GPillVariant::Secondary, state.hover == Some(TrHit::SrcMergeLines), state.pressed == Some(TrHit::SrcMergeLines), true, scale);
+                        }
+                        if let Some(r) = layout.src_split_btn {
+                            draw_g_pill_btn(rt, cache, fonts, &theme, r, "拆分标识", GPillVariant::Secondary, state.hover == Some(TrHit::SrcSplitIdents), state.pressed == Some(TrHit::SrcSplitIdents), true, scale);
+                        }
+                        if let Some(r) = layout.src_tts_btn {
+                            draw_g_pill_btn(rt, cache, fonts, &theme, r, "朗读", GPillVariant::Secondary, state.hover == Some(TrHit::SrcTts), state.pressed == Some(TrHit::SrcTts), true, scale);
+                        }
+                        if let Some(r) = layout.src_copy_btn {
+                            draw_g_pill_btn(rt, cache, fonts, &theme, r, "复制", GPillVariant::Secondary, state.hover == Some(TrHit::SrcCopy), state.pressed == Some(TrHit::SrcCopy), true, scale);
+                        }
+                        state.src_editor.paint(
+                            rt,
+                            cache,
+                            dwrite,
+                            fonts,
+                            &theme,
+                            se,
+                            13.5,
+                            state.caret_visible,
+                            "正在识别原文，或直接输入文本后按 Ctrl+Enter 翻译…",
+                        );
+
+                        let dst_title = match state.elapsed_ms {
+                            Some(ms) if ms > 0 => format!("译文 · {} ({ms} ms)", state.provider_label()),
+                            _ => format!("译文 · {}", state.provider_label()),
+                        };
+                        cache.draw_text(
+                            rt,
+                            &dst_title,
+                            &fonts.body_med,
+                            GRect::new(dc.x + 14.0, dc.y + 10.0, 260.0, 26.0),
+                            theme.text_ink,
+                        );
+                        if let Some(r) = layout.dst_tts_btn {
+                            draw_g_pill_btn(rt, cache, fonts, &theme, r, "朗读", GPillVariant::Secondary, state.hover == Some(TrHit::DstTts), state.pressed == Some(TrHit::DstTts), true, scale);
+                        }
+                        if let Some(r) = layout.dst_copy_btn {
+                            draw_g_pill_btn(rt, cache, fonts, &theme, r, "复制译文", GPillVariant::AccentSoft, state.hover == Some(TrHit::DstCopy), state.pressed == Some(TrHit::DstCopy), true, scale);
+                        }
+
+                        if let Some(ref err) = state.error_msg {
+                            rt.FillRoundedRectangle(&de.to_rounded(12.0), cache.brush(theme.status_danger.with_alpha(0.11)));
+                            rt.DrawRoundedRectangle(&de.inset(0.5, 0.5).to_rounded(11.5), cache.brush(theme.status_danger.with_alpha(0.38)), 1.0, None);
+                            cache.draw_text(
+                                rt,
+                                "翻译连接失败，请检查网络或代理设置",
+                                &fonts.title,
+                                GRect::new(de.x + 16.0, de.y + 16.0, de.w - 32.0, 24.0),
+                                theme.status_danger,
+                            );
+                            cache.draw_text(
+                                rt,
+                                err,
+                                &fonts.small_med,
+                                GRect::new(de.x + 16.0, de.y + 46.0, de.w - 32.0, 24.0),
+                                theme.text_muted,
+                            );
+                            if let Some(rb) = layout.dst_retry_btn {
+                                draw_g_pill_btn(rt, cache, fonts, &theme, rb, "立即重试", GPillVariant::PrimaryGlass, state.hover == Some(TrHit::DstRetry), state.pressed == Some(TrHit::DstRetry), true, scale);
+                            }
+                        } else if let Some(ref stage) = state.loading_stage && !state.streaming_active {
+                            rt.FillRoundedRectangle(&de.to_rounded(12.0), cache.brush(theme.surface_bg.with_alpha(if theme.is_dark { 0.85 } else { 0.94 })));
+                            rt.DrawRoundedRectangle(&de.inset(0.5, 0.5).to_rounded(11.5), cache.brush(theme.card_border), 1.0, None);
+                            draw_g_shimmer_skeleton(rt, cache, fonts, &theme, de, state.shimmer_phase, stage);
+                        } else {
+                            state.dst_editor.paint(
+                                rt,
+                                cache,
+                                dwrite,
+                                fonts,
+                                &theme,
+                                de,
+                                13.5,
+                                false,
+                                "等待翻译结果…",
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 5. Bottom Floating Liquid Glass Action Bar
+            draw_glass_pane(rt, cache, &theme, layout.bottom_bar, false, scale);
+            if let (Some(zo), Some(zr), Some(zi)) =
+                (layout.zoom_out_btn, layout.zoom_reset_btn, layout.zoom_in_btn)
+            {
+                draw_g_pill_btn(rt, cache, fonts, &theme, zo, "−", GPillVariant::Secondary, state.hover == Some(TrHit::ZoomOut), state.pressed == Some(TrHit::ZoomOut), true, scale);
+                let ztxt = format!("{:.0}%", state.viewport.zoom * 100.0);
+                draw_g_pill_btn(rt, cache, fonts, &theme, zr, &ztxt, GPillVariant::Secondary, state.hover == Some(TrHit::ZoomReset), state.pressed == Some(TrHit::ZoomReset), true, scale);
+                draw_g_pill_btn(rt, cache, fonts, &theme, zi, "+", GPillVariant::Secondary, state.hover == Some(TrHit::ZoomIn), state.pressed == Some(TrHit::ZoomIn), true, scale);
+                let stat_r = GRect::new(zi.right() + 12.0, layout.bottom_bar.y, (layout.pin_btn.x - zi.right() - 20.0).max(40.0), FOOTER_H);
+                let info = match state.elapsed_ms {
+                    Some(ms) if ms > 0 => format!("{} · {} 段 · {ms} ms", state.provider_label(), state.ctrl.result.regions.len()),
+                    _ => format!("{} · 滚轮缩放 / 拖动平移", state.provider_label()),
+                };
+                cache.draw_text(rt, &info, &fonts.subtitle, stat_r, theme.text_subtle);
+            } else {
+                let stat_r = GRect::new(layout.bottom_bar.x + 14.0, layout.bottom_bar.y, (layout.pin_btn.x - layout.bottom_bar.x - 24.0).max(80.0), FOOTER_H);
+                let info = format!(
+                    "{} · 按 Ctrl+Enter 重译 · 切换目标语言自动重译",
+                    state.provider_label()
+                );
+                cache.draw_text(rt, &info, &fonts.subtitle, stat_r, theme.text_subtle);
+            }
+
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.pin_btn, "贴到桌面", GPillVariant::AccentSoft, state.hover == Some(TrHit::PinToDesktop), state.pressed == Some(TrHit::PinToDesktop), true, scale);
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.copy_img_btn, "复制译图", GPillVariant::Secondary, state.hover == Some(TrHit::CopyTrImage), state.pressed == Some(TrHit::CopyTrImage), true, scale);
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.save_img_btn, "保存译图", GPillVariant::Secondary, state.hover == Some(TrHit::SaveTrImage), state.pressed == Some(TrHit::SaveTrImage), true, scale);
+            let tts_lbl = if state.tts_busy.load(Ordering::Relaxed) { "朗读中…" } else { "朗读 TTS" };
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.footer_tts_btn, tts_lbl, GPillVariant::Secondary, state.hover == Some(TrHit::FooterTts), state.pressed == Some(TrHit::FooterTts), true, scale);
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.footer_copy_btn, "复制译文", GPillVariant::PrimaryGlass, state.hover == Some(TrHit::FooterCopyText), state.pressed == Some(TrHit::FooterCopyText), true, scale);
+
+            // 6. Floating Language Dropdown
+            if let Some(ref dd) = state.dropdown {
+                let hov = match state.hover {
+                    Some(TrHit::DropdownItem(i)) => Some(i),
+                    _ => None,
+                };
+                dd.paint(rt, cache, fonts, &theme, layout.win_w, layout.win_h, hov, scale);
+            }
+
+            // 7. Floating Toast
+            if let Some(ref toast) = state.toast {
+                draw_g_toast(rt, cache, fonts, &theme, layout.win_w, layout.bottom_bar.y, toast);
+            }
+
+            rt.EndDraw(None, None)
+                .map_err(|e| FeatureWindowError::Window(format!("Translate EndDraw: {e}")))?;
+        }
+        Ok(())
+    }
+
+    struct TrReadyPayload {
+        result: Result<(TranslationResult, Option<RgbaFrame>, Option<OcrResult>), String>,
+        elapsed_ms: u64,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_translate_bg_worker(
+        hwnd: HWND,
+        frame: RgbaFrame,
+        cached_ocr: Option<OcrResult>,
+        edited_source: Option<String>,
+        existing_regions: Vec<TranslationRegion>,
+        provider: TranslationProviderConfig,
+        proxy: ProxyConfig,
+        target_lang: String,
+        fallback_lang: Option<String>,
+        want_image_overlay: bool,
+        allow_streaming: bool,
+        gen_id: u64,
+        active_gen: Arc<AtomicU64>,
+    ) {
+        let hwnd_raw = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let backend = ConfigurableTranslateBackend::new(provider).with_proxy(proxy);
+
+            let is_stale = || active_gen.load(Ordering::Acquire) != gen_id;
+            let h = HWND(hwnd_raw as *mut c_void);
+
+            // Stage 1: Ensure OCR if needed
+            let ocr_opt = if cached_ocr.is_some() {
+                cached_ocr
+            } else if edited_source.as_ref().is_none_or(|s| s.trim().is_empty()) {
+                match WinRtOcrEngine::new().recognize(&frame, None) {
+                    Ok(ocr) => {
+                        if is_stale() {
+                            return;
+                        }
+                        let boxed = Box::into_raw(Box::new(ocr.clone()));
+                        let ok = unsafe {
+                            IsWindow(Some(h)).as_bool()
+                                && PostMessageW(
+                                    Some(h),
+                                    WM_APP_TR_OCR_READY,
+                                    WPARAM(gen_id as usize),
+                                    LPARAM(boxed as isize),
+                                )
+                                .is_ok()
+                        };
+                        if !ok {
+                            unsafe { drop(Box::from_raw(boxed)); }
+                            return;
+                        }
+                        Some(ocr)
+                    }
+                    Err(e) => {
+                        if !is_stale() {
+                            let boxed = Box::into_raw(Box::new(TrReadyPayload {
+                                result: Err(format!("本地 OCR 识别失败：{e}")),
+                                elapsed_ms: t0.elapsed().as_millis() as u64,
+                            }));
+                            let ok = unsafe {
+                                IsWindow(Some(h)).as_bool()
+                                    && PostMessageW(Some(h), WM_APP_TR_READY, WPARAM(gen_id as usize), LPARAM(boxed as isize)).is_ok()
+                            };
+                            if !ok {
+                                unsafe { drop(Box::from_raw(boxed)); }
+                            }
+                        }
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            if is_stale() {
+                return;
+            }
+
+            // Stage 2: Fast single-request batch translation (or SSE streaming for CardText AI models)
+            let req = TranslationRequest {
+                source_text: edited_source.clone().filter(|s| !s.trim().is_empty()),
+                source_lang: None,
+                target_lang,
+                fallback_lang,
+                mode: if want_image_overlay {
+                    TranslationMode::ImageToImage
+                } else {
+                    TranslationMode::ImageToText
+                },
+            };
+
+            let tr_res: Result<TranslationResult, String> = if edited_source
+                .as_ref()
+                .is_none_or(|s| s.trim().is_empty())
+                && let Some(ref ocr) = ocr_opt
+                && !ocr.blocks.is_empty()
+            {
+                backend
+                    .translate_image_blocks(&frame, ocr, &req)
+                    .map_err(|e| e.to_string())
+            } else if allow_streaming && req.source_text.is_some() {
+                let mut last_post = Instant::now() - Duration::from_millis(50);
+                let mut acc = String::new();
+                let res = backend
+                    .translate_text_streaming(&req, |chunk| {
+                        if is_stale() {
+                            return;
+                        }
+                        acc.push_str(chunk);
+                        if last_post.elapsed() >= Duration::from_millis(33) {
+                            last_post = Instant::now();
+                            let boxed = Box::into_raw(Box::new(acc.clone()));
+                            let ok = unsafe {
+                                IsWindow(Some(h)).as_bool()
+                                    && PostMessageW(Some(h), WM_APP_TR_CHUNK, WPARAM(gen_id as usize), LPARAM(boxed as isize)).is_ok()
+                            };
+                            if !ok {
+                                unsafe { drop(Box::from_raw(boxed)); }
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string());
+                res.map(|mut r| {
+                    if r.regions.is_empty() && !existing_regions.is_empty() {
+                        let dst_lines: Vec<&str> = r.translated_text.lines().collect();
+                        if dst_lines.len() == existing_regions.len() {
+                            r.regions = existing_regions
+                                .iter()
+                                .cloned()
+                                .enumerate()
+                                .map(|(i, mut reg)| {
+                                    reg.translated_text = dst_lines[i].trim().to_string();
+                                    reg
+                                })
+                                .collect();
+                        } else {
+                            r.regions = existing_regions.clone();
+                        }
+                    }
+                    r
+                })
+            } else if let Some(ref ocr) = ocr_opt
+                && !ocr.blocks.is_empty()
+                && want_image_overlay
+            {
+                backend
+                    .translate_image_blocks(&frame, ocr, &req)
+                    .map_err(|e| e.to_string())
+            } else {
+                backend
+                    .translate_text(&req)
+                    .map_err(|e| e.to_string())
+                    .map(|mut r| {
+                        if r.regions.is_empty() && !existing_regions.is_empty() {
+                            let dst_lines: Vec<&str> = r.translated_text.lines().collect();
+                            if dst_lines.len() == existing_regions.len() {
+                                r.regions = existing_regions
+                                    .iter()
+                                    .cloned()
+                                    .enumerate()
+                                    .map(|(i, mut reg)| {
+                                        reg.translated_text = dst_lines[i].trim().to_string();
+                                        reg
+                                    })
+                                    .collect();
+                            }
+                        }
+                        r
+                    })
+            };
+
+            if is_stale() {
+                return;
+            }
+
+            // Stage 3: Render high-fidelity WCAG in-place translated overlay on worker thread!
+            let final_res = tr_res.map(|mut res| {
+                if res.regions.is_empty() && !res.translated_text.trim().is_empty() {
+                    res.regions.push(TranslationRegion {
+                        bounds: RectF::new(
+                            12.0,
+                            12.0,
+                            (frame.width as f32 - 24.0).max(24.0),
+                            (frame.height as f32 - 24.0).max(24.0),
+                        ),
+                        source_text: res.source_text.clone(),
+                        translated_text: res.translated_text.clone(),
+                    });
+                }
+                let overlay = if !res.regions.is_empty() {
+                    Some(render_translated_image_overlay(&frame, &res))
+                } else {
+                    None
+                };
+                (res, overlay, ocr_opt)
+            });
+
+            let payload = Box::into_raw(Box::new(TrReadyPayload {
+                result: final_res,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+            }));
+            let ok = unsafe {
+                IsWindow(Some(h)).as_bool()
+                    && PostMessageW(
+                        Some(h),
+                        WM_APP_TR_READY,
+                        WPARAM(gen_id as usize),
+                        LPARAM(payload as isize),
+                    )
+                    .is_ok()
+            };
+            if !ok {
+                unsafe { drop(Box::from_raw(payload)); }
+            }
+        });
+    }
+
+    struct LiveTrWindow {
+        state: TrGlassState,
+        layout: TrGlassLayout,
+        dpi: f32,
+        w_dip: f32,
+        h_dip: f32,
+        renderer: Option<GlassRenderer>,
+        pending: VecDeque<DeferredTrAction>,
+        closed: bool,
+        tracking_mouse: bool,
+        cur_arrow: HCURSOR,
+        cur_hand: HCURSOR,
+        cur_ibeam: HCURSOR,
+        cur_sizeall: HCURSOR,
+    }
+
+    impl LiveTrWindow {
+        fn rebuild_layout(&mut self) {
+            self.layout = self.state.compute_layout(self.w_dip, self.h_dip);
+        }
+
+        fn invalidate(&self, hwnd: HWND) {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+
+        fn show_toast(&mut self, hwnd: HWND, msg: impl Into<String>, tone: GTone) {
+            self.state.toast = Some(GlassToast {
+                message: msg.into(),
+                tone,
+                expires_at: Instant::now() + Duration::from_millis(2100),
+            });
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_TOAST_ID, 2200, None);
+            }
+        }
+
+        fn sync_timers(&self, hwnd: HWND) {
+            unsafe {
+                if self.state.loading_stage.is_some() {
+                    let _ = SetTimer(Some(hwnd), TIMER_SHIMMER_ID, 33, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
+                }
+                if self.state.src_editor.focused {
+                    let _ = SetTimer(Some(hwnd), TIMER_CARET_ID, 530, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_CARET_ID);
+                }
+            }
+        }
+
+        fn paint_now(&mut self) {
+            let Some(ref mut r) = self.renderer else { return };
+            let Some(rt) = r.render_target() else { return };
+            if r.cache.is_none() {
+                r.cache = unsafe { GlassBrushCache::create(&rt, &r.d2d1_factory) };
+            }
+            let Some(ref mut cache) = r.cache else { return };
+            let orig_bmp = r.bitmaps.first().and_then(|b| b.as_ref());
+            let tr_bmp = r.bitmaps.get(1).and_then(|b| b.as_ref());
+            let scale = (self.dpi / 96.0).max(1.0);
+            let use_acrylic = self.state.backdrop_active;
+            let _ = paint_tr_glass_frame(
+                &rt,
+                cache,
+                &r.dwrite_factory,
+                &r.fonts,
+                &mut self.state,
+                &self.layout,
+                orig_bmp,
+                tr_bmp,
+                scale,
+                use_acrylic,
+            );
+            r.present();
+        }
+
+        fn trigger_async_translate(&mut self, hwnd: HWND, use_edited_source: bool) {
+            let gen_id = self.state.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            self.state.error_msg = None;
+            self.state.streaming_active = false;
+            self.state.shimmer_phase = 0.0;
+            let edited = if use_edited_source && !self.state.src_editor.text.trim().is_empty() {
+                Some(self.state.src_editor.text.clone())
+            } else {
+                None
+            };
+            self.state.loading_stage = Some(
+                if edited.is_none() && self.state.cached_ocr.is_none() {
+                    "正在离线识别截图文字…".to_string()
+                } else {
+                    format!(
+                        "正在翻译为{}…",
+                        translation_lang_label_zh(&self.state.ctrl.target_lang)
+                    )
+                },
+            );
+            self.sync_timers(hwnd);
+            self.rebuild_layout();
+            spawn_translate_bg_worker(
+                hwnd,
+                self.state.frame.clone(),
+                self.state.cached_ocr.clone(),
+                edited,
+                self.state.ctrl.result.regions.clone(),
+                self.state.provider.clone(),
+                self.state.proxy.clone(),
+                self.state.ctrl.target_lang.clone(),
+                self.state
+                    .ctrl
+                    .enable_fallback
+                    .then(|| self.state.ctrl.fallback_lang.clone()),
+                self.state.display_mode != TrDisplayMode::CardText,
+                self.state.display_mode == TrDisplayMode::CardText,
+                gen_id,
+                Arc::clone(&self.state.active_gen),
+            );
+        }
+    }
+
+    pub(super) fn open_translation_window_async_impl(
+        mut source: TranslateAsyncSource<'_>,
+        config: &AppConfig,
+    ) -> Result<TranslationWindowOutcome, FeatureWindowError> {
+        let on_pin = source.on_pin_translated_image.take();
+        let font_pref = config.appearance.theme_font.clone();
+
+        unsafe {
+            let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let com_owned = com_hr.is_ok();
+            if !com_owned && com_hr != RPC_E_CHANGED_MODE {
+                return Err(FeatureWindowError::Window(format!("CoInitializeEx: {com_hr:?}")));
+            }
+            let res = run_tr_window_inner(source, on_pin, config, &font_pref);
+            if com_owned {
+                CoUninitialize();
+            }
+            res
+        }
+    }
+
+    unsafe fn run_tr_window_inner(
+        source: TranslateAsyncSource<'_>,
+        mut on_pin: Option<crate::ui_contract::PinTranslatedImageCallback<'_>>,
+        config: &AppConfig,
+        font_pref: &str,
+    ) -> Result<TranslationWindowOutcome, FeatureWindowError> {
+        unsafe {
+            let (hwnd, mut renderer, supports_alpha, dpi, w_dip, h_dip) =
+                create_frameless_glass_window(
+                    "SwiftPin_LiquidGlassTranslate_v2",
+                    "SwiftPin 瞬贴 — AI 翻译",
+                    tr_glass_wnd_proc,
+                    TR_DEFAULT_W,
+                    TR_DEFAULT_H,
+                    font_pref,
+                    2,
+                )?;
+
+            // Upload original screenshot ONCE to GPU slot 0 (< 2 ms)
+            renderer.upload_slot(0, &source.frame);
+
+            let mut state = TrGlassState::new(
+                source.frame,
+                source.cached_ocr,
+                source.initial_source_text,
+                source.initial_result,
+                source.initial_mode,
+                source.proxy,
+                config,
+                None,
+            );
+            if let Some(ref ov) = state.ctrl.rendered_overlay {
+                renderer.upload_slot(1, ov);
+            }
+            let acrylic_ok = supports_alpha && apply_glass_dwm_chrome(hwnd, state.is_dark, true);
+            state.backdrop_active = acrylic_ok;
+            if !acrylic_ok {
+                let _ = apply_glass_dwm_chrome(hwnd, state.is_dark, false);
+            }
+            let layout = state.compute_layout(w_dip, h_dip);
+            let should_auto_run = state.loading_stage.is_some();
+
+            let live_raw = Box::into_raw(Box::new(RefCell::new(LiveTrWindow {
+                state,
+                layout,
+                dpi,
+                w_dip,
+                h_dip,
+                renderer: Some(renderer),
+                pending: VecDeque::new(),
+                closed: false,
+                tracking_mouse: false,
+                cur_arrow: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                cur_hand: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                cur_ibeam: LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
+                cur_sizeall: LoadCursorW(None, IDC_SIZEALL).unwrap_or_default(),
+            })));
+            let cell: &RefCell<LiveTrWindow> = &*live_raw;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, live_raw as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            {
+                let mut w = cell.borrow_mut();
+                w.sync_timers(hwnd);
+                w.paint_now();
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+
+            // Launch async OCR + batch translation AFTER window is painted & visible (< 12 ms!)
+            if should_auto_run {
+                let mut w = cell.borrow_mut();
+                let use_src = !w.state.src_editor.text.trim().is_empty() && w.state.cached_ocr.is_none();
+                w.trigger_async_translate(hwnd, use_src);
+            }
+
+            let mut msg = MSG::default();
+            while !cell.borrow().closed {
+                let ret = GetMessageW(&mut msg, None, 0, 0).0;
+                if ret == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    break;
+                }
+                if ret < 0 {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+
+                while let Some(act) = { cell.borrow_mut().pending.pop_front() } {
+                    match act {
+                        DeferredTrAction::Minimize => {
+                            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                        }
+                        DeferredTrAction::ToggleMaximize => {
+                            if IsZoomed(hwnd).as_bool() {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                            } else {
+                                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                            }
+                        }
+                        DeferredTrAction::ToggleTopmost => {
+                            let top = cell.borrow().state.topmost;
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(if top { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                        DeferredTrAction::PinTranslatedImage(img) => {
+                            if let Some(ref mut cb) = on_pin {
+                                cb(img);
+                                let mut w = cell.borrow_mut();
+                                w.show_toast(hwnd, "✓ 已将译图贴到桌面", GTone::Ok);
+                                w.invalidate(hwnd);
+                            } else {
+                                let _ = write_image_to_clipboard(
+                                    &img,
+                                    ClipboardImageFileMode::Disabled,
+                                    None,
+                                    &std::env::temp_dir(),
+                                );
+                                let mut w = cell.borrow_mut();
+                                w.show_toast(hwnd, "已复制译图（独立模式下可粘贴为贴图）", GTone::Accent);
+                                w.invalidate(hwnd);
+                            }
+                        }
+                        DeferredTrAction::CopyTranslatedImage(img) => {
+                            let _ = write_image_to_clipboard(
+                                &img,
+                                ClipboardImageFileMode::Disabled,
+                                None,
+                                &std::env::temp_dir(),
+                            );
+                            let mut w = cell.borrow_mut();
+                            w.show_toast(hwnd, "✓ 已复制译图到剪贴板", GTone::Ok);
+                            w.invalidate(hwnd);
+                        }
+                        DeferredTrAction::SaveTranslatedImage(img) => {
+                            if let Some(p) = browse_save_file(
+                                hwnd,
+                                "PNG 图片 (*.png)\0*.png\0\0",
+                                "png",
+                                "translated.png",
+                            ) {
+                                let opts = ExportOptions { format: ExportFormat::Png, ..Default::default() };
+                                let res = export_image_bytes(&img, None, &opts)
+                                    .map_err(FeatureWindowError::from)
+                                    .and_then(|b| write_file_checked(&p, &b));
+                                let mut w = cell.borrow_mut();
+                                match res {
+                                    Ok(()) => w.show_toast(hwnd, "✓ 已保存译图 PNG", GTone::Ok),
+                                    Err(e) => w.show_toast(hwnd, format!("保存失败：{e}"), GTone::Danger),
+                                }
+                                w.invalidate(hwnd);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Strict zero-idle-RAM COM teardown BEFORE DestroyWindow & CoUninitialize!
+            let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
+            let _ = KillTimer(Some(hwnd), TIMER_CARET_ID);
+            let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+            {
+                let mut w = cell.borrow_mut();
+                w.state.active_gen.fetch_add(1, Ordering::AcqRel);
+                w.state.src_editor.clear_com();
+                w.state.dst_editor.clear_com();
+                w.renderer = None;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = DestroyWindow(hwnd);
+            }
+            let live = Box::from_raw(live_raw).into_inner();
+            let dst = live.state.dst_editor.text;
+            Ok(TranslationWindowOutcome {
+                translated_text: (!dst.is_empty()).then_some(dst),
+                translated_image: live.state.ctrl.rendered_overlay,
+            })
+        }
+    }
+
+    unsafe extern "system" fn tr_glass_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+                if IsZoomed(hwnd).as_bool() {
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        params.rgrc[0] = mi.rcWork;
+                    }
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_ERASEBKGND {
+                return LRESULT(1);
+            }
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<LiveTrWindow>;
+            if ptr.is_null() {
+                if lparam.0 != 0 {
+                    match msg {
+                        WM_APP_TR_OCR_READY => {
+                            drop(Box::from_raw(lparam.0 as *mut OcrResult));
+                            return LRESULT(0);
+                        }
+                        WM_APP_TR_CHUNK => {
+                            drop(Box::from_raw(lparam.0 as *mut String));
+                            return LRESULT(0);
+                        }
+                        WM_APP_TR_READY => {
+                            drop(Box::from_raw(lparam.0 as *mut TrReadyPayload));
+                            return LRESULT(0);
+                        }
+                        _ => {}
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let cell = &*ptr;
+
+            match msg {
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.paint_now();
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                    LRESULT(0)
+                }
+                WM_DPICHANGED => {
+                    let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.dpi = new_dpi;
+                    }
+                    let sug = &*(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        sug.left,
+                        sug.top,
+                        sug.right - sug.left,
+                        sug.bottom - sug.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    LRESULT(0)
+                }
+                WM_APP_TR_OCR_READY => {
+                    let ocr = if lparam.0 != 0 {
+                        Some(Box::from_raw(lparam.0 as *mut OcrResult))
+                    } else {
+                        None
+                    };
+                    if let (Some(ocr), Ok(mut w)) = (ocr, cell.try_borrow_mut())
+                        && wparam.0 as u64 == w.state.active_gen.load(Ordering::Acquire)
+                    {
+                        let text = ocr.format_text(
+                            OcrLayoutMode::SmartParagraph,
+                            false,
+                            PunctuationMode::KeepOriginal,
+                            VerticalOrder::RightToLeft,
+                        );
+                        let det = detect_language(&text);
+                        w.state.ctrl.result.detected_source_lang = det.clone();
+                        w.state.src_editor.set_text_reset(text);
+                        w.state.cached_ocr = Some(*ocr);
+                        w.state.loading_stage = Some(format!(
+                            "已识别({}) · 正在翻译为{}…",
+                            translation_lang_label_zh(&det),
+                            translation_lang_label_zh(&w.state.ctrl.target_lang)
+                        ));
+                        w.invalidate(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_APP_TR_CHUNK => {
+                    let chunk = if lparam.0 != 0 {
+                        Some(Box::from_raw(lparam.0 as *mut String))
+                    } else {
+                        None
+                    };
+                    if let (Some(acc), Ok(mut w)) = (chunk, cell.try_borrow_mut())
+                        && wparam.0 as u64 == w.state.active_gen.load(Ordering::Acquire)
+                    {
+                        w.state.streaming_active = true;
+                        w.state.dst_editor.set_text_reset(*acc);
+                        w.invalidate(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_APP_TR_READY => {
+                    let payload = if lparam.0 != 0 {
+                        Some(Box::from_raw(lparam.0 as *mut TrReadyPayload))
+                    } else {
+                        None
+                    };
+                    if let (Some(p), Ok(mut w)) = (payload, cell.try_borrow_mut())
+                        && wparam.0 as u64 == w.state.active_gen.load(Ordering::Acquire)
+                    {
+                        w.state.loading_stage = None;
+                        w.state.streaming_active = false;
+                        match p.result {
+                            Ok((res, overlay, ocr_opt)) => {
+                                w.state.error_msg = None;
+                                w.state.elapsed_ms = Some(p.elapsed_ms);
+                                if ocr_opt.is_some() {
+                                    w.state.cached_ocr = ocr_opt;
+                                }
+                                if !res.source_text.is_empty() && w.state.src_editor.text.is_empty() {
+                                    w.state.src_editor.set_text_reset(res.source_text.clone());
+                                }
+                                w.state.dst_editor.set_text_reset(res.translated_text.clone());
+                                w.state.ctrl.result = res;
+                                if let Some(ov) = overlay {
+                                    if let Some(ref mut r) = w.renderer {
+                                        r.upload_slot(1, &ov);
+                                    }
+                                    w.state.ctrl.rendered_overlay = Some(ov);
+                                }
+                            }
+                            Err(e) => {
+                                w.state.error_msg = Some(e);
+                            }
+                        }
+                        w.sync_timers(hwnd);
+                        w.rebuild_layout();
+                        w.invalidate(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_APP_TTS_DONE => {
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        let ok = wparam.0 != 0;
+                        w.show_toast(
+                            hwnd,
+                            if ok { "朗读完成 ✓" } else { "未找到可用本地语音包" },
+                            if ok { GTone::Ok } else { GTone::Warn },
+                        );
+                        w.invalidate(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONDOWN => {
+                    let needs_cap = if let Ok(mut w_guard) = cell.try_borrow_mut() {
+                        let w = &mut *w_guard;
+                        let scale = w.dpi / 96.0;
+                        let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                        let hit = w.state.hit_test(&w.layout, px, py);
+                        w.state.pressed = hit;
+                        let mut cap = false;
+
+                        if w.state.dropdown.is_some()
+                            && !matches!(hit, Some(TrHit::DropdownItem(_)) | Some(TrHit::TargetLangBtn) | Some(TrHit::FallbackLangBtn))
+                        {
+                            w.state.dropdown = None;
+                        }
+                        if hit != Some(TrHit::SrcEditor) && w.state.src_editor.focused {
+                            w.state.src_editor.focused = false;
+                            w.sync_timers(hwnd);
+                        }
+                        if hit != Some(TrHit::DstEditor) {
+                            w.state.dst_editor.focused = false;
+                        }
+
+                        match hit {
+                            Some(TrHit::CapMin) => w.pending.push_back(DeferredTrAction::Minimize),
+                            Some(TrHit::CapMax) => w.pending.push_back(DeferredTrAction::ToggleMaximize),
+                            Some(TrHit::CapClose) => w.closed = true,
+                            Some(TrHit::Topmost) => {
+                                w.state.topmost = !w.state.topmost;
+                                w.pending.push_back(DeferredTrAction::ToggleTopmost);
+                            }
+                            Some(TrHit::ModeSeg(i)) => {
+                                w.state.display_mode = match i {
+                                    1 => TrDisplayMode::CardText,
+                                    2 => TrDisplayMode::DualSplit,
+                                    _ => TrDisplayMode::InPlaceImage,
+                                };
+                                w.state.ctrl.mode = if w.state.display_mode == TrDisplayMode::CardText {
+                                    TranslationMode::ImageToText
+                                } else {
+                                    TranslationMode::ImageToImage
+                                };
+                                w.rebuild_layout();
+                            }
+                            Some(TrHit::SwapLangs) => {
+                                let det = w.state.ctrl.result.detected_source_lang.clone();
+                                let cur_tgt = w.state.ctrl.target_lang.clone();
+                                let next_tgt = if !det.is_empty() && !det.eq_ignore_ascii_case(&cur_tgt) && det != "auto" {
+                                    det
+                                } else if cur_tgt != w.state.ctrl.fallback_lang {
+                                    w.state.ctrl.fallback_lang.clone()
+                                } else if cur_tgt == "zh-Hans" {
+                                    "en".to_string()
+                                } else {
+                                    "zh-Hans".to_string()
+                                };
+                                w.state.ctrl.fallback_lang = if cur_tgt != "auto" { cur_tgt } else { "en".to_string() };
+                                w.state.ctrl.target_lang = next_tgt;
+                                let use_src = w.state.display_mode == TrDisplayMode::CardText;
+                                w.trigger_async_translate(hwnd, use_src);
+                            }
+                            Some(TrHit::TargetLangBtn) => {
+                                if w.state.dropdown.as_ref().is_some_and(|d| d.tag == 1) {
+                                    w.state.dropdown = None;
+                                } else {
+                                    let sel = SUPPORTED_TRANSLATION_LANGUAGES
+                                        .iter()
+                                        .position(|(c, _)| *c == w.state.ctrl.target_lang)
+                                        .unwrap_or(1);
+                                    w.state.dropdown = Some(GlassDropdown {
+                                        tag: 1,
+                                        anchor: w.layout.target_lang_btn,
+                                        options: SUPPORTED_TRANSLATION_LANGUAGES
+                                            .iter()
+                                            .map(|(c, _)| ((*c).to_string(), translation_lang_label_zh(c).to_string()))
+                                            .collect(),
+                                        selected: sel,
+                                        scroll_idx: sel.saturating_sub(4),
+                                    });
+                                }
+                            }
+                            Some(TrHit::FallbackLangBtn) => {
+                                if w.state.dropdown.as_ref().is_some_and(|d| d.tag == 2) {
+                                    w.state.dropdown = None;
+                                } else {
+                                    let sel = SUPPORTED_TRANSLATION_LANGUAGES
+                                        .iter()
+                                        .position(|(c, _)| *c == w.state.ctrl.fallback_lang)
+                                        .unwrap_or(3);
+                                    w.state.dropdown = Some(GlassDropdown {
+                                        tag: 2,
+                                        anchor: w.layout.fallback_lang_btn,
+                                        options: SUPPORTED_TRANSLATION_LANGUAGES
+                                            .iter()
+                                            .map(|(c, _)| ((*c).to_string(), translation_lang_label_zh(c).to_string()))
+                                            .collect(),
+                                        selected: sel,
+                                        scroll_idx: sel.saturating_sub(4),
+                                    });
+                                }
+                            }
+                            Some(TrHit::DropdownItem(idx)) => {
+                                if let Some(dd) = w.state.dropdown.take()
+                                    && let Some((code, _)) = dd.options.get(idx)
+                                {
+                                    if dd.tag == 1 {
+                                        w.state.ctrl.target_lang = code.clone();
+                                    } else {
+                                        w.state.ctrl.fallback_lang = code.clone();
+                                    }
+                                    let use_src = w.state.display_mode == TrDisplayMode::CardText;
+                                    w.trigger_async_translate(hwnd, use_src);
+                                }
+                            }
+                            Some(TrHit::PeekOriginalBtn) => {
+                                w.state.peek_original = true;
+                                cap = true;
+                            }
+                            Some(TrHit::RetranslateBtn) | Some(TrHit::DstRetry) => {
+                                let use_src = w.state.display_mode == TrDisplayMode::CardText;
+                                w.trigger_async_translate(hwnd, use_src);
+                            }
+                            Some(TrHit::ImageSingleCanvas)
+                            | Some(TrHit::ImageLeftCanvas)
+                            | Some(TrHit::ImageRightCanvas) => {
+                                if let Some(hi) = w.state.hovered_region
+                                    && let Some(reg) = w.state.ctrl.result.regions.get(hi)
+                                {
+                                    let txt = if hit == Some(TrHit::ImageLeftCanvas) {
+                                        reg.source_text.clone()
+                                    } else {
+                                        reg.translated_text.clone()
+                                    };
+                                    if !txt.trim().is_empty() {
+                                        copy_text_to_clipboard(hwnd, &txt);
+                                        w.show_toast(hwnd, "✓ 已复制该区域译文", GTone::Ok);
+                                    }
+                                }
+                                w.state.dragging_pan = Some((px, py, w.state.viewport.pan_x, w.state.viewport.pan_y));
+                                cap = true;
+                            }
+                            Some(TrHit::SrcMergeLines) => {
+                                let merged = merge_hard_line_breaks(&w.state.src_editor.text);
+                                w.state.src_editor.set_text_preserve_undo(merged);
+                                w.trigger_async_translate(hwnd, true);
+                            }
+                            Some(TrHit::SrcSplitIdents) => {
+                                let split = split_code_identifiers(&w.state.src_editor.text);
+                                w.state.src_editor.set_text_preserve_undo(split);
+                                w.trigger_async_translate(hwnd, true);
+                            }
+                            Some(TrHit::SrcTts) => {
+                                let txt = w.state.src_editor.text.clone();
+                                let lang = w.state.ctrl.result.detected_source_lang.clone();
+                                if spawn_background_tts(hwnd, Arc::clone(&w.state.tts_busy), txt, lang) {
+                                    w.show_toast(hwnd, "正在后台朗读原文…", GTone::Accent);
+                                }
+                            }
+                            Some(TrHit::SrcCopy) => {
+                                let txt = w.state.src_editor.text.clone();
+                                copy_text_to_clipboard(hwnd, &txt);
+                                w.show_toast(hwnd, "✓ 已复制原文", GTone::Ok);
+                            }
+                            Some(TrHit::SrcEditor) => {
+                                if let Some(rect) = w.layout.src_editor_rect {
+                                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                                    if let Some(ref r) = w.renderer {
+                                        let pos = w.state.src_editor.hit_test_pos(&r.dwrite_factory, &r.fonts.ui_family, 13.5, rect, px, py);
+                                        w.state.src_editor.caret_u16 = pos;
+                                        if !shift { w.state.src_editor.anchor_u16 = pos; }
+                                    }
+                                    w.state.src_editor.focused = true;
+                                    w.state.src_editor.dragging_sel = true;
+                                    w.state.caret_visible = true;
+                                    w.sync_timers(hwnd);
+                                    cap = true;
+                                }
+                            }
+                            Some(TrHit::DstEditor) => {
+                                if let Some(rect) = w.layout.dst_editor_rect {
+                                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                                    if let Some(ref r) = w.renderer {
+                                        let pos = w.state.dst_editor.hit_test_pos(&r.dwrite_factory, &r.fonts.ui_family, 13.5, rect, px, py);
+                                        w.state.dst_editor.caret_u16 = pos;
+                                        if !shift { w.state.dst_editor.anchor_u16 = pos; }
+                                    }
+                                    w.state.dst_editor.focused = true;
+                                    w.state.dst_editor.dragging_sel = true;
+                                    cap = true;
+                                }
+                            }
+                            Some(TrHit::DstTts) | Some(TrHit::FooterTts) => {
+                                let txt = w.state.dst_editor.text.clone();
+                                let lang = if !w.state.ctrl.result.effective_target_lang.is_empty() {
+                                    w.state.ctrl.result.effective_target_lang.clone()
+                                } else {
+                                    w.state.ctrl.target_lang.clone()
+                                };
+                                if spawn_background_tts(hwnd, Arc::clone(&w.state.tts_busy), txt, lang) {
+                                    w.show_toast(hwnd, "正在后台朗读译文…", GTone::Accent);
+                                }
+                            }
+                            Some(TrHit::DstCopy) | Some(TrHit::FooterCopyText) => {
+                                let sel = w.state.dst_editor.selected_text();
+                                let txt = if !sel.is_empty() { sel } else { w.state.dst_editor.text.clone() };
+                                if !txt.is_empty() {
+                                    copy_text_to_clipboard(hwnd, &txt);
+                                    w.show_toast(hwnd, "✓ 已复制译文到剪贴板", GTone::Ok);
+                                }
+                            }
+                            Some(TrHit::ZoomOut) => {
+                                let c = w.layout.single_canvas.or(w.layout.left_canvas).unwrap_or(w.layout.body_rect);
+                                w.state.viewport.zoom_at(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 0.8);
+                            }
+                            Some(TrHit::ZoomReset) => w.state.viewport.reset(),
+                            Some(TrHit::ZoomIn) => {
+                                let c = w.layout.single_canvas.or(w.layout.left_canvas).unwrap_or(w.layout.body_rect);
+                                w.state.viewport.zoom_at(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 1.25);
+                            }
+                            Some(TrHit::PinToDesktop) => {
+                                let img = w
+                                    .state
+                                    .ctrl
+                                    .rendered_overlay
+                                    .clone()
+                                    .unwrap_or_else(|| w.state.frame.clone());
+                                w.pending.push_back(DeferredTrAction::PinTranslatedImage(img));
+                            }
+                            Some(TrHit::CopyTrImage) => {
+                                let img = w
+                                    .state
+                                    .ctrl
+                                    .rendered_overlay
+                                    .clone()
+                                    .unwrap_or_else(|| w.state.frame.clone());
+                                w.pending.push_back(DeferredTrAction::CopyTranslatedImage(img));
+                            }
+                            Some(TrHit::SaveTrImage) => {
+                                let img = w
+                                    .state
+                                    .ctrl
+                                    .rendered_overlay
+                                    .clone()
+                                    .unwrap_or_else(|| w.state.frame.clone());
+                                w.pending.push_back(DeferredTrAction::SaveTranslatedImage(img));
+                            }
+                            None => {}
+                        }
+                        w.invalidate(hwnd);
+                        cap
+                    } else {
+                        false
+                    };
+                    if needs_cap {
+                        SetCapture(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let rel = if let Ok(mut w) = cell.try_borrow_mut() {
+                        let was = w.state.dragging_pan.is_some()
+                            || w.state.peek_original
+                            || w.state.src_editor.dragging_sel
+                            || w.state.dst_editor.dragging_sel;
+                        w.state.dragging_pan = None;
+                        w.state.peek_original = false;
+                        w.state.src_editor.dragging_sel = false;
+                        w.state.dst_editor.dragging_sel = false;
+                        if w.state.pressed.take().is_some() || was {
+                            w.invalidate(hwnd);
+                        }
+                        was
+                    } else {
+                        false
+                    };
+                    if rel {
+                        let _ = ReleaseCapture();
+                    }
+                    LRESULT(0)
+                }
+                _ => {
+                    let Ok(mut w_guard) = cell.try_borrow_mut() else {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    };
+                    let w = &mut *w_guard;
+                    match msg {
+                        WM_GETMINMAXINFO => {
+                            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                            let scale = w.dpi / 96.0;
+                            mmi.ptMinTrackSize.x = (TR_MIN_W * scale).round() as i32;
+                            mmi.ptMinTrackSize.y = (TR_MIN_H * scale).round() as i32;
+                            LRESULT(0)
+                        }
+                        WM_NCHITTEST => {
+                            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                            let mut pt = POINT { x: sx, y: sy };
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                            let scale = w.dpi / 96.0;
+                            let dx = pt.x as f32 / scale;
+                            let dy = pt.y as f32 / scale;
+                            if !IsZoomed(hwnd).as_bool() {
+                                let b = 6.0;
+                                let l = dx < b;
+                                let r = dx >= w.w_dip - b;
+                                let t = dy < b;
+                                let bt = dy >= w.h_dip - b;
+                                if t && l { return LRESULT(HTTOPLEFT as isize); }
+                                if t && r { return LRESULT(HTTOPRIGHT as isize); }
+                                if bt && l { return LRESULT(HTBOTTOMLEFT as isize); }
+                                if bt && r { return LRESULT(HTBOTTOMRIGHT as isize); }
+                                if l { return LRESULT(HTLEFT as isize); }
+                                if r { return LRESULT(HTRIGHT as isize); }
+                                if t { return LRESULT(HTTOP as isize); }
+                                if bt { return LRESULT(HTBOTTOM as isize); }
+                            }
+                            if w.layout.topbar.contains(dx, dy)
+                                && w.state.hit_test(&w.layout, dx, dy).is_none()
+                            {
+                                return LRESULT(HTCAPTION as isize);
+                            }
+                            LRESULT(HTCLIENT as isize)
+                        }
+                        WM_SIZE => {
+                            let wp = (lparam.0 & 0xFFFF) as u32;
+                            let hp = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                            if wp > 0 && hp > 0 {
+                                let dpi = w.dpi;
+                                w.state.is_maximized = IsZoomed(hwnd).as_bool();
+                                w.w_dip = wp as f32 * 96.0 / dpi;
+                                w.h_dip = hp as f32 * 96.0 / dpi;
+                                if let Some(ref mut r) = w.renderer {
+                                    r.resize(wp, hp, dpi);
+                                }
+                                w.rebuild_layout();
+                                w.paint_now();
+                            }
+                            LRESULT(0)
+                        }
+                        WM_LBUTTONDBLCLK => {
+                            let scale = w.dpi / 96.0;
+                            let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                            if w.layout.topbar.contains(px, py)
+                                && w.state.hit_test(&w.layout, px, py).is_none()
+                            {
+                                w.pending.push_back(DeferredTrAction::ToggleMaximize);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_MOUSEMOVE => {
+                            if !w.tracking_mouse {
+                                let mut tme = TRACKMOUSEEVENT {
+                                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                    dwFlags: TME_LEAVE,
+                                    hwndTrack: hwnd,
+                                    dwHoverTime: 0,
+                                };
+                                let _ = TrackMouseEvent(&mut tme);
+                                w.tracking_mouse = true;
+                            }
+                            let scale = w.dpi / 96.0;
+                            let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+
+                            if let Some((sx, sy, spx, spy)) = w.state.dragging_pan {
+                                w.state.viewport.pan_x = spx + (px - sx);
+                                w.state.viewport.pan_y = spy + (py - sy);
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if w.state.src_editor.dragging_sel
+                                && let Some(rect) = w.layout.src_editor_rect
+                                && let Some(ref r) = w.renderer
+                            {
+                                let pos = w.state.src_editor.hit_test_pos(&r.dwrite_factory, &r.fonts.ui_family, 13.5, rect, px, py);
+                                if w.state.src_editor.caret_u16 != pos {
+                                    w.state.src_editor.caret_u16 = pos;
+                                    w.invalidate(hwnd);
+                                }
+                                return LRESULT(0);
+                            }
+                            if w.state.dst_editor.dragging_sel
+                                && let Some(rect) = w.layout.dst_editor_rect
+                                && let Some(ref r) = w.renderer
+                            {
+                                let pos = w.state.dst_editor.hit_test_pos(&r.dwrite_factory, &r.fonts.ui_family, 13.5, rect, px, py);
+                                if w.state.dst_editor.caret_u16 != pos {
+                                    w.state.dst_editor.caret_u16 = pos;
+                                    w.invalidate(hwnd);
+                                }
+                                return LRESULT(0);
+                            }
+
+                            let next_hover = w.state.hit_test(&w.layout, px, py);
+                            let active_canvas = match next_hover {
+                                Some(TrHit::ImageSingleCanvas) => w.layout.single_canvas,
+                                Some(TrHit::ImageLeftCanvas) => w.layout.left_canvas,
+                                Some(TrHit::ImageRightCanvas) => w.layout.right_canvas,
+                                _ => None,
+                            };
+                            let next_reg = active_canvas
+                                .and_then(|c| w.state.viewport.screen_to_image(c, w.state.frame.width, w.state.frame.height, px, py))
+                                .and_then(|(ix, iy)| w.state.hit_test_region(ix, iy));
+                            if next_hover != w.state.hover || next_reg != w.state.hovered_region {
+                                w.state.hover = next_hover;
+                                w.state.hovered_region = next_reg;
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_MOUSELEAVE => {
+                            w.tracking_mouse = false;
+                            if w.state.hover.is_some() || w.state.hovered_region.is_some() {
+                                w.state.hover = None;
+                                w.state.hovered_region = None;
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_SETCURSOR => {
+                            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                                let hc = if w.state.dragging_pan.is_some() {
+                                    w.cur_sizeall
+                                } else if w.state.hovered_region.is_some()
+                                    || matches!(w.state.hover, Some(TrHit::SrcEditor) | Some(TrHit::DstEditor))
+                                {
+                                    w.cur_ibeam
+                                } else if w.state.hover.is_some()
+                                    && !matches!(
+                                        w.state.hover,
+                                        Some(TrHit::ImageSingleCanvas)
+                                            | Some(TrHit::ImageLeftCanvas)
+                                            | Some(TrHit::ImageRightCanvas)
+                                    )
+                                {
+                                    w.cur_hand
+                                } else {
+                                    w.cur_arrow
+                                };
+                                if !hc.is_invalid() {
+                                    SetCursor(Some(hc));
+                                    return LRESULT(1);
+                                }
+                            }
+                            DefWindowProcW(hwnd, msg, wparam, lparam)
+                        }
+                        WM_MOUSEWHEEL => {
+                            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                            let steps = delta / 120.0;
+                            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                            let mut pt = POINT { x: sx, y: sy };
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                            let scale = w.dpi / 96.0;
+                            let px = pt.x as f32 / scale;
+                            let py = pt.y as f32 / scale;
+
+                            if let Some(ref mut dd) = w.state.dropdown {
+                                let max_off = dd.options.len().saturating_sub(dd.max_vis());
+                                if steps < 0.0 {
+                                    dd.scroll_idx = (dd.scroll_idx + 1).min(max_off);
+                                } else if steps > 0.0 {
+                                    dd.scroll_idx = dd.scroll_idx.saturating_sub(1);
+                                }
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if let Some(c) = [w.layout.single_canvas, w.layout.left_canvas, w.layout.right_canvas]
+                                .into_iter()
+                                .flatten()
+                                .find(|r| r.contains(px, py))
+                            {
+                                let factor = if steps > 0.0 { 1.15f32.powf(steps) } else { (1.0 / 1.15f32).powf(-steps) };
+                                w.state.viewport.zoom_at(c, w.state.frame.width, w.state.frame.height, px, py, factor);
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if let Some(sr) = w.layout.src_editor_rect && sr.contains(px, py) {
+                                w.state.src_editor.scroll_by(-steps * 48.0, (sr.h - 24.0).max(40.0));
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if let Some(dr) = w.layout.dst_editor_rect && dr.contains(px, py) {
+                                w.state.dst_editor.scroll_by(-steps * 48.0, (dr.h - 24.0).max(40.0));
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_CHAR => {
+                            if w.state.src_editor.focused {
+                                let unit = (wparam.0 & 0xFFFF) as u16;
+                                if w.state.src_editor.handle_char_unit(unit) {
+                                    w.state.caret_visible = true;
+                                    w.invalidate(hwnd);
+                                }
+                            }
+                            LRESULT(0)
+                        }
+                        WM_KEYDOWN => {
+                            let vk = (wparam.0 & 0xFFFF) as u16;
+                            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+
+                            if vk == VK_ESCAPE.0 {
+                                if w.state.dropdown.is_some() {
+                                    w.state.dropdown = None;
+                                    w.invalidate(hwnd);
+                                } else {
+                                    w.closed = true;
+                                }
+                                return LRESULT(0);
+                            }
+                            // Hold Spacebar -> Instant 0.1ms GPU peek original screenshot!
+                            if vk == VK_SPACE.0 && !w.state.src_editor.focused && w.state.display_mode != TrDisplayMode::CardText {
+                                if !w.state.peek_original {
+                                    w.state.peek_original = true;
+                                    w.invalidate(hwnd);
+                                }
+                                return LRESULT(0);
+                            }
+                            // Ctrl+Enter -> Instant re-translate edited source text!
+                            if ctrl && vk == VK_RETURN.0 {
+                                w.trigger_async_translate(hwnd, true);
+                                w.invalidate(hwnd);
+                                return LRESULT(0);
+                            }
+                            if ctrl && vk == b'C' as u16 {
+                                let txt = if w.state.src_editor.focused && w.state.src_editor.has_selection() {
+                                    w.state.src_editor.selected_text()
+                                } else if w.state.dst_editor.has_selection() {
+                                    w.state.dst_editor.selected_text()
+                                } else {
+                                    w.state.dst_editor.text.clone()
+                                };
+                                if !txt.is_empty() {
+                                    copy_text_to_clipboard(hwnd, &txt);
+                                    w.show_toast(hwnd, "✓ 已复制到剪贴板", GTone::Ok);
+                                    w.invalidate(hwnd);
+                                }
+                                return LRESULT(0);
+                            }
+                            if w.state.src_editor.focused {
+                                let rect = w.layout.src_editor_rect.unwrap_or(w.layout.body_rect);
+                                if ctrl && vk == b'A' as u16 {
+                                    w.state.src_editor.select_all();
+                                } else if ctrl && vk == b'V' as u16 {
+                                    if let Some(p) = read_clipboard_text_win32(hwnd) {
+                                        let _ = w.state.src_editor.replace_selection(&p.replace("\r\n", "\n"));
+                                    }
+                                } else if ctrl && vk == b'X' as u16 {
+                                    let sel = w.state.src_editor.selected_text();
+                                    if !sel.is_empty() {
+                                        copy_text_to_clipboard(hwnd, &sel);
+                                        let _ = w.state.src_editor.replace_selection("");
+                                    }
+                                } else if ctrl && vk == b'Z' as u16 {
+                                    let _ = w.state.src_editor.undo();
+                                } else if vk == VK_BACK.0 {
+                                    let _ = w.state.src_editor.backspace();
+                                } else if vk == VK_DELETE.0 {
+                                    let _ = w.state.src_editor.delete_forward();
+                                } else if vk == VK_RETURN.0 {
+                                    let _ = w.state.src_editor.replace_selection("\n");
+                                } else if vk == VK_LEFT.0 {
+                                    w.state.src_editor.move_left(shift);
+                                } else if vk == VK_RIGHT.0 {
+                                    w.state.src_editor.move_right(shift);
+                                } else if vk == VK_UP.0 || vk == VK_DOWN.0 {
+                                    if let Some(ref r) = w.renderer {
+                                        w.state.src_editor.move_vertical(&r.dwrite_factory, &r.fonts.ui_family, 13.5, rect, vk == VK_UP.0, shift);
+                                    }
+                                } else if vk == VK_HOME.0 {
+                                    w.state.src_editor.caret_u16 = 0;
+                                    if !shift { w.state.src_editor.anchor_u16 = 0; }
+                                } else if vk == VK_END.0 {
+                                    let len = utf16_len(&w.state.src_editor.text);
+                                    w.state.src_editor.caret_u16 = len;
+                                    if !shift { w.state.src_editor.anchor_u16 = len; }
+                                }
+                                if let Some(ref r) = w.renderer {
+                                    w.state.src_editor.ensure_caret_visible(&r.dwrite_factory, &r.fonts.ui_family, 13.5, rect);
+                                }
+                                w.state.caret_visible = true;
+                                w.invalidate(hwnd);
+                            } else if ctrl && vk == b'A' as u16 && w.state.dst_editor.focused {
+                                w.state.dst_editor.select_all();
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_KEYUP => {
+                            let vk = (wparam.0 & 0xFFFF) as u16;
+                            if vk == VK_SPACE.0 && w.state.peek_original {
+                                w.state.peek_original = false;
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_KILLFOCUS => {
+                            if w.state.peek_original {
+                                w.state.peek_original = false;
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_TIMER => {
+                            if wparam.0 == TIMER_SHIMMER_ID {
+                                if w.state.loading_stage.is_some() {
+                                    w.state.shimmer_phase = (w.state.shimmer_phase + 0.035) % 1.0;
+                                    w.invalidate(hwnd);
+                                } else {
+                                    let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
+                                }
+                            } else if wparam.0 == TIMER_CARET_ID {
+                                w.state.caret_visible = !w.state.caret_visible;
+                                w.invalidate(hwnd);
+                            } else if wparam.0 == TIMER_TOAST_ID {
+                                let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+                                w.state.toast = None;
+                                w.invalidate(hwnd);
+                            }
+                            LRESULT(0)
+                        }
+                        WM_ACTIVATE => {
+                            w.invalidate(hwnd);
+                            LRESULT(0)
+                        }
+                        WM_CLOSE | WM_DESTROY => {
+                            w.closed = true;
+                            LRESULT(0)
+                        }
+                        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // C. Offline 150% HiDPI Preview Export (`render_ocr_preview_png_impl`,
+    //    `render_translate_preview_png_impl`)
+    // ========================================================================
+
+    /// Synthesizes a razor-sharp 150% HiDPI sample document card with a deterministic
+    /// mini QR code matrix so the OCR preview demonstrates Live Text selection,
+    /// 1:1 bidirectional highlight, and QR code corner brackets + banner.
+    fn synthesize_ocr_sample_card(
+        font_pref: &str,
+    ) -> Result<(RgbaFrame, OcrResult, BarcodeResult), FeatureWindowError> {
+        let card_w = 520.0f32;
+        let card_h = 400.0f32;
+        let dpi = 144.0f32;
+        let sc = dpi / 96.0;
+
+        // Text lines placed in DIP coordinates; scaled by `sc` for exact pixel OcrResult bounds.
+        let lines_spec: &[(&str, f32, f32, f32, f32, bool)] = &[
+            ("SwiftPin 瞬贴 v0.2.0 性能架构说明", 28.0, 32.0, 440.0, 30.0, true),
+            ("WinDeck Liquid Glass Direct2D 1.1 异步渲染引擎。", 28.0, 84.0, 464.0, 24.0, false),
+            ("冷启动与闲置内存 < 12 MiB，144 Hz 丝滑缩放平移。", 28.0, 120.0, 464.0, 24.0, false),
+            ("支持图上直接拖选文字、双向高亮定位与极速二维码识别。", 28.0, 156.0, 464.0, 24.0, false),
+            ("离线 Windows OCR 与并行二维码扫描，开窗零卡顿。", 28.0, 192.0, 464.0, 24.0, false),
+            ("项目地址：https://github.com/Hukerr/SwiftPin", 28.0, 244.0, 340.0, 24.0, false),
+            ("扫描右侧二维码访问文档与发布页", 28.0, 286.0, 300.0, 22.0, false),
+        ];
+        let qr_rect = GRect::new(388.0, 256.0, 96.0, 96.0);
+
+        let (pw, ph, rgba) = render_wic_to_rgba(card_w, card_h, dpi, font_pref, |rt, cache, _dw, fonts, _scale| {
+            unsafe {
+                rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                rt.BeginDraw();
+
+                // Clean daylight editorial paper card so it contrasts nicely inside Dark & Light glass frames
+                rt.Clear(Some(&GColor::rgb(246, 248, 252).to_d2d()));
+                let outer = GRect::new(10.0, 10.0, card_w - 20.0, card_h - 20.0);
+                rt.FillRoundedRectangle(&outer.to_rounded(14.0), cache.brush(GColor::rgb(255, 255, 255)));
+                rt.DrawRoundedRectangle(
+                    &outer.inset(0.5, 0.5).to_rounded(13.5),
+                    cache.brush(GColor::rgba(15, 23, 42, 0.12)),
+                    1.0,
+                    None,
+                );
+
+                // Subtle top accent bar
+                rt.FillRoundedRectangle(
+                    &GRect::new(28.0, 22.0, 64.0, 4.0).to_rounded(2.0),
+                    cache.brush(GColor::rgb(59, 130, 246)),
+                );
+                // Divider below title
+                rt.DrawLine(
+                    g_pt!(28.0, 72.0),
+                    g_pt!(card_w - 28.0, 72.0),
+                    cache.brush(GColor::rgba(15, 23, 42, 0.08)),
+                    1.0,
+                    None,
+                );
+
+                // Crisp typography lines
+                for &(txt, x, y, w, h, is_title) in lines_spec {
+                    let r = GRect::new(x, y, w, h);
+                    let col = if is_title {
+                        GColor::rgb(15, 23, 42)
+                    } else if txt.contains("https://") {
+                        GColor::rgb(37, 99, 235)
+                    } else {
+                        GColor::rgb(51, 65, 85)
+                    };
+                    let fmt = if is_title { &fonts.title } else { &fonts.body_med };
+                    cache.draw_text(rt, txt, fmt, r, col);
+                }
+
+                // Crisp 21x21 realistic QR code matrix in bottom-right
+                rt.FillRoundedRectangle(&qr_rect.inset(-6.0, -6.0).to_rounded(8.0), cache.brush(GColor::rgb(248, 250, 252)));
+                rt.DrawRoundedRectangle(
+                    &qr_rect.inset(-5.5, -5.5).to_rounded(7.5),
+                    cache.brush(GColor::rgba(15, 23, 42, 0.14)),
+                    1.0,
+                    None,
+                );
+                let cells = 21usize;
+                let cs = qr_rect.w / cells as f32;
+                let dark_ink = GColor::rgb(15, 23, 42);
+                for gy in 0..cells {
+                    for gx in 0..cells {
+                        let in_tl = gx < 7 && gy < 7;
+                        let in_tr = gx >= cells - 7 && gy < 7;
+                        let in_bl = gx < 7 && gy >= cells - 7;
+                        let filled = if in_tl || in_tr || in_bl {
+                            let lx = if in_tr { gx - (cells - 7) } else { gx };
+                            let ly = if in_bl { gy - (cells - 7) } else { gy };
+                            lx == 0 || lx == 6 || ly == 0 || ly == 6 || ((2..=4).contains(&lx) && (2..=4).contains(&ly))
+                        } else if gx == 7 || gy == 7 {
+                            false
+                        } else {
+                            ((gx * 37 + gy * 73 + gx * gy * 11) % 5) < 2
+                        };
+                        if filled {
+                            let cr = GRect::new(qr_rect.x + gx as f32 * cs, qr_rect.y + gy as f32 * cs, cs + 0.15, cs + 0.15);
+                            rt.FillRectangle(&cr.to_d2d(), cache.brush(dark_ink));
+                        }
+                    }
+                }
+
+                rt.EndDraw(None, None)
+                    .map_err(|e| FeatureWindowError::Window(format!("OCR sample EndDraw: {e}")))?;
+            }
+            Ok(())
+        })?;
+
+        let frame = RgbaFrame::from_vec(pw, ph, pw * 4, rgba)
+            .ok_or_else(|| FeatureWindowError::Other("invalid OCR preview frame".into()))?;
+
+        let mut ocr_lines = Vec::with_capacity(lines_spec.len());
+        for &(txt, x, y, w, h, _) in lines_spec {
+            let line_bounds = RectF::new(x * sc, y * sc, w * sc, h * sc);
+            let words: Vec<OcrWord> = vec![OcrWord {
+                text: txt.to_string(),
+                bounds: line_bounds,
+                confidence: 0.99,
+            }];
+            ocr_lines.push(OcrLine {
+                text: txt.to_string(),
+                bounds: line_bounds,
+                words,
+                is_vertical: false,
+            });
+        }
+        let ocr = OcrResult {
+            language_tag: "zh-Hans".into(),
+            image_width: pw,
+            image_height: ph,
+            blocks: vec![OcrBlock {
+                bounds: RectF::new(24.0 * sc, 28.0 * sc, 470.0 * sc, 290.0 * sc),
+                lines: ocr_lines,
+            }],
+        };
+
+        let qr = BarcodeResult {
+            format: BarcodeFormat::QrCode,
+            payload: "https://github.com/Hukerr/SwiftPin".into(),
+            is_url: true,
+            bounds: RectF::new(qr_rect.x * sc, qr_rect.y * sc, qr_rect.w * sc, qr_rect.h * sc),
+        };
+        Ok((frame, ocr, qr))
+    }
+
+    /// Synthesizes a crisp 150% HiDPI English release card screenshot and matching
+    /// English→Chinese `TranslationResult` so `render_translated_image_overlay` renders
+    /// a real WCAG-contrasted in-place translated bitmap for the Translation preview.
+    fn synthesize_translate_sample_card(
+        font_pref: &str,
+    ) -> Result<(RgbaFrame, TranslationResult), FeatureWindowError> {
+        let card_w = 540.0f32;
+        let card_h = 390.0f32;
+        let dpi = 144.0f32;
+        let sc = dpi / 96.0;
+
+        let blocks: &[(&str, &str, GRect, bool)] = &[
+            (
+                "SwiftPin GPU Render Pipeline",
+                "SwiftPin GPU 渲染管线",
+                GRect::new(28.0, 34.0, 480.0, 36.0),
+                true,
+            ),
+            (
+                "Instant < 12 ms Liquid Glass async windows with zero UI freeze.",
+                "低于 12 ms 瞬开液态玻璃窗口，零卡顿。",
+                GRect::new(28.0, 96.0, 484.0, 44.0),
+                false,
+            ),
+            (
+                "Hold Spacebar to compare original screenshot and WCAG overlay.",
+                "按住空格键瞬时对比原图与高对比译图。",
+                GRect::new(28.0, 162.0, 484.0, 44.0),
+                false,
+            ),
+            (
+                "Single-request batch translation with automatic language detection.",
+                "单次批量翻译引擎，自动检测语言与排版。",
+                GRect::new(28.0, 228.0, 484.0, 44.0),
+                false,
+            ),
+            (
+                "Pin translated image directly to desktop",
+                "一键将译图固定贴在桌面",
+                GRect::new(28.0, 302.0, 360.0, 38.0),
+                false,
+            ),
+        ];
+
+        let (pw, ph, rgba) = render_wic_to_rgba(card_w, card_h, dpi, font_pref, |rt, cache, _dw, fonts, _scale| {
+            unsafe {
+                rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                rt.BeginDraw();
+
+                rt.Clear(Some(&GColor::rgb(244, 247, 253).to_d2d()));
+                let card = GRect::new(10.0, 10.0, card_w - 20.0, card_h - 20.0);
+                rt.FillRoundedRectangle(&card.to_rounded(14.0), cache.brush(GColor::rgb(255, 255, 255)));
+                rt.DrawRoundedRectangle(
+                    &card.inset(0.5, 0.5).to_rounded(13.5),
+                    cache.brush(GColor::rgba(15, 23, 42, 0.12)),
+                    1.0,
+                    None,
+                );
+
+                // Subtle header cyan accent bar
+                rt.FillRoundedRectangle(
+                    &GRect::new(28.0, 22.0, 72.0, 4.0).to_rounded(2.0),
+                    cache.brush(GColor::rgb(6, 182, 212)),
+                );
+
+                // Soft tinted card for the middle feature block & footer badge
+                rt.FillRoundedRectangle(
+                    &GRect::new(22.0, 88.0, 496.0, 192.0).to_rounded(10.0),
+                    cache.brush(GColor::rgb(248, 250, 252)),
+                );
+                rt.FillRoundedRectangle(
+                    &GRect::new(22.0, 296.0, 376.0, 48.0).to_rounded(10.0),
+                    cache.brush(GColor::rgb(224, 242, 254)),
+                );
+
+                for &(en, _, rect, is_title) in blocks {
+                    let fmt = if is_title { &fonts.title } else { &fonts.body_med };
+                    let col = if is_title {
+                        GColor::rgb(15, 23, 42)
+                    } else if rect.y > 290.0 {
+                        GColor::rgb(3, 105, 161)
+                    } else {
+                        GColor::rgb(51, 65, 85)
+                    };
+                    cache.draw_text(rt, en, fmt, rect, col);
+                }
+
+                rt.EndDraw(None, None)
+                    .map_err(|e| FeatureWindowError::Window(format!("Translate sample EndDraw: {e}")))?;
+            }
+            Ok(())
+        })?;
+
+        let frame = RgbaFrame::from_vec(pw, ph, pw * 4, rgba)
+            .ok_or_else(|| FeatureWindowError::Other("invalid OCR preview frame".into()))?;
+
+        let regions: Vec<TranslationRegion> = blocks
+            .iter()
+            .map(|&(en, zh, r, _)| TranslationRegion {
+                bounds: RectF::new(r.x * sc, r.y * sc, r.w * sc, r.h * sc),
+                source_text: en.to_string(),
+                translated_text: zh.to_string(),
+            })
+            .collect();
+        let source_text = blocks.iter().map(|b| b.0).collect::<Vec<_>>().join("\n");
+        let translated_text = blocks.iter().map(|b| b.1).collect::<Vec<_>>().join("\n");
+
+        let tr = TranslationResult {
+            detected_source_lang: "en".into(),
+            effective_target_lang: "zh-Hans".into(),
+            source_text,
+            translated_text,
+            regions,
+        };
+        Ok((frame, tr))
+    }
+
+    pub(super) fn render_ocr_preview_png_impl(
+        config: &AppConfig,
+        out_path: &Path,
+        dark_override: Option<bool>,
+    ) -> Result<(), FeatureWindowError> {
+        let (frame, ocr, qr) = synthesize_ocr_sample_card(&config.appearance.theme_font)?;
+        let mut state = OcrGlassState::new(
+            frame,
+            Some(ocr),
+            Some("zh-Hans-CN".into()),
+            config,
+            dark_override,
+        );
+        state.qr_results = vec![qr];
+        state.ocr_elapsed_ms = Some(42);
+        state.loading_ocr = false;
+        // Showcase 1:1 bidirectional Live Text selection spanning lines 2 & 3
+        if state.spans.len() >= 3 {
+            state.sel_anchor_span = Some(1);
+            state.sel_focus_span = Some(2);
+            state.sync_image_selection_to_editor();
+            state.editor.focused = true;
+        }
+        let layout = state.compute_layout(OCR_DEFAULT_W, OCR_DEFAULT_H);
+
+        let (pw, ph, rgba) = render_wic_to_rgba(
+            OCR_DEFAULT_W,
+            OCR_DEFAULT_H,
+            144.0,
+            &config.appearance.theme_font,
+            |rt, cache, dwrite, fonts, scale| {
+                let bmp = unsafe { upload_rgba_bitmap(rt, &state.frame) };
+                let res = paint_ocr_glass_frame(
+                    rt,
+                    cache,
+                    dwrite,
+                    fonts,
+                    &mut state,
+                    &layout,
+                    bmp.as_ref(),
+                    scale,
+                    false,
+                );
+                // Strictly release all COM resources before WIC Lock / CoUninitialize
+                drop(bmp);
+                state.editor.clear_com();
+                res
+            },
+        )?;
+        write_rgba_png(out_path, pw, ph, &rgba)
+    }
+
+    pub(super) fn render_translate_preview_png_impl(
+        config: &AppConfig,
+        out_path: &Path,
+        dark_override: Option<bool>,
+    ) -> Result<(), FeatureWindowError> {
+        let (frame, tr) = synthesize_translate_sample_card(&config.appearance.theme_font)?;
+        let mut state = TrGlassState::new(
+            frame,
+            None,
+            None,
+            Some(tr),
+            Some(TranslationMode::ImageToImage),
+            ProxyConfig::default(),
+            config,
+            dark_override,
+        );
+        // Showcase Dual Split (Original vs WCAG In-Place Translated) with synced region hover
+        state.ctrl.target_lang = "zh-Hans".into();
+        state.display_mode = TrDisplayMode::DualSplit;
+        state.hovered_region = Some(1);
+        state.elapsed_ms = Some(168);
+        state.loading_stage = None;
+        let layout = state.compute_layout(TR_DEFAULT_W, TR_DEFAULT_H);
+
+        let (pw, ph, rgba) = render_wic_to_rgba(
+            TR_DEFAULT_W,
+            TR_DEFAULT_H,
+            144.0,
+            &config.appearance.theme_font,
+            |rt, cache, dwrite, fonts, scale| {
+                let orig_bmp = unsafe { upload_rgba_bitmap(rt, &state.frame) };
+                let tr_bmp = state
+                    .ctrl
+                    .rendered_overlay
+                    .as_ref()
+                    .and_then(|ov| unsafe { upload_rgba_bitmap(rt, ov) });
+                let res = paint_tr_glass_frame(
+                    rt,
+                    cache,
+                    dwrite,
+                    fonts,
+                    &mut state,
+                    &layout,
+                    orig_bmp.as_ref(),
+                    tr_bmp.as_ref(),
+                    scale,
+                    false,
+                );
+                // Strictly release all COM resources before WIC Lock / CoUninitialize
+                drop(orig_bmp);
+                drop(tr_bmp);
+                state.src_editor.clear_com();
+                state.dst_editor.clear_com();
+                res
+            },
+        )?;
+        write_rgba_png(out_path, pw, ph, &rgba)
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_glass_unit_tests() {
+        // 1. DirectWrite GlassTextEditor UTF-16 editing, selection & undo
+        let mut ed = GlassTextEditor::new("Hello 世界".into(), false);
+        ed.set_selection_u16(6, 8);
+        assert_eq!(ed.selected_text(), "世界");
+        assert!(ed.replace_selection("SwiftPin"));
+        assert_eq!(ed.text, "Hello SwiftPin");
+        assert!(ed.undo());
+        assert_eq!(ed.text, "Hello 世界");
+
+        // 2. Developer text cleanup utilities
+        assert_eq!(
+            split_code_identifiers("renderTranslatedImage win_http_pool"),
+            "render Translated Image win http pool"
+        );
+        assert_eq!(
+            merge_hard_line_breaks("第一行\n第二行\n\nNext\nline"),
+            "第一行第二行\n\nNext line"
+        );
+
+        // 3. OCR Live Text bidirectional span hit-test & selection sync
+        let cfg = AppConfig::default();
+        let (frame, ocr, qr) = synthesize_ocr_sample_card(&cfg.appearance.theme_font).expect("sample card");
+        let mut st = OcrGlassState::new(frame, Some(ocr), Some("zh-Hans".into()), &cfg, Some(true));
+        st.qr_results = vec![qr];
+        assert!(st.active_qr().is_some());
+        assert!(st.spans.len() >= 5);
+        st.sel_anchor_span = Some(1);
+        st.sel_focus_span = Some(2);
+        st.sync_image_selection_to_editor();
+        let active = st.active_selected_spans();
+        assert_eq!(active.len(), 2);
+        assert!(st.editor.selected_text().contains("Direct2D"));
+        let b1 = span_bounds_f(&st.spans[1]);
+        assert_eq!(st.hit_test_span(b1.x + 12.0, b1.y + 8.0), Some(1));
+    }
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -7388,6 +14289,40 @@ mod tests {
         assert!(!pb.build_export_options().show_webcam_overlay);
         let composited = pb.read_current_composited(&clip).expect("composited frame");
         assert_eq!((composited.width, composited.height), (40, 30));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn liquid_glass_ocr_and_translate_windows_and_previews() {
+        glass_windows::run_glass_unit_tests();
+
+        let cfg = AppConfig::default();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "swiftpin_glass_preview_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let ocr_dark = tmp_dir.join("ocr_dark.png");
+        let ocr_light = tmp_dir.join("ocr_light.png");
+        let tr_dark = tmp_dir.join("translate_dark.png");
+        let tr_light = tmp_dir.join("translate_light.png");
+
+        render_ocr_preview_png(&cfg, &ocr_dark, Some(true)).expect("render OCR dark preview");
+        render_ocr_preview_png(&cfg, &ocr_light, Some(false)).expect("render OCR light preview");
+        render_translate_preview_png(&cfg, &tr_dark, Some(true)).expect("render Translate dark preview");
+        render_translate_preview_png(&cfg, &tr_light, Some(false)).expect("render Translate light preview");
+
+        for p in [&ocr_dark, &ocr_light, &tr_dark, &tr_light] {
+            let bytes = std::fs::read(p).unwrap();
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature: {:?}", p);
+            assert!(
+                bytes.len() > 25_000,
+                "150% HiDPI glass preview should be rich (>25KB), got {} B for {:?}",
+                bytes.len(),
+                p
+            );
+        }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

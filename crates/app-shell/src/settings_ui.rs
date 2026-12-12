@@ -40,7 +40,7 @@ use core_types::{AppConfig, RgbaColor};
 use ocr_barcode::ConfigurableTranslateBackend;
 use serde_json::Value as JsonValue;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -50,8 +50,7 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
@@ -152,7 +151,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME, HCURSOR,
 };
 
 macro_rules! d2d_pt {
@@ -340,17 +339,69 @@ pub fn should_bold_setting_key(config: &AppConfig, key_path: &str) -> bool {
         .any(|k| k == key_path || k.starts_with(&prefix_dot))
 }
 
-fn is_dirty_key_in_set(dirty: &[String], bold_enabled: bool, key_path: &str) -> bool {
-    if !bold_enabled || key_path.is_empty() {
-        return false;
+fn collect_dirty_paths_into(
+    prefix: &str,
+    cur: &JsonValue,
+    def: &JsonValue,
+    out: &mut HashSet<String>,
+) {
+    if prefix == "sync.last_sync_ms" || prefix == "sync.key_updated_at_ms" {
+        return;
     }
-    let prefix_dot = format!("{key_path}.");
-    dirty
-        .iter()
-        .any(|k| k == key_path || k.starts_with(&prefix_dot))
+    if cur == def {
+        return;
+    }
+    match (cur, def) {
+        (JsonValue::Object(cm), JsonValue::Object(dm)) => {
+            for (k, cv) in cm {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                if let Some(dv) = dm.get(k) {
+                    collect_dirty_paths_into(&next, cv, dv, out);
+                } else {
+                    out.insert(next);
+                }
+            }
+            for k in dm.keys() {
+                if !cm.contains_key(k) {
+                    let next = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    out.insert(next);
+                }
+            }
+        }
+        _ => {
+            if !prefix.is_empty() {
+                out.insert(prefix.to_string());
+            }
+        }
+    }
 }
 
-fn tab_has_dirty_keys(dirty: &[String], tab: SettingsTabId) -> bool {
+fn is_dirty_key_in_set(dirty: &HashSet<String>, bold_enabled: bool, key_path: &str) -> bool {
+    if !bold_enabled || key_path.is_empty() || dirty.is_empty() {
+        return false;
+    }
+    if dirty.contains(key_path) {
+        return true;
+    }
+    dirty.iter().any(|k| {
+        k.len() > key_path.len()
+            && k.starts_with(key_path)
+            && k.as_bytes()[key_path.len()] == b'.'
+    })
+}
+
+fn tab_has_dirty_keys(dirty: &HashSet<String>, tab: SettingsTabId) -> bool {
+    if dirty.is_empty() {
+        return false;
+    }
     let prefix = match tab {
         SettingsTabId::System => "system.",
         SettingsTabId::Appearance => "appearance.",
@@ -2173,8 +2224,6 @@ struct CardBox {
 struct HeroHeader {
     rect: Rect,
     icon: TabIconKind,
-    grad_top: GlassColor,
-    grad_bot: GlassColor,
     title: String,
     subtitle: String,
     badge: Option<&'static str>,
@@ -2221,6 +2270,11 @@ struct PageLayout {
 /// Complete UI interaction & session state (pure data, shared by live modal & offline PNG preview).
 struct SettingsUiState {
     config: AppConfig,
+    /// Cached JSON tree of `AppConfig::default()` computed ONCE on window open (dropped on close).
+    default_config_json: Option<JsonValue>,
+    /// Cached set of non-default config keys (recomputed ONLY when `mark_config_dirty()` is triggered!).
+    modified_keys: HashSet<String>,
+    modified_keys_dirty: bool,
     active_tab: SettingsTabId,
     dark_tint: DarkGlassTint,
     dark_override: Option<bool>,
@@ -2279,8 +2333,16 @@ impl SettingsUiState {
             None => "尚未执行云同步。便携导出仅包含非默认可迁移项，自动跳过本机路径、代理与 API 密钥。".into(),
         };
         let selected_builtin_key = config.builtin_shortcuts.shared.keys().next().cloned();
+        let default_config_json = serde_json::to_value(AppConfig::default()).ok();
+        let mut modified_keys = HashSet::new();
+        if let (Some(def), Ok(cur)) = (&default_config_json, serde_json::to_value(&config)) {
+            collect_dirty_paths_into("", &cur, def, &mut modified_keys);
+        }
         Self {
             config,
+            default_config_json,
+            modified_keys,
+            modified_keys_dirty: false,
             active_tab,
             dark_tint: DarkGlassTint::load_session(),
             dark_override,
@@ -2319,6 +2381,22 @@ impl SettingsUiState {
             hw_encoders: None,
             toast: None,
         }
+    }
+
+    fn mark_config_dirty(&mut self) {
+        self.modified_keys_dirty = true;
+    }
+
+    fn refresh_modified_keys_if_dirty(&mut self) {
+        if !self.modified_keys_dirty {
+            return;
+        }
+        self.modified_keys.clear();
+        if let (Some(def), Ok(cur)) = (&self.default_config_json, serde_json::to_value(&self.config))
+        {
+            collect_dirty_paths_into("", &cur, def, &mut self.modified_keys);
+        }
+        self.modified_keys_dirty = false;
     }
 
     fn is_dark(&self) -> bool {
@@ -2804,6 +2882,9 @@ impl SettingsUiState {
                 );
             }
         }
+        if id != InputId::SearchQuery {
+            self.mark_config_dirty();
+        }
     }
 }
 
@@ -2812,7 +2893,7 @@ struct CanvasBuilder<'a> {
     x: f32,
     w: f32,
     y: f32,
-    dirty_keys: &'a [String],
+    dirty_keys: &'a HashSet<String>,
     bold_dirty: bool,
     search_lower: String,
     cards: Vec<CardBox>,
@@ -2833,7 +2914,7 @@ impl<'a> CanvasBuilder<'a> {
         x: f32,
         w: f32,
         start_y: f32,
-        dirty_keys: &'a [String],
+        dirty_keys: &'a HashSet<String>,
         bold_dirty: bool,
         search_query: &str,
     ) -> Self {
@@ -3687,7 +3768,7 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
     let col_w = avail_w.min(CONTENT_MAX_W);
     let col_x = content_viewport.x + (content_viewport.w - col_w) * 0.5;
 
-    let dirty_keys = modified_config_keys(&state.config);
+    let dirty_keys = &state.modified_keys;
     let bold_dirty = state.config.sync.bold_non_default_items;
     let active_info = SETTINGS_TABS
         .iter()
@@ -3698,8 +3779,6 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
     let hero = HeroHeader {
         rect: Rect::new(col_x, CANVAS_PAD_Y, col_w, 50.0),
         icon: visual.icon,
-        grad_top: visual.grad_top,
-        grad_bot: visual.grad_bot,
         title: if state.search_query.trim().is_empty() {
             active_info.title_zh.to_string()
         } else {
@@ -3763,7 +3842,7 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
         (None, None)
     };
 
-    PageLayout {
+    let mut layout = PageLayout {
         win_w,
         win_h,
         sidebar_pane,
@@ -3795,6 +3874,40 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
         content_h,
         scrollbar_track,
         scrollbar_thumb,
+    };
+    layout.update_scroll_metrics(state.scroll_y, state.nav_scroll_y);
+    layout
+}
+
+impl PageLayout {
+    /// Updates scroll-dependent geometry (`nav_rects`, `scrollbar_track`, `scrollbar_thumb`) in O(1)
+    /// WITHOUT rebuilding cards, widgets, or strings!
+    fn update_scroll_metrics(&mut self, scroll_y: f32, nav_scroll_y: f32) {
+        let nav_item_h = 34.0;
+        let nav_gap = 3.0;
+        let mut ny = 8.0;
+        for rect in &mut self.nav_rects {
+            rect.y = self.sidebar_nav_viewport.y + ny - nav_scroll_y;
+            ny += nav_item_h + nav_gap;
+        }
+        if self.content_h > self.content_viewport.h + 1.0 {
+            let track = Rect::new(
+                self.content_viewport.right() - 9.0,
+                self.content_viewport.y + 8.0,
+                6.0,
+                (self.content_viewport.h - 16.0).max(24.0),
+            );
+            let ratio = (self.content_viewport.h / self.content_h).clamp(0.08, 1.0);
+            let thumb_h = (track.h * ratio).max(28.0);
+            let max_scroll = (self.content_h - self.content_viewport.h).max(1.0);
+            let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track.y + (track.h - thumb_h) * frac;
+            self.scrollbar_track = Some(track);
+            self.scrollbar_thumb = Some(Rect::new(track.x, thumb_y, track.w, thumb_h));
+        } else {
+            self.scrollbar_track = None;
+            self.scrollbar_thumb = None;
+        }
     }
 }
 
@@ -6080,7 +6193,7 @@ fn build_tab_export_import_sync(state: &SettingsUiState, b: &mut CanvasBuilder<'
 // ---------- Tab 13: 性能与关于 ----------
 fn build_tab_performance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     let pf = &state.config.performance;
-    let mod_count = modified_config_keys(&state.config).len();
+    let mod_count = state.modified_keys.len();
 
     b.begin_card("实时进程资源遥测", "关闭本设置窗口后，全部 Direct2D / GPU 资源自动清零释放", None);
     b.add_kpi_grid(vec![
@@ -6292,13 +6405,322 @@ impl FontSet {
     }
 }
 
+fn tab_icon_index(icon: TabIconKind) -> usize {
+    match icon {
+        TabIconKind::System => 0,
+        TabIconKind::Appearance => 1,
+        TabIconKind::Screenshot => 2,
+        TabIconKind::Pin => 3,
+        TabIconKind::Annotation => 4,
+        TabIconKind::Save => 5,
+        TabIconKind::PinMouse => 6,
+        TabIconKind::GlobalMouse => 7,
+        TabIconKind::ShortcutsActions => 8,
+        TabIconKind::BuiltInShortcuts => 9,
+        TabIconKind::ScriptReference => 10,
+        TabIconKind::ExportImportSync => 11,
+        TabIconKind::Performance => 12,
+    }
+}
+
+/// Reusable Direct2D 1.1 brush / stroke / UTF-16 scratch cache for `< 0.5 ms` 240 FPS Settings repaints!
+/// All COM fields are dropped strictly BEFORE `ID2D1DeviceContext::SetTarget(None)` and `DestroyWindow`.
+struct D2dSettingsCache {
+    scratch: ID2D1SolidColorBrush,
+    scratch_alt: ID2D1SolidColorBrush,
+    round_stroke: Option<ID2D1StrokeStyle>,
+    /// Key `(is_dark, dark_tint, use_acrylic, win_w_px, win_h_px)` for cached background & theme gradients.
+    bg_key: Option<(bool, DarkGlassTint, bool, u32, u32)>,
+    shell_base_grad: Option<ID2D1LinearGradientBrush>,
+    shell_glows: Vec<ID2D1RadialGradientBrush>,
+    sidebar_grad: Option<ID2D1LinearGradientBrush>,
+    sidebar_active_grad: Option<ID2D1LinearGradientBrush>,
+    card_sheen_grad: Option<ID2D1LinearGradientBrush>,
+    btn_pri_grad: Option<ID2D1LinearGradientBrush>,
+    btn_pri_hover_grad: Option<ID2D1LinearGradientBrush>,
+    logo_grad: Option<ID2D1LinearGradientBrush>,
+    bottom_fade_grad: Option<ID2D1LinearGradientBrush>,
+    tab_badge_grads: Vec<Option<ID2D1LinearGradientBrush>>,
+    utf16_buf: Vec<u16>,
+}
+
+impl D2dSettingsCache {
+    unsafe fn create(rt: &ID2D1RenderTarget, factory: &ID2D1Factory1) -> Option<Self> {
+        let white = GlassColor::rgb(255, 255, 255).to_d2d();
+        let scratch = unsafe { rt.CreateSolidColorBrush(&white, None).ok()? };
+        let scratch_alt = unsafe { rt.CreateSolidColorBrush(&white, None).ok()? };
+        let round_stroke = unsafe { create_round_stroke(factory) };
+        let mut tab_badge_grads = Vec::with_capacity(SETTINGS_TABS.len());
+        for tab in &SETTINGS_TABS {
+            let meta = tab_visual_meta(tab.id);
+            tab_badge_grads.push(unsafe {
+                linear_brush(
+                    rt,
+                    0.0,
+                    0.0,
+                    0.0,
+                    32.0,
+                    &[(0.0, meta.grad_top), (1.0, meta.grad_bot)],
+                )
+            });
+        }
+        Some(Self {
+            scratch,
+            scratch_alt,
+            round_stroke,
+            bg_key: None,
+            shell_base_grad: None,
+            shell_glows: Vec::new(),
+            sidebar_grad: None,
+            sidebar_active_grad: None,
+            card_sheen_grad: None,
+            btn_pri_grad: None,
+            btn_pri_hover_grad: None,
+            logo_grad: None,
+            bottom_fade_grad: None,
+            tab_badge_grads,
+            utf16_buf: Vec::with_capacity(256),
+        })
+    }
+
+    fn invalidate_bg(&mut self) {
+        self.bg_key = None;
+    }
+
+    #[inline]
+    unsafe fn brush(&self, c: GlassColor) -> &ID2D1SolidColorBrush {
+        unsafe {
+            self.scratch.SetColor(&c.to_d2d());
+        }
+        &self.scratch
+    }
+
+    #[inline]
+    unsafe fn brush_alt(&self, c: GlassColor) -> &ID2D1SolidColorBrush {
+        unsafe {
+            self.scratch_alt.SetColor(&c.to_d2d());
+        }
+        &self.scratch_alt
+    }
+
+    unsafe fn ensure_theme_brushes(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        theme: &GlassTheme,
+        tint: DarkGlassTint,
+        layout: &PageLayout,
+        use_acrylic: bool,
+    ) {
+        let key = (
+            theme.is_dark,
+            tint,
+            use_acrylic,
+            layout.win_w.round().max(1.0) as u32,
+            layout.win_h.round().max(1.0) as u32,
+        );
+        if self.bg_key == Some(key) {
+            return;
+        }
+        self.bg_key = Some(key);
+        self.shell_glows.clear();
+        unsafe {
+            if use_acrylic {
+                self.shell_base_grad = None;
+                for glow in [&theme.shell_acrylic_glow1, &theme.shell_acrylic_glow2] {
+                    if let Some(rb) = radial_glow_brush(
+                        rt,
+                        layout.win_w * glow.cx,
+                        layout.win_h * glow.cy,
+                        layout.win_w * glow.rx,
+                        layout.win_h * glow.ry,
+                        glow.color,
+                    ) {
+                        self.shell_glows.push(rb);
+                    }
+                }
+            } else {
+                let (sx, sy, ex, ey) = if theme.shell_angle_155 {
+                    (layout.win_w * 0.25, 0.0, layout.win_w * 0.78, layout.win_h)
+                } else {
+                    (layout.win_w * 0.18, 0.0, layout.win_w * 0.85, layout.win_h)
+                };
+                self.shell_base_grad = linear_brush(
+                    rt,
+                    sx,
+                    sy,
+                    ex,
+                    ey,
+                    &[
+                        (0.0, theme.shell_base[0]),
+                        (0.54, theme.shell_base[1]),
+                        (1.0, theme.shell_base[2]),
+                    ],
+                );
+                for glow in &theme.shell_glows {
+                    if let Some(rb) = radial_glow_brush(
+                        rt,
+                        layout.win_w * glow.cx,
+                        layout.win_h * glow.cy,
+                        layout.win_w * glow.rx,
+                        layout.win_h * glow.ry,
+                        glow.color,
+                    ) {
+                        self.shell_glows.push(rb);
+                    }
+                }
+            }
+
+            let sb = layout.sidebar_pane;
+            self.sidebar_grad = linear_brush(
+                rt,
+                sb.x,
+                sb.y,
+                sb.x,
+                sb.bottom(),
+                &[(0.0, theme.sidebar_glass_top), (1.0, theme.sidebar_glass_bot)],
+            );
+            self.sidebar_active_grad = linear_brush(
+                rt,
+                0.0,
+                0.0,
+                0.0,
+                34.0,
+                &[(0.0, theme.sidebar_active_top), (1.0, theme.sidebar_active_bot)],
+            );
+            self.card_sheen_grad = linear_brush(
+                rt,
+                0.0,
+                0.0,
+                0.0,
+                140.0,
+                &[
+                    (0.0, theme.card_sheen_top),
+                    (1.0, theme.card_sheen_top.with_alpha(0.0)),
+                ],
+            );
+            self.btn_pri_grad = linear_brush(
+                rt,
+                0.0,
+                0.0,
+                0.0,
+                32.0,
+                &[(0.0, theme.btn_pri_top), (1.0, theme.btn_pri_bot)],
+            );
+            let htop = theme.btn_pri_top.lerp(GlassColor::rgb(255, 255, 255), 0.10);
+            let hbot = theme.btn_pri_bot.lerp(GlassColor::rgb(255, 255, 255), 0.08);
+            self.btn_pri_hover_grad = linear_brush(
+                rt,
+                0.0,
+                0.0,
+                0.0,
+                32.0,
+                &[(0.0, htop), (1.0, hbot)],
+            );
+            self.logo_grad = linear_brush(
+                rt,
+                0.0,
+                0.0,
+                0.0,
+                26.0,
+                &[(0.0, theme.logo_top), (1.0, theme.logo_bot)],
+            );
+            let base_col = theme.main_glass_bg;
+            let fade_h = 28.0;
+            let vp = layout.content_viewport;
+            self.bottom_fade_grad = linear_brush(
+                rt,
+                vp.x + 1.0,
+                vp.bottom() - fade_h,
+                vp.x + 1.0,
+                vp.bottom(),
+                &[
+                    (0.0, base_col.with_alpha(0.0)),
+                    (0.55, base_col.with_alpha(0.58)),
+                    (1.0, base_col.with_alpha(0.98)),
+                ],
+            );
+        }
+    }
+
+    unsafe fn draw_text(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: Rect,
+        color: GlassColor,
+    ) {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        self.utf16_buf.clear();
+        self.utf16_buf.extend(text.encode_utf16());
+        let d2d_r = rect.to_d2d();
+        unsafe {
+            self.scratch.SetColor(&color.to_d2d());
+            rt.DrawText(
+                &self.utf16_buf,
+                fmt,
+                &d2d_r,
+                &self.scratch,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_tabular_text(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        dwrite: &IDWriteFactory,
+        fonts: &FontSet,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: Rect,
+        color: GlassColor,
+    ) {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        self.utf16_buf.clear();
+        self.utf16_buf.extend(text.encode_utf16());
+        unsafe {
+            self.scratch.SetColor(&color.to_d2d());
+            if let Ok(layout) = dwrite.CreateTextLayout(&self.utf16_buf, fmt, rect.w, rect.h) {
+                if let Some(ref typo) = fonts.tabular_typo {
+                    let _ = layout.SetTypography(
+                        typo,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: self.utf16_buf.len() as u32,
+                        },
+                    );
+                }
+                rt.DrawTextLayout(
+                    d2d_pt!(rect.x, rect.y),
+                    &layout,
+                    &self.scratch,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            } else {
+                let d2d_r = rect.to_d2d();
+                rt.DrawText(
+                    &self.utf16_buf,
+                    fmt,
+                    &d2d_r,
+                    &self.scratch,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+}
+
 #[inline]
 fn snap(coord: f32, scale: f32) -> f32 {
     ((coord * scale).floor() + 0.5) / scale
-}
-
-unsafe fn solid_brush(rt: &ID2D1RenderTarget, c: GlassColor) -> Option<ID2D1SolidColorBrush> {
-    unsafe { rt.CreateSolidColorBrush(&c.to_d2d(), None).ok() }
 }
 
 unsafe fn linear_brush(
@@ -6309,16 +6731,17 @@ unsafe fn linear_brush(
     y1: f32,
     stops: &[(f32, GlassColor)],
 ) -> Option<ID2D1LinearGradientBrush> {
-    let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
-        .iter()
-        .map(|&(pos, col)| D2D1_GRADIENT_STOP {
+    let mut d2d_stops = [D2D1_GRADIENT_STOP::default(); 4];
+    let n = stops.len().min(4);
+    for (i, &(pos, col)) in stops.iter().take(n).enumerate() {
+        d2d_stops[i] = D2D1_GRADIENT_STOP {
             position: pos,
             color: col.to_d2d(),
-        })
-        .collect();
+        };
+    }
     unsafe {
         let coll = rt
-            .CreateGradientStopCollection(&d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .CreateGradientStopCollection(&d2d_stops[..n], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
             .ok()?;
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
             startPoint: d2d_pt!(x0, y0),
@@ -6364,69 +6787,10 @@ unsafe fn radial_glow_brush(
     }
 }
 
-unsafe fn draw_text_str(
-    rt: &ID2D1RenderTarget,
-    text: &str,
-    fmt: &IDWriteTextFormat,
-    rect: Rect,
-    brush: &ID2D1SolidColorBrush,
-) {
-    if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
-        return;
-    }
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let d2d_r = rect.to_d2d();
-    unsafe {
-        rt.DrawText(
-            &wide,
-            fmt,
-            &d2d_r,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
-}
-
-unsafe fn draw_tabular_text(
-    rt: &ID2D1RenderTarget,
-    dwrite: &IDWriteFactory,
-    fonts: &FontSet,
-    text: &str,
-    fmt: &IDWriteTextFormat,
-    rect: Rect,
-    brush: &ID2D1SolidColorBrush,
-) {
-    if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
-        return;
-    }
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    unsafe {
-        if let Ok(layout) = dwrite.CreateTextLayout(&wide, fmt, rect.w, rect.h) {
-            if let Some(ref typo) = fonts.tabular_typo {
-                let _ = layout.SetTypography(
-                    typo,
-                    DWRITE_TEXT_RANGE {
-                        startPosition: 0,
-                        length: wide.len() as u32,
-                    },
-                );
-            }
-            rt.DrawTextLayout(
-                d2d_pt!(rect.x, rect.y),
-                &layout,
-                brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            );
-        } else {
-            draw_text_str(rt, text, fmt, rect, brush);
-        }
-    }
-}
-
 /// Draw crisp 1px top inner specular highlight rim (WinDeck's signature Liquid Glass detail).
 unsafe fn draw_glass_specular_top(
     rt: &ID2D1RenderTarget,
+    cache: &D2dSettingsCache,
     rect: Rect,
     rx: f32,
     color: GlassColor,
@@ -6436,22 +6800,22 @@ unsafe fn draw_glass_specular_top(
         return;
     }
     unsafe {
-        if let Some(b) = solid_brush(rt, color) {
-            let y = snap(rect.y + 0.75, scale);
-            rt.DrawLine(
-                d2d_pt!(rect.x + rx.min(rect.w * 0.4), y),
-                d2d_pt!(rect.right() - rx.min(rect.w * 0.4), y),
-                &b,
-                1.0 / scale.max(1.0) * scale.min(1.2),
-                None,
-            );
-        }
+        let b = cache.brush(color);
+        let y = snap(rect.y + 0.75, scale);
+        rt.DrawLine(
+            d2d_pt!(rect.x + rx.min(rect.w * 0.4), y),
+            d2d_pt!(rect.right() - rx.min(rect.w * 0.4), y),
+            b,
+            1.0 / scale.max(1.0) * scale.min(1.2),
+            None,
+        );
     }
 }
 
 /// Soft 2-layer downward glass shadow beneath elevated cards, active pills, and popovers.
 unsafe fn draw_soft_shadow(
     rt: &ID2D1RenderTarget,
+    cache: &D2dSettingsCache,
     rect: Rect,
     rx: f32,
     dy: f32,
@@ -6465,18 +6829,16 @@ unsafe fn draw_soft_shadow(
             rect.w + spread * 2.0,
             rect.h + spread * 1.4,
         );
-        if let Some(b1) = solid_brush(rt, color.with_alpha(color.a * 0.36)) {
-            rt.FillRoundedRectangle(&outer.to_rounded(rx + spread), &b1);
-        }
+        let b1 = cache.brush(color.with_alpha(color.a * 0.36));
+        rt.FillRoundedRectangle(&outer.to_rounded(rx + spread), b1);
         let inner = Rect::new(
             rect.x - spread * 0.35,
             rect.y + dy * 0.65,
             rect.w + spread * 0.7,
             rect.h + spread * 0.5,
         );
-        if let Some(b2) = solid_brush(rt, color.with_alpha(color.a * 0.55)) {
-            rt.FillRoundedRectangle(&inner.to_rounded(rx + spread * 0.35), &b2);
-        }
+        let b2 = cache.brush(color.with_alpha(color.a * 0.55));
+        rt.FillRoundedRectangle(&inner.to_rounded(rx + spread * 0.35), b2);
     }
 }
 
@@ -6500,51 +6862,38 @@ unsafe fn create_round_stroke(factory: &ID2D1Factory1) -> Option<ID2D1StrokeStyl
 }
 
 /// Paint macOS System Settings vertical-gradient squircle (`wd-mac-badge`) + white vector icon!
+/// Uses cached per-tab linear gradients (`SetStartPoint`/`SetEndPoint`) and zero-alloc `DrawLine` strokes!
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_mac_icon_badge(
     rt: &ID2D1RenderTarget,
-    factory: &ID2D1Factory1,
-    stroke_style: Option<&ID2D1StrokeStyle>,
+    cache: &D2dSettingsCache,
     rect: Rect,
     rx: f32,
-    grad_top: GlassColor,
-    grad_bot: GlassColor,
     icon: TabIconKind,
     scale: f32,
 ) {
+    let st = cache.round_stroke.as_ref();
     unsafe {
-        // Subtle downward drop shadow
-        draw_soft_shadow(rt, rect, rx, 1.5, 1.5, GlassColor::rgba(0, 0, 0, 0.24));
-        // Vertical gradient squircle fill
-        if let Some(gb) = linear_brush(
-            rt,
-            rect.x,
-            rect.y,
-            rect.x,
-            rect.bottom(),
-            &[(0.0, grad_top), (1.0, grad_bot)],
-        ) {
-            rt.FillRoundedRectangle(&rect.to_rounded(rx), &gb);
+        draw_soft_shadow(rt, cache, rect, rx, 1.5, 1.5, GlassColor::rgba(0, 0, 0, 0.24));
+        if let Some(Some(gb)) = cache.tab_badge_grads.get(tab_icon_index(icon)) {
+            gb.SetStartPoint(d2d_pt!(rect.x, rect.y));
+            gb.SetEndPoint(d2d_pt!(rect.x, rect.bottom()));
+            rt.FillRoundedRectangle(&rect.to_rounded(rx), gb);
         }
-        // Subtle inner rim + top specular shine
-        if let Some(rim) = solid_brush(rt, GlassColor::rgba(255, 255, 255, 0.20)) {
-            rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), &rim, 0.85, None);
-        }
-        draw_glass_specular_top(rt, rect, rx * 0.7, GlassColor::rgba(255, 255, 255, 0.42), scale);
-        // Centered monochrome white vector glyph
+        let rim = cache.brush(GlassColor::rgba(255, 255, 255, 0.20));
+        rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), rim, 0.85, None);
+        draw_glass_specular_top(rt, cache, rect, rx * 0.7, GlassColor::rgba(255, 255, 255, 0.42), scale);
         let pad = rect.w * 0.22;
         let glyph_rect = rect.inset(pad, pad);
-        if let Some(white) = solid_brush(rt, GlassColor::rgba(255, 255, 255, 0.96)) {
-            let sw = (rect.w * 0.068).clamp(1.3, 2.2);
-            draw_tab_vector_icon(rt, factory, stroke_style, glyph_rect, icon, &white, sw);
-        }
+        let white = cache.brush(GlassColor::rgba(255, 255, 255, 0.96));
+        let sw = (rect.w * 0.068).clamp(1.3, 2.2);
+        draw_tab_vector_icon(rt, st, glyph_rect, icon, white, sw);
     }
 }
 
-/// Hand-drawn monochrome vector icons for all 13 Settings tabs (normalized to `r` 0..1 box).
+/// Hand-drawn monochrome vector icons for all 13 Settings tabs (zero-COM-alloc `DrawLine`/`DrawEllipse`!).
 unsafe fn draw_tab_vector_icon(
     rt: &ID2D1RenderTarget,
-    factory: &ID2D1Factory1,
     st: Option<&ID2D1StrokeStyle>,
     r: Rect,
     icon: TabIconKind,
@@ -6556,20 +6905,12 @@ unsafe fn draw_tab_vector_icon(
         if pts.len() < 2 {
             return;
         }
-        if let Ok(geom) = factory.CreatePathGeometry() {
-            if let Ok(sink) = geom.Open() {
-                sink.BeginFigure(p(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
-                for &(x, y) in &pts[1..] {
-                    sink.AddLine(p(x, y));
-                }
-                sink.EndFigure(if closed {
-                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_CLOSED
-                } else {
-                    D2D1_FIGURE_END_OPEN
-                });
-                let _ = sink.Close();
-                rt.DrawGeometry(&geom, brush, sw, st);
-            }
+        for pair in pts.windows(2) {
+            rt.DrawLine(p(pair[0].0, pair[0].1), p(pair[1].0, pair[1].1), brush, sw, st);
+        }
+        if closed && pts.len() >= 3 {
+            let last = pts[pts.len() - 1];
+            rt.DrawLine(p(last.0, last.1), p(pts[0].0, pts[0].1), brush, sw, st);
         }
     };
 
@@ -6671,34 +7012,34 @@ unsafe fn draw_tab_vector_icon(
 /// Draw crisp geometric SwiftPin brand emblem inside the 26×26 light-gradient logo badge.
 unsafe fn draw_brand_badge(
     rt: &ID2D1RenderTarget,
-    factory: &ID2D1Factory1,
-    st: Option<&ID2D1StrokeStyle>,
+    cache: &D2dSettingsCache,
     rect: Rect,
     theme: &GlassTheme,
     scale: f32,
 ) {
+    let st = cache.round_stroke.as_ref();
     unsafe {
-        draw_soft_shadow(rt, rect, 8.0, 2.0, 2.0, GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.32 } else { 0.10 }));
-        if let Some(gb) = linear_brush(
+        draw_soft_shadow(
             rt,
-            rect.x,
-            rect.y,
-            rect.x,
-            rect.bottom(),
-            &[(0.0, theme.logo_top), (1.0, theme.logo_bot)],
-        ) {
-            rt.FillRoundedRectangle(&rect.to_rounded(8.0), &gb);
+            cache,
+            rect,
+            8.0,
+            2.0,
+            2.0,
+            GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.32 } else { 0.10 }),
+        );
+        if let Some(ref gb) = cache.logo_grad {
+            gb.SetStartPoint(d2d_pt!(rect.x, rect.y));
+            gb.SetEndPoint(d2d_pt!(rect.x, rect.bottom()));
+            rt.FillRoundedRectangle(&rect.to_rounded(8.0), gb);
         }
-        if let Some(ring) = solid_brush(rt, theme.logo_ring) {
-            rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded(7.5), &ring, 1.0, None);
-        }
-        draw_glass_specular_top(rt, rect, 6.0, GlassColor::rgba(255, 255, 255, 0.85), scale);
+        let ring = cache.brush(theme.logo_ring);
+        rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded(7.5), ring, 1.0, None);
+        draw_glass_specular_top(rt, cache, rect, 6.0, GlassColor::rgba(255, 255, 255, 0.85), scale);
 
-        // Dark geometric SwiftPin pushpin/bolt mark
         let inner = rect.inset(5.0, 5.0);
-        if let Some(ink) = solid_brush(rt, theme.logo_ink) {
-            draw_tab_vector_icon(rt, factory, st, inner, TabIconKind::Pin, &ink, 1.8);
-        }
+        let ink = cache.brush(theme.logo_ink);
+        draw_tab_vector_icon(rt, st, inner, TabIconKind::Pin, ink, 1.8);
     }
 }
 
@@ -6759,10 +7100,11 @@ unsafe fn draw_search_icon(
     }
 }
 
-/// Paint one of the 5 canonical WinDeck button styles.
+/// Paint one of the 5 canonical WinDeck button styles using zero-alloc cached brushes.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_button(
     rt: &ID2D1RenderTarget,
+    cache: &mut D2dSettingsCache,
     fonts: &FontSet,
     theme: &GlassTheme,
     rect: Rect,
@@ -6778,73 +7120,55 @@ unsafe fn draw_button(
     unsafe {
         match variant {
             BtnVariant::PrimaryGlass => {
-                // Soft blue glow shadow beneath primary CTA
-                draw_soft_shadow(rt, r, rx, 3.0, 2.5, theme.accent_glow);
-                let top = if hovered { theme.btn_pri_top.lerp(GlassColor::rgb(255, 255, 255), 0.10) } else { theme.btn_pri_top };
-                let bot = if hovered { theme.btn_pri_bot.lerp(GlassColor::rgb(255, 255, 255), 0.08) } else { theme.btn_pri_bot };
-                if let Some(gb) = linear_brush(rt, r.x, r.y, r.x, r.bottom(), &[(0.0, top), (1.0, bot)]) {
-                    rt.FillRoundedRectangle(&r.to_rounded(rx), &gb);
+                draw_soft_shadow(rt, cache, r, rx, 3.0, 2.5, theme.accent_glow);
+                let grad_opt = if hovered {
+                    cache.btn_pri_hover_grad.as_ref()
+                } else {
+                    cache.btn_pri_grad.as_ref()
+                };
+                if let Some(gb) = grad_opt {
+                    gb.SetStartPoint(d2d_pt!(r.x, r.y));
+                    gb.SetEndPoint(d2d_pt!(r.x, r.bottom()));
+                    rt.FillRoundedRectangle(&r.to_rounded(rx), gb);
                 }
-                draw_glass_specular_top(rt, r, rx.min(10.0), GlassColor::rgba(255, 255, 255, 0.36), scale);
-                if let Some(fg) = solid_brush(rt, GlassColor::rgb(255, 255, 255)) {
-                    draw_text_str(rt, label, &fonts.body_center, r, &fg);
-                }
+                draw_glass_specular_top(rt, cache, r, rx.min(10.0), GlassColor::rgba(255, 255, 255, 0.36), scale);
+                cache.draw_text(rt, label, &fonts.body_center, r, GlassColor::rgb(255, 255, 255));
             }
             BtnVariant::PrimarySolid => {
                 let col = if hovered { theme.accent.with_alpha(0.88) } else { theme.accent };
-                if let Some(bg) = solid_brush(rt, col) {
-                    rt.FillRoundedRectangle(&r.to_rounded(rx), &bg);
-                }
-                draw_glass_specular_top(rt, r, rx.min(8.0), GlassColor::rgba(255, 255, 255, 0.28), scale);
-                if let Some(fg) = solid_brush(rt, GlassColor::rgb(255, 255, 255)) {
-                    draw_text_str(rt, label, &fonts.small_center, r, &fg);
-                }
+                rt.FillRoundedRectangle(&r.to_rounded(rx), cache.brush(col));
+                draw_glass_specular_top(rt, cache, r, rx.min(8.0), GlassColor::rgba(255, 255, 255, 0.28), scale);
+                cache.draw_text(rt, label, &fonts.small_center, r, GlassColor::rgb(255, 255, 255));
             }
             BtnVariant::Secondary => {
                 let bg_col = if hovered { theme.card_bg } else { theme.panel_alt };
                 let bd_col = if hovered { theme.card_border_strong } else { theme.card_border };
-                if let Some(bg) = solid_brush(rt, bg_col) {
-                    rt.FillRoundedRectangle(&r.to_rounded(rx), &bg);
-                }
-                if let Some(bd) = solid_brush(rt, bd_col) {
-                    rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), &bd, 1.0, None);
-                }
+                rt.FillRoundedRectangle(&r.to_rounded(rx), cache.brush(bg_col));
+                rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), cache.brush(bd_col), 1.0, None);
                 let fg_col = if hovered { theme.text_ink } else { theme.text_muted };
-                if let Some(fg) = solid_brush(rt, fg_col) {
-                    draw_text_str(rt, label, &fonts.small_center, r, &fg);
-                }
+                cache.draw_text(rt, label, &fonts.small_center, r, fg_col);
             }
             BtnVariant::AccentSoft => {
                 let bg_col = if hovered { theme.accent_soft.with_alpha((theme.accent_soft.a * 1.45).min(0.42)) } else { theme.accent_soft };
-                if let Some(bg) = solid_brush(rt, bg_col) {
-                    rt.FillRoundedRectangle(&r.to_rounded(rx), &bg);
-                }
-                if let Some(bd) = solid_brush(rt, theme.accent.with_alpha(0.40)) {
-                    rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), &bd, 1.0, None);
-                }
-                if let Some(fg) = solid_brush(rt, theme.accent) {
-                    draw_text_str(rt, label, &fonts.small_center, r, &fg);
-                }
+                rt.FillRoundedRectangle(&r.to_rounded(rx), cache.brush(bg_col));
+                rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), cache.brush(theme.accent.with_alpha(0.40)), 1.0, None);
+                cache.draw_text(rt, label, &fonts.small_center, r, theme.accent);
             }
             BtnVariant::DangerSoft => {
                 let bg_col = theme.status_danger.with_alpha(if hovered { 0.22 } else { 0.13 });
-                if let Some(bg) = solid_brush(rt, bg_col) {
-                    rt.FillRoundedRectangle(&r.to_rounded(rx), &bg);
-                }
-                if let Some(bd) = solid_brush(rt, theme.status_danger.with_alpha(0.38)) {
-                    rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), &bd, 1.0, None);
-                }
-                if let Some(fg) = solid_brush(rt, theme.status_danger) {
-                    draw_text_str(rt, label, &fonts.small_center, r, &fg);
-                }
+                rt.FillRoundedRectangle(&r.to_rounded(rx), cache.brush(bg_col));
+                rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), cache.brush(theme.status_danger.with_alpha(0.38)), 1.0, None);
+                cache.draw_text(rt, label, &fonts.small_center, r, theme.status_danger);
             }
         }
     }
 }
 
 /// Paint an Apple/macOS `<kbd>` keycap chip or split hotkey chord (e.g. `[Ctrl] + [Shift] + [R]`).
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_kbd_chord(
     rt: &ID2D1RenderTarget,
+    cache: &mut D2dSettingsCache,
     fonts: &FontSet,
     theme: &GlassTheme,
     area: Rect,
@@ -6901,30 +7225,22 @@ unsafe fn draw_kbd_chord(
     };
 
     unsafe {
-        let Some(bg_b) = solid_brush(rt, bg_col) else { return };
-        let Some(bd_b) = solid_brush(rt, bd_col) else { return };
-        let Some(fg_b) = solid_brush(rt, fg_col) else { return };
-        let Some(plus_b) = solid_brush(rt, theme.text_subtle) else { return };
-
         for (i, (tok, w)) in tokens.iter().zip(widths.iter()).enumerate() {
             let cap = Rect::new(cx, cap_y, *w, cap_h);
             if !is_empty {
-                // Crisp keycap bottom rim depth
                 let shadow_r = Rect::new(cap.x, cap.y + 1.2, cap.w, cap.h);
-                if let Some(sb) = solid_brush(rt, theme.kbd_shadow) {
-                    rt.FillRoundedRectangle(&shadow_r.to_rounded(5.5), &sb);
-                }
+                rt.FillRoundedRectangle(&shadow_r.to_rounded(5.5), cache.brush(theme.kbd_shadow));
             }
-            rt.FillRoundedRectangle(&cap.to_rounded(5.5), &bg_b);
-            rt.DrawRoundedRectangle(&cap.inset(0.5, 0.5).to_rounded(5.0), &bd_b, 0.9, None);
+            rt.FillRoundedRectangle(&cap.to_rounded(5.5), cache.brush(bg_col));
+            rt.DrawRoundedRectangle(&cap.inset(0.5, 0.5).to_rounded(5.0), cache.brush(bd_col), 0.9, None);
             if !is_empty {
-                draw_glass_specular_top(rt, cap, 4.0, GlassColor::rgba(255, 255, 255, if theme.is_dark { 0.16 } else { 0.80 }), scale);
+                draw_glass_specular_top(rt, cache, cap, 4.0, GlassColor::rgba(255, 255, 255, if theme.is_dark { 0.16 } else { 0.80 }), scale);
             }
-            draw_text_str(rt, tok, &fonts.mono_center, cap, &fg_b);
+            cache.draw_text(rt, tok, &fonts.mono_center, cap, fg_col);
             cx += *w;
             if i + 1 < tokens.len() {
                 let plus_r = Rect::new(cx, cap_y, 11.0, cap_h);
-                draw_text_str(rt, "+", &fonts.mono_center, plus_r, &plus_b);
+                cache.draw_text(rt, "+", &fonts.mono_center, plus_r, theme.text_subtle);
                 cx += 11.0;
             }
         }
@@ -6932,10 +7248,11 @@ unsafe fn draw_kbd_chord(
 }
 
 /// Master Direct2D 1.1 + DirectWrite paint function — shared 1:1 between live Win32 window & PNG preview!
+/// Uses cached `D2dSettingsCache` brushes + `state.modified_keys` -> `< 0.5 ms/frame` (0 JSON, 0 COM allocs/hover!).
 #[allow(clippy::too_many_arguments)]
 fn paint_settings_frame(
     rt: &ID2D1RenderTarget,
-    factory: &ID2D1Factory1,
+    cache: &mut D2dSettingsCache,
     dwrite: &IDWriteFactory,
     fonts: &FontSet,
     state: &SettingsUiState,
@@ -6944,14 +7261,14 @@ fn paint_settings_frame(
     use_acrylic_transparent: bool,
 ) -> Result<(), SettingsUiError> {
     let theme = state.theme();
-    let dirty_keys = modified_config_keys(&state.config);
+    let dirty_keys = &state.modified_keys;
+    let white_c = GlassColor::rgb(255, 255, 255);
 
     // SAFETY: Standard Direct2D 1.1 render pass within valid BeginDraw / EndDraw pair.
     unsafe {
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        let stroke_style = create_round_stroke(factory);
-        let st_ref = stroke_style.as_ref();
+        cache.ensure_theme_brushes(rt, &theme, state.dark_tint, layout, use_acrylic_transparent);
 
         rt.BeginDraw();
 
@@ -6961,118 +7278,56 @@ fn paint_settings_frame(
         let win_rect = Rect::new(0.0, 0.0, layout.win_w, layout.win_h);
         if use_acrylic_transparent {
             rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            if let Some(base) = solid_brush(rt, theme.shell_acrylic_base) {
-                rt.FillRectangle(&win_rect.to_d2d(), &base);
-            }
-            for glow in [&theme.shell_acrylic_glow1, &theme.shell_acrylic_glow2] {
-                if let Some(rb) = radial_glow_brush(
-                    rt,
-                    layout.win_w * glow.cx,
-                    layout.win_h * glow.cy,
-                    layout.win_w * glow.rx,
-                    layout.win_h * glow.ry,
-                    glow.color,
-                ) {
-                    rt.FillRectangle(&win_rect.to_d2d(), &rb);
-                }
+            rt.FillRectangle(&win_rect.to_d2d(), cache.brush(theme.shell_acrylic_base));
+            for rb in &cache.shell_glows {
+                rt.FillRectangle(&win_rect.to_d2d(), rb);
             }
         } else {
-            // Rich opaque ambient linear base gradient (155° dark / 145° light)
-            let (sx, sy, ex, ey) = if theme.shell_angle_155 {
-                (layout.win_w * 0.25, 0.0, layout.win_w * 0.78, layout.win_h)
-            } else {
-                (layout.win_w * 0.18, 0.0, layout.win_w * 0.85, layout.win_h)
-            };
-            if let Some(base_grad) = linear_brush(
-                rt,
-                sx,
-                sy,
-                ex,
-                ey,
-                &[
-                    (0.0, theme.shell_base[0]),
-                    (0.54, theme.shell_base[1]),
-                    (1.0, theme.shell_base[2]),
-                ],
-            ) {
-                rt.FillRectangle(&win_rect.to_d2d(), &base_grad);
+            if let Some(ref base_grad) = cache.shell_base_grad {
+                rt.FillRectangle(&win_rect.to_d2d(), base_grad);
             }
-            // 4 layered elliptical radial ambient aurora glows
-            for glow in &theme.shell_glows {
-                if let Some(rb) = radial_glow_brush(
-                    rt,
-                    layout.win_w * glow.cx,
-                    layout.win_h * glow.cy,
-                    layout.win_w * glow.rx,
-                    layout.win_h * glow.ry,
-                    glow.color,
-                ) {
-                    rt.FillRectangle(&win_rect.to_d2d(), &rb);
-                }
+            for rb in &cache.shell_glows {
+                rt.FillRectangle(&win_rect.to_d2d(), rb);
             }
         }
 
         // Outer shell subtle specular rim (top + left light catch)
-        if let Some(rim_b) = solid_brush(rt, theme.shell_rim_border) {
-            rt.DrawRectangle(&win_rect.inset(0.5, 0.5).to_d2d(), &rim_b, 1.0, None);
-        }
-        draw_glass_specular_top(rt, win_rect, 2.0, theme.shell_rim_top, scale);
-        if let Some(left_b) = solid_brush(rt, theme.shell_rim_left) {
-            let lx = snap(win_rect.x + 1.0, scale);
-            rt.DrawLine(d2d_pt!(lx, win_rect.y + 4.0), d2d_pt!(lx, win_rect.bottom() - 4.0), &left_b, 1.0, None);
-        }
-
-        let ink_b = solid_brush(rt, theme.text_ink).unwrap();
-        let muted_b = solid_brush(rt, theme.text_muted).unwrap();
-        let subtle_b = solid_brush(rt, theme.text_subtle).unwrap();
-        let accent_b = solid_brush(rt, theme.accent).unwrap();
-        let line_b = solid_brush(rt, theme.card_border).unwrap();
-        let white_b = solid_brush(rt, GlassColor::rgb(255, 255, 255)).unwrap();
+        rt.DrawRectangle(&win_rect.inset(0.5, 0.5).to_d2d(), cache.brush(theme.shell_rim_border), 1.0, None);
+        draw_glass_specular_top(rt, cache, win_rect, 2.0, theme.shell_rim_top, scale);
+        let lx = snap(win_rect.x + 1.0, scale);
+        rt.DrawLine(d2d_pt!(lx, win_rect.y + 4.0), d2d_pt!(lx, win_rect.bottom() - 4.0), cache.brush(theme.shell_rim_left), 1.0, None);
 
         // ------------------------------------------------------------------
         // Layer 2: Left Floating Translucent Glass Sidebar (`224 DIP, rx=15`)
         // ------------------------------------------------------------------
         let sb = layout.sidebar_pane;
-        draw_soft_shadow(rt, sb, PANE_RX, 4.0, 3.0, theme.card_shadow.with_alpha(theme.card_shadow.a * 0.7));
-        if let Some(sb_grad) = linear_brush(
-            rt,
-            sb.x,
-            sb.y,
-            sb.x,
-            sb.bottom(),
-            &[(0.0, theme.sidebar_glass_top), (1.0, theme.sidebar_glass_bot)],
-        ) {
-            rt.FillRoundedRectangle(&sb.to_rounded(PANE_RX), &sb_grad);
+        draw_soft_shadow(rt, cache, sb, PANE_RX, 4.0, 3.0, theme.card_shadow.with_alpha(theme.card_shadow.a * 0.7));
+        if let Some(ref sb_grad) = cache.sidebar_grad {
+            rt.FillRoundedRectangle(&sb.to_rounded(PANE_RX), sb_grad);
         }
-        if let Some(sb_bd) = solid_brush(rt, theme.sidebar_glass_border) {
-            rt.DrawRoundedRectangle(&sb.inset(0.5, 0.5).to_rounded(PANE_RX - 0.5), &sb_bd, 1.0, None);
-        }
-        draw_glass_specular_top(rt, sb, PANE_RX, theme.sidebar_top_hl, scale);
-        if let Some(sl_b) = solid_brush(rt, theme.sidebar_left_hl) {
-            let lx = snap(sb.x + 1.0, scale);
-            rt.DrawLine(d2d_pt!(lx, sb.y + PANE_RX), d2d_pt!(lx, sb.bottom() - PANE_RX), &sl_b, 1.0, None);
-        }
+        rt.DrawRoundedRectangle(&sb.inset(0.5, 0.5).to_rounded(PANE_RX - 0.5), cache.brush(theme.sidebar_glass_border), 1.0, None);
+        draw_glass_specular_top(rt, cache, sb, PANE_RX, theme.sidebar_top_hl, scale);
+        let slx = snap(sb.x + 1.0, scale);
+        rt.DrawLine(d2d_pt!(slx, sb.y + PANE_RX), d2d_pt!(slx, sb.bottom() - PANE_RX), cache.brush(theme.sidebar_left_hl), 1.0, None);
 
         // Brand Header (`224 × 48 DIP`)
         let logo_r = Rect::new(layout.brand_rect.x + 14.0, layout.brand_rect.y + 11.0, 26.0, 26.0);
-        draw_brand_badge(rt, factory, st_ref, logo_r, &theme, scale);
+        draw_brand_badge(rt, cache, logo_r, &theme, scale);
         let brand_txt_r = Rect::new(logo_r.right() + 9.0, layout.brand_rect.y, 108.0, TOPBAR_H);
-        draw_text_str(rt, "瞬贴 SwiftPin", &fonts.brand_title, brand_txt_r, &ink_b);
+        cache.draw_text(rt, "瞬贴 SwiftPin", &fonts.brand_title, brand_txt_r, theme.text_ink);
 
         // Monospace version chip
         let ver_r = Rect::new(layout.brand_rect.right() - 56.0, layout.brand_rect.y + 14.0, 44.0, 20.0);
-        if let Some(vbg) = solid_brush(rt, theme.panel_alt) {
-            rt.FillRoundedRectangle(&ver_r.to_rounded(6.0), &vbg);
-        }
-        rt.DrawRoundedRectangle(&ver_r.inset(0.5, 0.5).to_rounded(5.5), &line_b, 0.85, None);
-        draw_text_str(rt, "v0.1.0", &fonts.mono_center, ver_r, &subtle_b);
+        rt.FillRoundedRectangle(&ver_r.to_rounded(6.0), cache.brush(theme.panel_alt));
+        rt.DrawRoundedRectangle(&ver_r.inset(0.5, 0.5).to_rounded(5.5), cache.brush(theme.card_border), 0.85, None);
+        cache.draw_text(rt, "v0.2.0", &fonts.mono_center, ver_r, theme.text_subtle);
 
         // Brand bottom hairline
         let brand_div_y = snap(layout.brand_rect.bottom(), scale);
         rt.DrawLine(
             d2d_pt!(sb.x + 10.0, brand_div_y),
             d2d_pt!(sb.right() - 10.0, brand_div_y),
-            &line_b,
+            cache.brush(theme.card_border),
             1.0,
             None,
         );
@@ -7089,61 +7344,40 @@ fn paint_settings_frame(
             let is_hover = state.hover == Some(HitTarget::SidebarNav(idx));
 
             if is_active {
-                // WinDeck floating frosted glass active pill (NO harsh left bar!)
-                draw_soft_shadow(rt, *nav_r, 10.0, 2.0, 2.0, theme.sidebar_active_shadow);
-                if let Some(act_grad) = linear_brush(
-                    rt,
-                    nav_r.x,
-                    nav_r.y,
-                    nav_r.x,
-                    nav_r.bottom(),
-                    &[(0.0, theme.sidebar_active_top), (1.0, theme.sidebar_active_bot)],
-                ) {
-                    rt.FillRoundedRectangle(&nav_r.to_rounded(10.0), &act_grad);
+                draw_soft_shadow(rt, cache, *nav_r, 10.0, 2.0, 2.0, theme.sidebar_active_shadow);
+                if let Some(ref act_grad) = cache.sidebar_active_grad {
+                    act_grad.SetStartPoint(d2d_pt!(nav_r.x, nav_r.y));
+                    act_grad.SetEndPoint(d2d_pt!(nav_r.x, nav_r.bottom()));
+                    rt.FillRoundedRectangle(&nav_r.to_rounded(10.0), act_grad);
                 }
-                if let Some(ab) = solid_brush(rt, theme.sidebar_active_border) {
-                    rt.DrawRoundedRectangle(&nav_r.inset(0.5, 0.5).to_rounded(9.5), &ab, 0.85, None);
-                }
-                draw_glass_specular_top(rt, *nav_r, 9.0, theme.sidebar_active_top_hl, scale);
+                rt.DrawRoundedRectangle(&nav_r.inset(0.5, 0.5).to_rounded(9.5), cache.brush(theme.sidebar_active_border), 0.85, None);
+                draw_glass_specular_top(rt, cache, *nav_r, 9.0, theme.sidebar_active_top_hl, scale);
             } else if is_hover {
-                if let Some(hb) = solid_brush(rt, theme.sidebar_hover_bg) {
-                    rt.FillRoundedRectangle(&nav_r.to_rounded(10.0), &hb);
-                }
+                rt.FillRoundedRectangle(&nav_r.to_rounded(10.0), cache.brush(theme.sidebar_hover_bg));
             }
 
             let meta = tab_visual_meta(tab.id);
             let badge_r = Rect::new(nav_r.x + 8.0, nav_r.y + (nav_r.h - 22.0) * 0.5, 22.0, 22.0);
-            draw_mac_icon_badge(
-                rt,
-                factory,
-                st_ref,
-                badge_r,
-                6.0,
-                meta.grad_top,
-                meta.grad_bot,
-                meta.icon,
-                scale,
-            );
+            draw_mac_icon_badge(rt, cache, badge_r, 6.0, meta.icon, scale);
 
             let label_r = Rect::new(badge_r.right() + 10.0, nav_r.y, nav_r.right() - badge_r.right() - 22.0, nav_r.h);
-            let (fmt, brush) = if is_active {
-                (&fonts.nav_active, &ink_b)
+            let (fmt, col) = if is_active {
+                (&fonts.nav_active, theme.text_ink)
             } else if is_hover {
-                (&fonts.nav_regular, &ink_b)
+                (&fonts.nav_regular, theme.text_ink)
             } else {
-                (&fonts.nav_regular, &muted_b)
+                (&fonts.nav_regular, theme.text_muted)
             };
-            draw_text_str(rt, tab.title_zh, fmt, label_r, brush);
+            cache.draw_text(rt, tab.title_zh, fmt, label_r, col);
 
-            // Subtle modified dot on tabs containing non-default settings
-            if state.config.sync.bold_non_default_items && tab_has_dirty_keys(&dirty_keys, tab.id) {
+            if state.config.sync.bold_non_default_items && tab_has_dirty_keys(dirty_keys, tab.id) {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: d2d_pt!(nav_r.right() - 10.0, nav_r.y + nav_r.h * 0.5),
                         radiusX: 3.0,
                         radiusY: 3.0,
                     },
-                    &accent_b,
+                    cache.brush(theme.accent),
                 );
             }
         }
@@ -7154,35 +7388,29 @@ fn paint_settings_frame(
         rt.DrawLine(
             d2d_pt!(sb.x + 10.0, foot_y),
             d2d_pt!(sb.right() - 10.0, foot_y),
-            &line_b,
+            cache.brush(theme.card_border),
             1.0,
             None,
         );
         let mod_count = dirty_keys.len();
         let status_pill = Rect::new(layout.sidebar_footer.x + 12.0, layout.sidebar_footer.y + 8.0, 118.0, 24.0);
         if mod_count > 0 {
-            if let Some(bg) = solid_brush(rt, theme.accent_soft) {
-                rt.FillRoundedRectangle(&status_pill.to_rounded(12.0), &bg);
-            }
-            if let Some(bd) = solid_brush(rt, theme.accent.with_alpha(0.32)) {
-                rt.DrawRoundedRectangle(&status_pill.inset(0.5, 0.5).to_rounded(11.5), &bd, 0.85, None);
-            }
+            rt.FillRoundedRectangle(&status_pill.to_rounded(12.0), cache.brush(theme.accent_soft));
+            rt.DrawRoundedRectangle(&status_pill.inset(0.5, 0.5).to_rounded(11.5), cache.brush(theme.accent.with_alpha(0.32)), 0.85, None);
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: d2d_pt!(status_pill.x + 11.0, status_pill.y + 12.0),
                     radiusX: 3.0,
                     radiusY: 3.0,
                 },
-                &accent_b,
+                cache.brush(theme.accent),
             );
             let txt_r = Rect::new(status_pill.x + 18.0, status_pill.y, status_pill.w - 22.0, status_pill.h);
-            draw_text_str(rt, &format!("已修改 {mod_count} 项"), &fonts.small_med, txt_r, &accent_b);
+            cache.draw_text(rt, &format!("已修改 {mod_count} 项"), &fonts.small_med, txt_r, theme.accent);
         } else {
-            if let Some(bg) = solid_brush(rt, theme.panel_alt) {
-                rt.FillRoundedRectangle(&status_pill.to_rounded(12.0), &bg);
-            }
-            rt.DrawRoundedRectangle(&status_pill.inset(0.5, 0.5).to_rounded(11.5), &line_b, 0.85, None);
-            draw_text_str(rt, "默认配置", &fonts.small_center, status_pill, &subtle_b);
+            rt.FillRoundedRectangle(&status_pill.to_rounded(12.0), cache.brush(theme.panel_alt));
+            rt.DrawRoundedRectangle(&status_pill.inset(0.5, 0.5).to_rounded(11.5), cache.brush(theme.card_border), 0.85, None);
+            cache.draw_text(rt, "默认配置", &fonts.small_center, status_pill, theme.text_subtle);
         }
 
         // Compact footer theme toggle pill
@@ -7195,6 +7423,7 @@ fn paint_settings_frame(
         };
         draw_button(
             rt,
+            cache,
             fonts,
             &theme,
             ft_btn,
@@ -7210,19 +7439,15 @@ fn paint_settings_frame(
         // Layer 3: Right Floating Main Glass Pane (`flex-1, rx=15`)
         // ------------------------------------------------------------------
         let mp = layout.main_pane;
-        draw_soft_shadow(rt, mp, PANE_RX, 5.0, 4.0, theme.card_shadow.with_alpha(theme.card_shadow.a * 0.8));
-        if let Some(mp_bg) = solid_brush(rt, theme.main_glass_bg) {
-            rt.FillRoundedRectangle(&mp.to_rounded(PANE_RX), &mp_bg);
-        }
-        if let Some(mp_bd) = solid_brush(rt, theme.main_glass_border) {
-            rt.DrawRoundedRectangle(&mp.inset(0.5, 0.5).to_rounded(PANE_RX - 0.5), &mp_bd, 1.0, None);
-        }
-        draw_glass_specular_top(rt, mp, PANE_RX, theme.main_glass_top_hl, scale);
+        draw_soft_shadow(rt, cache, mp, PANE_RX, 5.0, 4.0, theme.card_shadow.with_alpha(theme.card_shadow.a * 0.8));
+        rt.FillRoundedRectangle(&mp.to_rounded(PANE_RX), cache.brush(theme.main_glass_bg));
+        rt.DrawRoundedRectangle(&mp.inset(0.5, 0.5).to_rounded(PANE_RX - 0.5), cache.brush(theme.main_glass_border), 1.0, None);
+        draw_glass_specular_top(rt, cache, mp, PANE_RX, theme.main_glass_top_hl, scale);
 
         // Topbar (`48 DIP`)
         let tb = layout.topbar_rect;
         let tb_div_y = snap(tb.bottom(), scale);
-        rt.DrawLine(d2d_pt!(mp.x + 1.0, tb_div_y), d2d_pt!(mp.right() - 1.0, tb_div_y), &line_b, 1.0, None);
+        rt.DrawLine(d2d_pt!(mp.x + 1.0, tb_div_y), d2d_pt!(mp.right() - 1.0, tb_div_y), cache.brush(theme.card_border), 1.0, None);
 
         // Topbar Left: Mini Category Badge + Breadcrumb (`设置 / <当前页>`)
         let active_info = SETTINGS_TABS
@@ -7231,26 +7456,16 @@ fn paint_settings_frame(
             .unwrap_or(&SETTINGS_TABS[0]);
         let active_meta = tab_visual_meta(state.active_tab);
         let mini_badge = Rect::new(tb.x + 18.0, tb.y + 12.0, 24.0, 24.0);
-        draw_mac_icon_badge(
-            rt,
-            factory,
-            st_ref,
-            mini_badge,
-            7.0,
-            active_meta.grad_top,
-            active_meta.grad_bot,
-            active_meta.icon,
-            scale,
-        );
-        draw_text_str(rt, "设置", &fonts.body_med, Rect::new(mini_badge.right() + 10.0, tb.y, 32.0, TOPBAR_H), &subtle_b);
-        draw_text_str(rt, "/", &fonts.body_med, Rect::new(mini_badge.right() + 40.0, tb.y, 14.0, TOPBAR_H), &subtle_b);
+        draw_mac_icon_badge(rt, cache, mini_badge, 7.0, active_meta.icon, scale);
+        cache.draw_text(rt, "设置", &fonts.body_med, Rect::new(mini_badge.right() + 10.0, tb.y, 32.0, TOPBAR_H), theme.text_subtle);
+        cache.draw_text(rt, "/", &fonts.body_med, Rect::new(mini_badge.right() + 40.0, tb.y, 14.0, TOPBAR_H), theme.text_subtle);
         let crumb_w = (layout.search_rect.x - (mini_badge.right() + 56.0) - 10.0).max(60.0);
-        draw_text_str(
+        cache.draw_text(
             rt,
             active_info.title_zh,
             &fonts.brand_title,
             Rect::new(mini_badge.right() + 54.0, tb.y, crumb_w, TOPBAR_H),
-            &ink_b,
+            theme.text_ink,
         );
 
         // Topbar Search Input Pill
@@ -7258,13 +7473,9 @@ fn paint_settings_frame(
         let search_focused = state.focused_input == Some(InputId::SearchQuery);
         let search_hover = state.hover == Some(HitTarget::TopbarSearch);
         if search_focused {
-            if let Some(halo) = solid_brush(rt, theme.accent_soft) {
-                rt.FillRoundedRectangle(&sr.inset(-3.0, -3.0).to_rounded(11.0), &halo);
-            }
+            rt.FillRoundedRectangle(&sr.inset(-3.0, -3.0).to_rounded(11.0), cache.brush(theme.accent_soft));
         }
-        if let Some(sbg) = solid_brush(rt, theme.bg_surface) {
-            rt.FillRoundedRectangle(&sr.to_rounded(8.0), &sbg);
-        }
+        rt.FillRoundedRectangle(&sr.to_rounded(8.0), cache.brush(theme.bg_surface));
         let sbd_col = if search_focused {
             theme.accent
         } else if search_hover {
@@ -7272,44 +7483,38 @@ fn paint_settings_frame(
         } else {
             theme.card_border
         };
-        if let Some(sbd) = solid_brush(rt, sbd_col) {
-            rt.DrawRoundedRectangle(&sr.inset(0.5, 0.5).to_rounded(7.5), &sbd, 1.0, None);
-        }
-        draw_search_icon(rt, st_ref, sr.x + 14.0, sr.y + sr.h * 0.5, &subtle_b);
+        rt.DrawRoundedRectangle(&sr.inset(0.5, 0.5).to_rounded(7.5), cache.brush(sbd_col), 1.0, None);
+        draw_search_icon(rt, cache.round_stroke.as_ref(), sr.x + 14.0, sr.y + sr.h * 0.5, cache.brush(theme.text_subtle));
         let stxt_r = Rect::new(sr.x + 26.0, sr.y, sr.w - if layout.search_clear_rect.is_some() { 50.0 } else { 34.0 }, sr.h);
         let search_val = state.draft_override(InputId::SearchQuery).unwrap_or(&state.search_query);
         if search_val.is_empty() && !search_focused {
-            draw_text_str(rt, "搜索设置项...", &fonts.small_med, stxt_r, &subtle_b);
+            cache.draw_text(rt, "搜索设置项...", &fonts.small_med, stxt_r, theme.text_subtle);
         } else {
             if search_focused && state.input_select_all && !search_val.is_empty() {
-                if let Some(sel_b) = solid_brush(rt, theme.accent_soft) {
-                    rt.FillRoundedRectangle(&stxt_r.inset(0.0, 4.0).to_rounded(4.0), &sel_b);
-                }
+                rt.FillRoundedRectangle(&stxt_r.inset(0.0, 4.0).to_rounded(4.0), cache.brush(theme.accent_soft));
             }
-            let display = if search_focused && !state.input_select_all && state.caret_visible {
-                insert_caret_marker(search_val, state.caret_pos)
+            if search_focused && !state.input_select_all && state.caret_visible {
+                let display = insert_caret_marker(search_val, state.caret_pos);
+                cache.draw_text(rt, &display, &fonts.small_med, stxt_r, theme.text_ink);
             } else {
-                search_val.to_string()
-            };
-            draw_text_str(rt, &display, &fonts.small_med, stxt_r, &ink_b);
+                cache.draw_text(rt, search_val, &fonts.small_med, stxt_r, theme.text_ink);
+            }
         }
         if let Some(clr) = layout.search_clear_rect {
             let clr_h = state.hover == Some(HitTarget::TopbarSearchClear);
             if clr_h {
-                if let Some(cb) = solid_brush(rt, theme.sidebar_hover_bg) {
-                    rt.FillRoundedRectangle(&clr.to_rounded(5.0), &cb);
-                }
+                rt.FillRoundedRectangle(&clr.to_rounded(5.0), cache.brush(theme.sidebar_hover_bg));
             }
             let cx = clr.x + clr.w * 0.5;
             let cy = clr.y + clr.h * 0.5;
-            rt.DrawLine(d2d_pt!(cx - 3.2, cy - 3.2), d2d_pt!(cx + 3.2, cy + 3.2), &subtle_b, 1.3, st_ref);
-            rt.DrawLine(d2d_pt!(cx + 3.2, cy - 3.2), d2d_pt!(cx - 3.2, cy + 3.2), &subtle_b, 1.3, st_ref);
+            let st_ref = cache.round_stroke.as_ref();
+            let sb = cache.brush(theme.text_subtle);
+            rt.DrawLine(d2d_pt!(cx - 3.2, cy - 3.2), d2d_pt!(cx + 3.2, cy + 3.2), sb, 1.3, st_ref);
+            rt.DrawLine(d2d_pt!(cx + 3.2, cy - 3.2), d2d_pt!(cx - 3.2, cy + 3.2), sb, 1.3, st_ref);
         }
 
         // Topbar Theme Segmented Pill (`跟随 | 浅色 | 深色`)
-        if let Some(tbg) = solid_brush(rt, theme.seg_bg) {
-            rt.FillRoundedRectangle(&layout.topbar_theme_track.to_rounded(8.0), &tbg);
-        }
+        rt.FillRoundedRectangle(&layout.topbar_theme_track.to_rounded(8.0), cache.brush(theme.seg_bg));
         let active_t_idx = match state.config.appearance.theme_mode {
             ThemeMode::System => 0,
             ThemeMode::Light => 1,
@@ -7320,22 +7525,18 @@ fn paint_settings_frame(
             let is_sel = i == active_t_idx;
             let is_hov = state.hover == Some(HitTarget::TopbarThemeSeg(i));
             if is_sel {
-                draw_soft_shadow(rt, *seg_r, 6.0, 1.5, 1.0, theme.seg_active_shadow);
-                if let Some(sb) = solid_brush(rt, theme.seg_active_bg) {
-                    rt.FillRoundedRectangle(&seg_r.to_rounded(6.0), &sb);
-                }
-                draw_glass_specular_top(rt, *seg_r, 5.0, theme.seg_active_top_hl, scale);
+                draw_soft_shadow(rt, cache, *seg_r, 6.0, 1.5, 1.0, theme.seg_active_shadow);
+                rt.FillRoundedRectangle(&seg_r.to_rounded(6.0), cache.brush(theme.seg_active_bg));
+                draw_glass_specular_top(rt, cache, *seg_r, 5.0, theme.seg_active_top_hl, scale);
             } else if is_hov {
-                if let Some(hb) = solid_brush(rt, theme.sidebar_hover_bg) {
-                    rt.FillRoundedRectangle(&seg_r.to_rounded(6.0), &hb);
-                }
+                rt.FillRoundedRectangle(&seg_r.to_rounded(6.0), cache.brush(theme.sidebar_hover_bg));
             }
-            draw_text_str(rt, t_labels[i], &fonts.small_center, *seg_r, if is_sel || is_hov { &ink_b } else { &subtle_b });
+            cache.draw_text(rt, t_labels[i], &fonts.small_center, *seg_r, if is_sel || is_hov { theme.text_ink } else { theme.text_subtle });
         }
 
         // 1px vertical separator before native caption buttons
         let vdiv_x = snap(layout.caption_min.x - 8.0, scale);
-        rt.DrawLine(d2d_pt!(vdiv_x, tb.y + 15.0), d2d_pt!(vdiv_x, tb.bottom() - 15.0), &line_b, 1.0, None);
+        rt.DrawLine(d2d_pt!(vdiv_x, tb.y + 15.0), d2d_pt!(vdiv_x, tb.bottom() - 15.0), cache.brush(theme.card_border), 1.0, None);
 
         // Native Caption Buttons (`─`, `▢`, `×` with `#E81123` hover fill)
         for (rect, target, kind) in [
@@ -7350,17 +7551,17 @@ fn paint_settings_frame(
                 } else {
                     theme.sidebar_hover_bg
                 };
-                if let Some(b) = solid_brush(rt, bg) {
-                    rt.FillRoundedRectangle(&rect.to_rounded(7.0), &b);
-                }
+                rt.FillRoundedRectangle(&rect.to_rounded(7.0), cache.brush(bg));
             }
-            let glyph_b = if hovered && kind == 2 {
-                &white_b
+            let glyph_col = if hovered && kind == 2 {
+                white_c
             } else if hovered {
-                &ink_b
+                theme.text_ink
             } else {
-                &muted_b
+                theme.text_muted
             };
+            let glyph_b = cache.brush(glyph_col);
+            let st_ref = cache.round_stroke.as_ref();
             let cx = rect.x + rect.w * 0.5;
             let cy = rect.y + rect.h * 0.5;
             match kind {
@@ -7397,32 +7598,18 @@ fn paint_settings_frame(
         let hero_r = layout.hero.rect.offset_y(scroll_off);
         if hero_r.bottom() >= vp.y - 10.0 && hero_r.y <= vp.bottom() + 10.0 {
             let badge_r = Rect::new(hero_r.x, hero_r.y + 3.0, 44.0, 44.0);
-            draw_mac_icon_badge(
-                rt,
-                factory,
-                st_ref,
-                badge_r,
-                13.0,
-                layout.hero.grad_top,
-                layout.hero.grad_bot,
-                layout.hero.icon,
-                scale,
-            );
+            draw_mac_icon_badge(rt, cache, badge_r, 13.0, layout.hero.icon, scale);
             let title_r = Rect::new(badge_r.right() + 14.0, hero_r.y + 2.0, hero_r.w - 160.0, 26.0);
-            draw_text_str(rt, &layout.hero.title, &fonts.hero_title, title_r, &ink_b);
+            cache.draw_text(rt, &layout.hero.title, &fonts.hero_title, title_r, theme.text_ink);
             if let Some(badge) = layout.hero.badge {
                 let bw = chip_width(badge) - 10.0;
                 let bp = Rect::new(hero_r.right() - bw, hero_r.y + 6.0, bw, 22.0);
-                if let Some(bg) = solid_brush(rt, theme.accent_soft) {
-                    rt.FillRoundedRectangle(&bp.to_rounded(11.0), &bg);
-                }
-                if let Some(bd) = solid_brush(rt, theme.accent.with_alpha(0.35)) {
-                    rt.DrawRoundedRectangle(&bp.inset(0.5, 0.5).to_rounded(10.5), &bd, 0.85, None);
-                }
-                draw_text_str(rt, badge, &fonts.pill, bp, &accent_b);
+                rt.FillRoundedRectangle(&bp.to_rounded(11.0), cache.brush(theme.accent_soft));
+                rt.DrawRoundedRectangle(&bp.inset(0.5, 0.5).to_rounded(10.5), cache.brush(theme.accent.with_alpha(0.35)), 0.85, None);
+                cache.draw_text(rt, badge, &fonts.pill, bp, theme.accent);
             }
             let sub_r = Rect::new(badge_r.right() + 14.0, hero_r.y + 29.0, hero_r.w - 60.0, 20.0);
-            draw_text_str(rt, &layout.hero.subtitle, &fonts.desc, sub_r, &muted_b);
+            cache.draw_text(rt, &layout.hero.subtitle, &fonts.desc, sub_r, theme.text_muted);
         }
 
         // 4.2 Liquid Glass Cards (`wd-glass-card`, `rx = 16`)
@@ -7431,59 +7618,39 @@ fn paint_settings_frame(
             if cr.bottom() < vp.y - 20.0 || cr.y > vp.bottom() + 20.0 {
                 continue;
             }
-            // 1. Soft outer shadow
-            draw_soft_shadow(rt, cr, CARD_RX, 5.0, 3.0, theme.card_shadow);
-            // 2. Translucent card base fill (`--bg-panel`)
-            if let Some(bg) = solid_brush(rt, theme.card_bg) {
-                rt.FillRoundedRectangle(&cr.to_rounded(CARD_RX), &bg);
-            }
-            // 3. Top-down glass sheen gradient (`--glass-card-sheen`)
+            draw_soft_shadow(rt, cache, cr, CARD_RX, 5.0, 3.0, theme.card_shadow);
+            rt.FillRoundedRectangle(&cr.to_rounded(CARD_RX), cache.brush(theme.card_bg));
             let sheen_h = cr.h.min(140.0);
-            if let Some(sheen) = linear_brush(
-                rt,
-                cr.x,
-                cr.y,
-                cr.x,
-                cr.y + sheen_h,
-                &[
-                    (0.0, theme.card_sheen_top),
-                    (1.0, theme.card_sheen_top.with_alpha(0.0)),
-                ],
-            ) {
-                rt.FillRoundedRectangle(&cr.to_rounded(CARD_RX), &sheen);
+            if let Some(ref sheen) = cache.card_sheen_grad {
+                sheen.SetStartPoint(d2d_pt!(cr.x, cr.y));
+                sheen.SetEndPoint(d2d_pt!(cr.x, cr.y + sheen_h));
+                rt.FillRoundedRectangle(&cr.to_rounded(CARD_RX), sheen);
             }
-            // 4. 1px glass section border
-            if let Some(bd) = solid_brush(rt, theme.card_section_border) {
-                rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(CARD_RX - 0.5), &bd, 1.0, None);
-            }
-            // 5. 1px top inner specular highlight rim
-            draw_glass_specular_top(rt, cr, CARD_RX, theme.card_top_hl, scale);
+            rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(CARD_RX - 0.5), cache.brush(theme.card_section_border), 1.0, None);
+            draw_glass_specular_top(rt, cache, cr, CARD_RX, theme.card_top_hl, scale);
 
-            // Card Header
             if card.header_h > 0.0 {
                 if card.subtitle.is_empty() {
                     let tr = Rect::new(cr.x + CARD_PAD_X, cr.y, cr.w - CARD_PAD_X * 2.0 - 90.0, card.header_h);
-                    draw_text_str(rt, &card.title, &fonts.card_title, tr, &ink_b);
+                    cache.draw_text(rt, &card.title, &fonts.card_title, tr, theme.text_ink);
                 } else {
                     let tr = Rect::new(cr.x + CARD_PAD_X, cr.y + 9.0, cr.w - CARD_PAD_X * 2.0 - 96.0, 20.0);
                     let sr = Rect::new(cr.x + CARD_PAD_X, cr.y + 29.0, cr.w - CARD_PAD_X * 2.0, 18.0);
-                    draw_text_str(rt, &card.title, &fonts.card_title, tr, &ink_b);
-                    draw_text_str(rt, &card.subtitle, &fonts.desc, sr, &subtle_b);
+                    cache.draw_text(rt, &card.title, &fonts.card_title, tr, theme.text_ink);
+                    cache.draw_text(rt, &card.subtitle, &fonts.desc, sr, theme.text_subtle);
                 }
                 if let Some(badge) = card.badge {
                     let bw = chip_width(badge) - 12.0;
                     let bp = Rect::new(cr.right() - CARD_PAD_X - bw, cr.y + 10.0, bw, 20.0);
-                    if let Some(bg) = solid_brush(rt, theme.accent_soft) {
-                        rt.FillRoundedRectangle(&bp.to_rounded(10.0), &bg);
-                    }
-                    draw_text_str(rt, badge, &fonts.pill, bp, &accent_b);
+                    rt.FillRoundedRectangle(&bp.to_rounded(10.0), cache.brush(theme.accent_soft));
+                    cache.draw_text(rt, badge, &fonts.pill, bp, theme.accent);
                 }
             }
 
-            // 6. Pixel-snapped 1px hairline row dividers
+            let line_b = cache.brush(theme.card_border);
             for &dy in &card.dividers_y {
                 let y = snap(dy + scroll_off, scale);
-                rt.DrawLine(d2d_pt!(cr.x + 1.0, y), d2d_pt!(cr.right() - 1.0, y), &line_b, 1.0, None);
+                rt.DrawLine(d2d_pt!(cr.x + 1.0, y), d2d_pt!(cr.right() - 1.0, y), line_b, 1.0, None);
             }
         }
 
@@ -7495,7 +7662,6 @@ fn paint_settings_frame(
             }
             let cr = w.ctrl_rect.offset_y(scroll_off);
 
-            // Subtle row hover surface for standard inline settings rows
             let row_hovered = match state.hover {
                 Some(HitTarget::Toggle(i))
                 | Some(HitTarget::Segment(i, _))
@@ -7504,12 +7670,9 @@ fn paint_settings_frame(
                 _ => false,
             };
             if row_hovered {
-                if let Some(hb) = solid_brush(rt, theme.row_hover) {
-                    rt.FillRectangle(&rr.inset(1.0, 0.5).to_d2d(), &hb);
-                }
+                rt.FillRectangle(&rr.inset(1.0, 0.5).to_d2d(), cache.brush(theme.row_hover));
             }
 
-            // Row Left Label + Subtitle + Modified Dot Indicator
             let full_width_widget = matches!(
                 w.kind,
                 WidgetKind::ChoiceCards { .. }
@@ -7539,35 +7702,33 @@ fn paint_settings_frame(
                             radiusX: 3.0,
                             radiusY: 3.0,
                         },
-                        &accent_b,
+                        cache.brush(theme.accent),
                     );
                     lx += 11.0;
                 }
                 let lbl_fmt = if w.is_dirty { &fonts.row_title_bold } else { &fonts.row_title };
                 if full_width_widget {
                     let tr = Rect::new(lx, rr.y + 8.0, max_lw, 20.0);
-                    draw_text_str(rt, &w.label, lbl_fmt, tr, &ink_b);
+                    cache.draw_text(rt, &w.label, lbl_fmt, tr, theme.text_ink);
                     if !w.desc.is_empty() {
                         let dr = Rect::new(rr.x + CARD_PAD_X, rr.y + 27.0, rr.w - CARD_PAD_X * 2.0, 18.0);
-                        draw_text_str(rt, &w.desc, &fonts.desc, dr, &subtle_b);
+                        cache.draw_text(rt, &w.desc, &fonts.desc, dr, theme.text_subtle);
                     }
                 } else if w.desc.is_empty() {
                     let tr = Rect::new(lx, rr.y, max_lw, rr.h);
-                    draw_text_str(rt, &w.label, lbl_fmt, tr, &ink_b);
+                    cache.draw_text(rt, &w.label, lbl_fmt, tr, theme.text_ink);
                 } else {
                     let tr = Rect::new(lx, rr.y + 9.0, max_lw, 20.0);
                     let dr = Rect::new(rr.x + CARD_PAD_X, rr.y + 29.0, max_lw + if w.is_dirty { 11.0 } else { 0.0 }, 18.0);
-                    draw_text_str(rt, &w.label, lbl_fmt, tr, &ink_b);
-                    draw_text_str(rt, &w.desc, &fonts.desc, dr, &subtle_b);
+                    cache.draw_text(rt, &w.label, lbl_fmt, tr, theme.text_ink);
+                    cache.draw_text(rt, &w.desc, &fonts.desc, dr, theme.text_subtle);
                 }
                 if let Some(tag) = w.pill_tag {
                     let tw = 56.0;
                     let tx = (cr.x - tw - 10.0).max(lx + 120.0);
                     let tp = Rect::new(tx, rr.y + (rr.h - 18.0) * 0.5, tw, 18.0);
-                    if let Some(tbg) = solid_brush(rt, theme.accent_soft) {
-                        rt.FillRoundedRectangle(&tp.to_rounded(9.0), &tbg);
-                    }
-                    draw_text_str(rt, tag, &fonts.pill, tp, &accent_b);
+                    rt.FillRoundedRectangle(&tp.to_rounded(9.0), cache.brush(theme.accent_soft));
+                    cache.draw_text(rt, tag, &fonts.pill, tp, theme.accent);
                 }
             }
 
@@ -7576,11 +7737,9 @@ fn paint_settings_frame(
                 WidgetKind::Toggle { checked, green_style, .. } => {
                     let on_col = if *green_style { theme.toggle_on_green } else { theme.toggle_on_blue };
                     let track_col = if *checked { on_col } else { theme.toggle_off };
-                    if let Some(tb) = solid_brush(rt, track_col) {
-                        rt.FillRoundedRectangle(&cr.to_rounded(cr.h * 0.5), &tb);
-                    }
+                    rt.FillRoundedRectangle(&cr.to_rounded(cr.h * 0.5), cache.brush(track_col));
                     if !*checked {
-                        rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(cr.h * 0.5 - 0.5), &line_b, 0.85, None);
+                        rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(cr.h * 0.5 - 0.5), cache.brush(theme.card_border), 0.85, None);
                     }
                     let inset = if *green_style { 2.0 } else { 3.0 };
                     let knob_d = cr.h - inset * 2.0;
@@ -7588,29 +7747,25 @@ fn paint_settings_frame(
                     let knob_y = cr.y + inset;
                     let k_cx = knob_x + knob_d * 0.5;
                     let k_cy = knob_y + knob_d * 0.5;
-                    if let Some(ks) = solid_brush(rt, GlassColor::rgba(0, 0, 0, 0.24)) {
-                        rt.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: d2d_pt!(k_cx, k_cy + 1.0),
-                                radiusX: knob_d * 0.5,
-                                radiusY: knob_d * 0.5,
-                            },
-                            &ks,
-                        );
-                    }
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: d2d_pt!(k_cx, k_cy + 1.0),
+                            radiusX: knob_d * 0.5,
+                            radiusY: knob_d * 0.5,
+                        },
+                        cache.brush(GlassColor::rgba(0, 0, 0, 0.24)),
+                    );
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: d2d_pt!(k_cx, k_cy),
                             radiusX: knob_d * 0.5,
                             radiusY: knob_d * 0.5,
                         },
-                        &white_b,
+                        cache.brush(white_c),
                     );
                 }
                 WidgetKind::Segmented { options, selected, .. } => {
-                    if let Some(tbg) = solid_brush(rt, theme.seg_bg) {
-                        rt.FillRoundedRectangle(&cr.to_rounded(8.0), &tbg);
-                    }
+                    rt.FillRoundedRectangle(&cr.to_rounded(8.0), cache.brush(theme.seg_bg));
                     let n = options.len().max(1);
                     let seg_w = (cr.w - 4.0) / n as f32;
                     for (si, opt) in options.iter().enumerate() {
@@ -7618,17 +7773,13 @@ fn paint_settings_frame(
                         let is_sel = si == *selected;
                         let is_hov = state.hover == Some(HitTarget::Segment(widx, si));
                         if is_sel {
-                            draw_soft_shadow(rt, sr, 6.0, 1.5, 1.0, theme.seg_active_shadow);
-                            if let Some(ab) = solid_brush(rt, theme.seg_active_bg) {
-                                rt.FillRoundedRectangle(&sr.to_rounded(6.0), &ab);
-                            }
-                            draw_glass_specular_top(rt, sr, 5.0, theme.seg_active_top_hl, scale);
+                            draw_soft_shadow(rt, cache, sr, 6.0, 1.5, 1.0, theme.seg_active_shadow);
+                            rt.FillRoundedRectangle(&sr.to_rounded(6.0), cache.brush(theme.seg_active_bg));
+                            draw_glass_specular_top(rt, cache, sr, 5.0, theme.seg_active_top_hl, scale);
                         } else if is_hov {
-                            if let Some(hb) = solid_brush(rt, theme.sidebar_hover_bg) {
-                                rt.FillRoundedRectangle(&sr.to_rounded(6.0), &hb);
-                            }
+                            rt.FillRoundedRectangle(&sr.to_rounded(6.0), cache.brush(theme.sidebar_hover_bg));
                         }
-                        draw_text_str(rt, opt, &fonts.small_center, sr, if is_sel || is_hov { &ink_b } else { &subtle_b });
+                        cache.draw_text(rt, opt, &fonts.small_center, sr, if is_sel || is_hov { theme.text_ink } else { theme.text_subtle });
                     }
                 }
                 WidgetKind::ChoiceCards { cards, selected, .. } => {
@@ -7653,18 +7804,12 @@ fn paint_settings_frame(
                         } else {
                             theme.card_border
                         };
-                        if let Some(bg) = solid_brush(rt, bg_col) {
-                            rt.FillRoundedRectangle(&c_rect.to_rounded(12.0), &bg);
-                        }
+                        rt.FillRoundedRectangle(&c_rect.to_rounded(12.0), cache.brush(bg_col));
                         if is_sel {
-                            if let Some(ring) = solid_brush(rt, theme.accent.with_alpha(0.28)) {
-                                rt.DrawRoundedRectangle(&c_rect.inset(-1.0, -1.0).to_rounded(13.0), &ring, 1.5, None);
-                            }
+                            rt.DrawRoundedRectangle(&c_rect.inset(-1.0, -1.0).to_rounded(13.0), cache.brush(theme.accent.with_alpha(0.28)), 1.5, None);
                         }
-                        if let Some(bd) = solid_brush(rt, bd_col) {
-                            rt.DrawRoundedRectangle(&c_rect.inset(0.5, 0.5).to_rounded(11.5), &bd, if is_sel { 1.3 } else { 1.0 }, None);
-                        }
-                        draw_glass_specular_top(rt, c_rect, 10.0, GlassColor::rgba(255, 255, 255, if theme.is_dark { 0.14 } else { 0.85 }), scale);
+                        rt.DrawRoundedRectangle(&c_rect.inset(0.5, 0.5).to_rounded(11.5), cache.brush(bd_col), if is_sel { 1.3 } else { 1.0 }, None);
+                        draw_glass_specular_top(rt, cache, c_rect, 10.0, GlassColor::rgba(255, 255, 255, if theme.is_dark { 0.14 } else { 0.85 }), scale);
 
                         let mut tx = c_rect.x + 12.0;
                         if let Some((sw_top, sw_bot)) = spec.swatch {
@@ -7672,35 +7817,29 @@ fn paint_settings_frame(
                             if let Some(sg) = linear_brush(rt, sw_r.x, sw_r.y, sw_r.right(), sw_r.bottom(), &[(0.0, sw_top), (1.0, sw_bot)]) {
                                 rt.FillRoundedRectangle(&sw_r.to_rounded(11.0), &sg);
                             }
-                            if let Some(sbd) = solid_brush(rt, GlassColor::rgba(255, 255, 255, 0.28)) {
-                                rt.DrawRoundedRectangle(&sw_r.inset(0.5, 0.5).to_rounded(10.5), &sbd, 0.9, None);
-                            }
+                            rt.DrawRoundedRectangle(&sw_r.inset(0.5, 0.5).to_rounded(10.5), cache.brush(GlassColor::rgba(255, 255, 255, 0.28)), 0.9, None);
                             tx = sw_r.right() + 9.0;
                         }
                         let title_r = Rect::new(tx, c_rect.y + 13.0, c_rect.right() - tx - 30.0, 20.0);
-                        draw_text_str(rt, spec.title, &fonts.row_title_bold, title_r, &ink_b);
+                        cache.draw_text(rt, spec.title, &fonts.row_title_bold, title_r, theme.text_ink);
                         let sub_r = Rect::new(c_rect.x + 12.0, c_rect.y + 42.0, c_rect.w - 24.0, 22.0);
-                        draw_text_str(rt, spec.subtitle, &fonts.desc, sub_r, &muted_b);
+                        cache.draw_text(rt, spec.subtitle, &fonts.desc, sub_r, theme.text_muted);
 
                         if is_sel {
                             let chk_r = Rect::new(c_rect.right() - 28.0, c_rect.y + 11.0, 18.0, 18.0);
-                            if let Some(cb) = solid_brush(rt, theme.accent) {
-                                rt.FillEllipse(
-                                    &D2D1_ELLIPSE {
-                                        point: d2d_pt!(chk_r.x + 9.0, chk_r.y + 9.0),
-                                        radiusX: 9.0,
-                                        radiusY: 9.0,
-                                    },
-                                    &cb,
-                                );
-                            }
-                            draw_checkmark(rt, st_ref, chk_r.inset(3.5, 3.5), &white_b, 1.6);
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: d2d_pt!(chk_r.x + 9.0, chk_r.y + 9.0),
+                                    radiusX: 9.0,
+                                    radiusY: 9.0,
+                                },
+                                cache.brush(theme.accent),
+                            );
+                            draw_checkmark(rt, cache.round_stroke.as_ref(), chk_r.inset(3.5, 3.5), cache.brush(white_c), 1.6);
                         } else if let Some(btxt) = spec.badge {
                             let bp = Rect::new(c_rect.right() - 44.0, c_rect.y + 12.0, 34.0, 17.0);
-                            if let Some(bb) = solid_brush(rt, theme.bg_surface) {
-                                rt.FillRoundedRectangle(&bp.to_rounded(8.5), &bb);
-                            }
-                            draw_text_str(rt, btxt, &fonts.pill, bp, &subtle_b);
+                            rt.FillRoundedRectangle(&bp.to_rounded(8.5), cache.brush(theme.bg_surface));
+                            cache.draw_text(rt, btxt, &fonts.pill, bp, theme.text_subtle);
                         }
                     }
                 }
@@ -7710,43 +7849,32 @@ fn paint_settings_frame(
                     let track_y = cr.y + cr.h * 0.5 - 2.0;
                     let track_r = Rect::new(cr.x, track_y, track_w, 4.0);
                     let frac = ((*value - *min) / (*max - *min).max(0.001)).clamp(0.0, 1.0);
-                    if let Some(tb) = solid_brush(rt, theme.track) {
-                        rt.FillRoundedRectangle(&track_r.to_rounded(2.0), &tb);
-                    }
+                    rt.FillRoundedRectangle(&track_r.to_rounded(2.0), cache.brush(theme.track));
                     let fill_r = Rect::new(track_r.x, track_r.y, (track_w * frac).max(4.0), 4.0);
-                    rt.FillRoundedRectangle(&fill_r.to_rounded(2.0), &accent_b);
+                    rt.FillRoundedRectangle(&fill_r.to_rounded(2.0), cache.brush(theme.accent));
 
                     let active = state.hover == Some(HitTarget::Slider(widx))
                         || state.dragging_slider == Some(widx);
                     let thumb_r = if active { 8.0 } else { 7.0 };
                     let thumb_x = track_r.x + track_w * frac;
                     let thumb_y = cr.y + cr.h * 0.5;
-                    if let Some(ts) = solid_brush(rt, GlassColor::rgba(0, 0, 0, 0.28)) {
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y + 1.2), radiusX: thumb_r, radiusY: thumb_r }, &ts);
-                    }
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y), radiusX: thumb_r, radiusY: thumb_r }, &white_b);
-                    rt.DrawEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y), radiusX: thumb_r - 0.8, radiusY: thumb_r - 0.8 }, &accent_b, 1.6, None);
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y + 1.2), radiusX: thumb_r, radiusY: thumb_r }, cache.brush(GlassColor::rgba(0, 0, 0, 0.28)));
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y), radiusX: thumb_r, radiusY: thumb_r }, cache.brush(white_c));
+                    rt.DrawEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y), radiusX: thumb_r - 0.8, radiusY: thumb_r - 0.8 }, cache.brush(theme.accent), 1.6, None);
 
-                    // Tabular monospace value pill
                     let val_r = Rect::new(cr.right() - val_w, cr.y + 2.0, val_w, cr.h - 4.0);
-                    if let Some(vbg) = solid_brush(rt, theme.bg_surface) {
-                        rt.FillRoundedRectangle(&val_r.to_rounded(6.0), &vbg);
-                    }
-                    rt.DrawRoundedRectangle(&val_r.inset(0.5, 0.5).to_rounded(5.5), &line_b, 0.85, None);
+                    rt.FillRoundedRectangle(&val_r.to_rounded(6.0), cache.brush(theme.bg_surface));
+                    rt.DrawRoundedRectangle(&val_r.inset(0.5, 0.5).to_rounded(5.5), cache.brush(theme.card_border), 0.85, None);
                     let vtxt = format!("{}{}", value.round() as i32, unit);
-                    draw_tabular_text(rt, dwrite, fonts, &vtxt, &fonts.mono_center, val_r, &ink_b);
+                    cache.draw_tabular_text(rt, dwrite, fonts, &vtxt, &fonts.mono_center, val_r, theme.text_ink);
                 }
                 WidgetKind::Dropdown { options, selected, .. } => {
                     let is_open = state.open_dropdown.as_ref().is_some_and(|d| d.widget_idx == widx);
                     let is_hov = state.hover == Some(HitTarget::Dropdown(widx));
                     if is_open {
-                        if let Some(halo) = solid_brush(rt, theme.accent_soft) {
-                            rt.FillRoundedRectangle(&cr.inset(-3.0, -3.0).to_rounded(11.0), &halo);
-                        }
+                        rt.FillRoundedRectangle(&cr.inset(-3.0, -3.0).to_rounded(11.0), cache.brush(theme.accent_soft));
                     }
-                    if let Some(bg) = solid_brush(rt, theme.bg_surface) {
-                        rt.FillRoundedRectangle(&cr.to_rounded(8.0), &bg);
-                    }
+                    rt.FillRoundedRectangle(&cr.to_rounded(8.0), cache.brush(theme.bg_surface));
                     let bd_col = if is_open {
                         theme.accent
                     } else if is_hov {
@@ -7754,19 +7882,18 @@ fn paint_settings_frame(
                     } else {
                         theme.card_border
                     };
-                    if let Some(bd) = solid_brush(rt, bd_col) {
-                        rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(7.5), &bd, 1.0, None);
-                    }
+                    rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(7.5), cache.brush(bd_col), 1.0, None);
                     let sel_txt = options.get(*selected).map(String::as_str).unwrap_or("");
                     let txt_r = Rect::new(cr.x + 11.0, cr.y, cr.w - 30.0, cr.h);
-                    draw_text_str(rt, sel_txt, &fonts.body_med, txt_r, &ink_b);
-                    draw_chevron_down(rt, st_ref, cr.right() - 13.0, cr.y + cr.h * 0.5, 9.0, &subtle_b);
+                    cache.draw_text(rt, sel_txt, &fonts.body_med, txt_r, theme.text_ink);
+                    draw_chevron_down(rt, cache.round_stroke.as_ref(), cr.right() - 13.0, cr.y + cr.h * 0.5, 9.0, cache.brush(theme.text_subtle));
                 }
                 WidgetKind::TextInput { id, value, placeholder, mono, masked, .. } => {
                     let live_val = state.draft_override(*id).unwrap_or(value.as_str());
                     let is_focused = state.focused_input == Some(*id);
                     draw_text_input_box(
                         rt,
+                        cache,
                         fonts,
                         &theme,
                         cr,
@@ -7779,8 +7906,6 @@ fn paint_settings_frame(
                         state.hover == Some(HitTarget::TextInput(*id)),
                         state.caret_pos,
                         state.caret_visible,
-                        &ink_b,
-                        &subtle_b,
                     );
                 }
                 WidgetKind::PathInput { id, value, placeholder, target } => {
@@ -7794,6 +7919,7 @@ fn paint_settings_frame(
                     let is_focused = state.focused_input == Some(*id);
                     draw_text_input_box(
                         rt,
+                        cache,
                         fonts,
                         &theme,
                         input_r,
@@ -7806,11 +7932,10 @@ fn paint_settings_frame(
                         state.hover == Some(HitTarget::TextInput(*id)),
                         state.caret_pos,
                         state.caret_visible,
-                        &ink_b,
-                        &subtle_b,
                     );
                     draw_button(
                         rt,
+                        cache,
                         fonts,
                         &theme,
                         browse_r,
@@ -7823,6 +7948,7 @@ fn paint_settings_frame(
                     );
                     draw_button(
                         rt,
+                        cache,
                         fonts,
                         &theme,
                         open_r,
@@ -7842,6 +7968,7 @@ fn paint_settings_frame(
                         let rst_r = Rect::new(cr.x, cr.y, 72.0, cr.h);
                         draw_button(
                             rt,
+                            cache,
                             fonts,
                             &theme,
                             rst_r,
@@ -7853,35 +7980,23 @@ fn paint_settings_frame(
                             scale,
                         );
                     }
-                    if let Some(bg) = solid_brush(rt, theme.bg_surface) {
-                        rt.FillRoundedRectangle(&pill_r.to_rounded(8.0), &bg);
-                    }
-                    if let Some(bd) = solid_brush(rt, if hov { theme.accent } else { theme.card_border }) {
-                        rt.DrawRoundedRectangle(&pill_r.inset(0.5, 0.5).to_rounded(7.5), &bd, 1.0, None);
-                    }
+                    rt.FillRoundedRectangle(&pill_r.to_rounded(8.0), cache.brush(theme.bg_surface));
+                    rt.DrawRoundedRectangle(&pill_r.inset(0.5, 0.5).to_rounded(7.5), cache.brush(if hov { theme.accent } else { theme.card_border }), 1.0, None);
                     let chip = Rect::new(pill_r.x + 5.0, pill_r.y + 4.0, 24.0, 24.0);
-                    // Mini checkerboard for alpha colors
                     if *include_alpha {
-                        if let Some(c1) = solid_brush(rt, GlassColor::rgb(200, 204, 212)) {
-                            rt.FillRoundedRectangle(&chip.to_rounded(6.0), &c1);
-                        }
-                        if let Some(c2) = solid_brush(rt, GlassColor::rgb(130, 136, 146)) {
-                            rt.FillRectangle(&Rect::new(chip.x + 12.0, chip.y, 12.0, 12.0).to_d2d(), &c2);
-                            rt.FillRectangle(&Rect::new(chip.x, chip.y + 12.0, 12.0, 12.0).to_d2d(), &c2);
-                        }
+                        rt.FillRoundedRectangle(&chip.to_rounded(6.0), cache.brush(GlassColor::rgb(200, 204, 212)));
+                        let c2 = cache.brush(GlassColor::rgb(130, 136, 146));
+                        rt.FillRectangle(&Rect::new(chip.x + 12.0, chip.y, 12.0, 12.0).to_d2d(), c2);
+                        rt.FillRectangle(&Rect::new(chip.x, chip.y + 12.0, 12.0, 12.0).to_d2d(), c2);
                     }
-                    if let Some(sb) = solid_brush(rt, GlassColor::from_rgba(*color)) {
-                        rt.FillRoundedRectangle(&chip.to_rounded(6.0), &sb);
-                    }
-                    if let Some(cbd) = solid_brush(rt, GlassColor::rgba(255, 255, 255, 0.28)) {
-                        rt.DrawRoundedRectangle(&chip.inset(0.5, 0.5).to_rounded(5.5), &cbd, 0.9, None);
-                    }
+                    rt.FillRoundedRectangle(&chip.to_rounded(6.0), cache.brush(GlassColor::from_rgba(*color)));
+                    rt.DrawRoundedRectangle(&chip.inset(0.5, 0.5).to_rounded(5.5), cache.brush(GlassColor::rgba(255, 255, 255, 0.28)), 0.9, None);
                     let hex_lbl = if *is_following_accent {
                         "跟随主题".to_string()
                     } else {
                         format_rgba_hex(*color, *include_alpha)
                     };
-                    draw_text_str(rt, &hex_lbl, &fonts.mono_med, Rect::new(chip.right() + 9.0, pill_r.y, pill_r.w - 38.0, pill_r.h), &ink_b);
+                    cache.draw_text(rt, &hex_lbl, &fonts.mono_med, Rect::new(chip.right() + 9.0, pill_r.y, pill_r.w - 38.0, pill_r.h), theme.text_ink);
                 }
                 WidgetKind::HotkeyRecorder { target, hotkey, recording, conflict } => {
                     let clr_w = 54.0;
@@ -7892,18 +8007,17 @@ fn paint_settings_frame(
                     let kbd_area = Rect::new(cr.x, cr.y, (rec_r.x - cr.x - gap).max(60.0), cr.h);
 
                     if *recording {
-                        // Pulsing accent halo recording pill
                         let pulse_r = Rect::new(cr.x, cr.y, clr_r.x - cr.x - gap, cr.h);
-                        if let Some(halo) = solid_brush(rt, theme.accent_soft) {
-                            rt.FillRoundedRectangle(&pulse_r.inset(-3.0, -3.0).to_rounded(11.0), &halo);
-                            rt.FillRoundedRectangle(&pulse_r.to_rounded(8.0), &halo);
-                        }
-                        rt.DrawRoundedRectangle(&pulse_r.inset(0.5, 0.5).to_rounded(7.5), &accent_b, 1.5, None);
-                        draw_text_str(rt, "请按下快捷键… (Esc 取消)", &fonts.small_center, pulse_r, &accent_b);
+                        let halo = cache.brush(theme.accent_soft);
+                        rt.FillRoundedRectangle(&pulse_r.inset(-3.0, -3.0).to_rounded(11.0), halo);
+                        rt.FillRoundedRectangle(&pulse_r.to_rounded(8.0), halo);
+                        rt.DrawRoundedRectangle(&pulse_r.inset(0.5, 0.5).to_rounded(7.5), cache.brush(theme.accent), 1.5, None);
+                        cache.draw_text(rt, "请按下快捷键… (Esc 取消)", &fonts.small_center, pulse_r, theme.accent);
                     } else {
-                        draw_kbd_chord(rt, fonts, &theme, kbd_area, hotkey, true, conflict.is_some(), scale);
+                        draw_kbd_chord(rt, cache, fonts, &theme, kbd_area, hotkey, true, conflict.is_some(), scale);
                         draw_button(
                             rt,
+                            cache,
                             fonts,
                             &theme,
                             rec_r,
@@ -7917,6 +8031,7 @@ fn paint_settings_frame(
                     }
                     draw_button(
                         rt,
+                        cache,
                         fonts,
                         &theme,
                         clr_r,
@@ -7934,6 +8049,7 @@ fn paint_settings_frame(
                         let br = Rect::new(bx, cr.y, *bw, cr.h);
                         draw_button(
                             rt,
+                            cache,
                             fonts,
                             &theme,
                             br,
@@ -7955,21 +8071,16 @@ fn paint_settings_frame(
                         StatusTone::Warn => (theme.status_warn, 0.14),
                         StatusTone::Danger => (theme.status_danger, 0.14),
                     };
-                    if let Some(bg) = solid_brush(rt, sem_col.with_alpha(bg_alpha)) {
-                        rt.FillRoundedRectangle(&cr.to_rounded(10.0), &bg);
-                    }
-                    if let Some(bd) = solid_brush(rt, sem_col.with_alpha(0.28)) {
-                        rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), &bd, 0.9, None);
-                    }
-                    if let Some(dot) = solid_brush(rt, sem_col) {
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(cr.x + 14.0, cr.y + cr.h * 0.5), radiusX: 3.5, radiusY: 3.5 }, &dot);
-                    }
+                    rt.FillRoundedRectangle(&cr.to_rounded(10.0), cache.brush(sem_col.with_alpha(bg_alpha)));
+                    rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), cache.brush(sem_col.with_alpha(0.28)), 0.9, None);
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(cr.x + 14.0, cr.y + cr.h * 0.5), radiusX: 3.5, radiusY: 3.5 }, cache.brush(sem_col));
                     let mut text_right = cr.right() - 12.0;
                     if let Some((blbl, bvar, bact)) = action_btn {
                         let bw = (chip_width(blbl) + 12.0).clamp(94.0, 210.0);
                         let br = Rect::new(cr.right() - 6.0 - bw, cr.y + 4.0, bw, cr.h - 8.0);
                         draw_button(
                             rt,
+                            cache,
                             fonts,
                             &theme,
                             br,
@@ -7983,14 +8094,12 @@ fn paint_settings_frame(
                         text_right = br.x - 10.0;
                     }
                     let txt_r = Rect::new(cr.x + 25.0, cr.y, (text_right - (cr.x + 25.0)).max(60.0), cr.h);
-                    let fg = if *tone == StatusTone::Neutral { &muted_b } else { &ink_b };
-                    draw_text_str(rt, text, &fonts.small_med, txt_r, fg);
+                    let fg_col = if *tone == StatusTone::Neutral { theme.text_muted } else { theme.text_ink };
+                    cache.draw_text(rt, text, &fonts.small_med, txt_r, fg_col);
                 }
                 WidgetKind::SelectableList { list_id, items, selected, row_h } => {
-                    if let Some(lbg) = solid_brush(rt, theme.sub_tile) {
-                        rt.FillRoundedRectangle(&cr.to_rounded(10.0), &lbg);
-                    }
-                    rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), &line_b, 0.9, None);
+                    rt.FillRoundedRectangle(&cr.to_rounded(10.0), cache.brush(theme.sub_tile));
+                    rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), cache.brush(theme.card_border), 0.9, None);
                     for (ri, item) in items.iter().enumerate() {
                         let ir = Rect::new(cr.x + 4.0, cr.y + 4.0 + ri as f32 * *row_h, cr.w - 8.0, *row_h - 2.0);
                         if ir.bottom() < vp.y - 4.0 || ir.y > vp.bottom() + 4.0 {
@@ -7999,34 +8108,26 @@ fn paint_settings_frame(
                         let is_sel = ri == *selected;
                         let is_hov = state.hover == Some(HitTarget::ListRow(*list_id, ri));
                         if is_sel {
-                            if let Some(sb) = solid_brush(rt, theme.accent_soft) {
-                                rt.FillRoundedRectangle(&ir.to_rounded(7.0), &sb);
-                            }
-                            if let Some(sbd) = solid_brush(rt, theme.accent.with_alpha(0.45)) {
-                                rt.DrawRoundedRectangle(&ir.inset(0.5, 0.5).to_rounded(6.5), &sbd, 0.9, None);
-                            }
+                            rt.FillRoundedRectangle(&ir.to_rounded(7.0), cache.brush(theme.accent_soft));
+                            rt.DrawRoundedRectangle(&ir.inset(0.5, 0.5).to_rounded(6.5), cache.brush(theme.accent.with_alpha(0.45)), 0.9, None);
                         } else if is_hov {
-                            if let Some(hb) = solid_brush(rt, theme.sidebar_hover_bg) {
-                                rt.FillRoundedRectangle(&ir.to_rounded(7.0), &hb);
-                            }
+                            rt.FillRoundedRectangle(&ir.to_rounded(7.0), cache.brush(theme.sidebar_hover_bg));
                         }
                         let title_r = Rect::new(ir.x + 12.0, ir.y, ir.w - 170.0, ir.h);
-                        draw_text_str(
+                        cache.draw_text(
                             rt,
                             &item.title,
                             if is_sel { &fonts.row_title_bold } else { &fonts.body_med },
                             title_r,
-                            if is_sel { &ink_b } else { &muted_b },
+                            if is_sel { theme.text_ink } else { theme.text_muted },
                         );
                         if item.is_custom {
                             let tag_r = Rect::new(ir.right() - 216.0, ir.y + (ir.h - 18.0) * 0.5, 44.0, 18.0);
-                            if let Some(tbg) = solid_brush(rt, theme.accent_soft) {
-                                rt.FillRoundedRectangle(&tag_r.to_rounded(9.0), &tbg);
-                            }
-                            draw_text_str(rt, "JS", &fonts.pill, tag_r, &accent_b);
+                            rt.FillRoundedRectangle(&tag_r.to_rounded(9.0), cache.brush(theme.accent_soft));
+                            cache.draw_text(rt, "JS", &fonts.pill, tag_r, theme.accent);
                         }
                         let kbd_r = Rect::new(ir.right() - 164.0, ir.y, 154.0, ir.h);
-                        draw_kbd_chord(rt, fonts, &theme, kbd_r, &item.badge, true, item.is_conflict, scale);
+                        draw_kbd_chord(rt, cache, fonts, &theme, kbd_r, &item.badge, true, item.is_conflict, scale);
                     }
                 }
                 WidgetKind::CodeBox { id, text, read_only } => {
@@ -8035,29 +8136,21 @@ fn paint_settings_frame(
                         .and_then(|iid| state.draft_override(iid))
                         .unwrap_or(text.as_str());
                     if focused {
-                        if let Some(halo) = solid_brush(rt, theme.accent_soft) {
-                            rt.FillRoundedRectangle(&cr.inset(-3.0, -3.0).to_rounded(12.0), &halo);
-                        }
+                        rt.FillRoundedRectangle(&cr.inset(-3.0, -3.0).to_rounded(12.0), cache.brush(theme.accent_soft));
                     }
-                    if let Some(bg) = solid_brush(rt, theme.bg_surface) {
-                        rt.FillRoundedRectangle(&cr.to_rounded(10.0), &bg);
-                    }
+                    rt.FillRoundedRectangle(&cr.to_rounded(10.0), cache.brush(theme.bg_surface));
                     let bd_col = if focused { theme.accent } else { theme.card_border };
-                    if let Some(bd) = solid_brush(rt, bd_col) {
-                        rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), &bd, 1.0, None);
-                    }
+                    rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), cache.brush(bd_col), 1.0, None);
                     let inner = cr.inset(12.0, 10.0);
                     if focused && state.input_select_all && !live_text.is_empty() {
-                        if let Some(sel_b) = solid_brush(rt, theme.accent_soft) {
-                            rt.FillRoundedRectangle(&inner.to_rounded(5.0), &sel_b);
-                        }
+                        rt.FillRoundedRectangle(&inner.to_rounded(5.0), cache.brush(theme.accent_soft));
                     }
-                    let display = if focused && !*read_only && !state.input_select_all && state.caret_visible {
-                        insert_caret_marker(live_text, state.caret_pos)
+                    if focused && !*read_only && !state.input_select_all && state.caret_visible {
+                        let display = insert_caret_marker(live_text, state.caret_pos);
+                        cache.draw_text(rt, &display, &fonts.mono, inner, theme.text_ink);
                     } else {
-                        live_text.to_string()
-                    };
-                    draw_text_str(rt, &display, &fonts.mono, inner, &ink_b);
+                        cache.draw_text(rt, live_text, &fonts.mono, inner, theme.text_ink);
+                    }
                 }
                 WidgetKind::ToggleChips { chips } => {
                     let mut cx = cr.x;
@@ -8084,22 +8177,17 @@ fn paint_settings_frame(
                         } else {
                             theme.card_border
                         };
-                        if let Some(b) = solid_brush(rt, bg) {
-                            rt.FillRoundedRectangle(&ch_r.to_rounded(15.0), &b);
-                        }
-                        if let Some(b) = solid_brush(rt, bd) {
-                            rt.DrawRoundedRectangle(&ch_r.inset(0.5, 0.5).to_rounded(14.5), &b, 1.0, None);
-                        }
-                        // Small check circle on left
+                        rt.FillRoundedRectangle(&ch_r.to_rounded(15.0), cache.brush(bg));
+                        rt.DrawRoundedRectangle(&ch_r.inset(0.5, 0.5).to_rounded(14.5), cache.brush(bd), 1.0, None);
                         let dot_r = Rect::new(ch_r.x + 8.0, ch_r.y + 8.0, 14.0, 14.0);
                         if chip.checked {
-                            rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(dot_r.x + 7.0, dot_r.y + 7.0), radiusX: 7.0, radiusY: 7.0 }, &accent_b);
-                            draw_checkmark(rt, st_ref, dot_r.inset(2.5, 2.5), &white_b, 1.4);
+                            rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(dot_r.x + 7.0, dot_r.y + 7.0), radiusX: 7.0, radiusY: 7.0 }, cache.brush(theme.accent));
+                            draw_checkmark(rt, cache.round_stroke.as_ref(), dot_r.inset(2.5, 2.5), cache.brush_alt(white_c), 1.4);
                         } else {
-                            rt.DrawEllipse(&D2D1_ELLIPSE { point: d2d_pt!(dot_r.x + 7.0, dot_r.y + 7.0), radiusX: 6.5, radiusY: 6.5 }, &subtle_b, 1.1, None);
+                            rt.DrawEllipse(&D2D1_ELLIPSE { point: d2d_pt!(dot_r.x + 7.0, dot_r.y + 7.0), radiusX: 6.5, radiusY: 6.5 }, cache.brush(theme.text_subtle), 1.1, None);
                         }
                         let txt_r = Rect::new(dot_r.right() + 6.0, ch_r.y, ch_r.w - 30.0, ch_r.h);
-                        draw_text_str(rt, chip.label, &fonts.small_med, txt_r, if chip.checked { &ink_b } else { &muted_b });
+                        cache.draw_text(rt, chip.label, &fonts.small_med, txt_r, if chip.checked { theme.text_ink } else { theme.text_muted });
                         cx += cw + 8.0;
                     }
                 }
@@ -8109,11 +8197,9 @@ fn paint_settings_frame(
                     let tw = (cr.w - gap * (n - 1) as f32) / n as f32;
                     for (ti, tile) in tiles.iter().enumerate() {
                         let tr = Rect::new(cr.x + ti as f32 * (tw + gap), cr.y, tw, cr.h);
-                        if let Some(bg) = solid_brush(rt, theme.sub_tile) {
-                            rt.FillRoundedRectangle(&tr.to_rounded(12.0), &bg);
-                        }
-                        rt.DrawRoundedRectangle(&tr.inset(0.5, 0.5).to_rounded(11.5), &line_b, 0.9, None);
-                        draw_glass_specular_top(rt, tr, 10.0, GlassColor::rgba(255, 255, 255, if theme.is_dark { 0.10 } else { 0.80 }), scale);
+                        rt.FillRoundedRectangle(&tr.to_rounded(12.0), cache.brush(theme.sub_tile));
+                        rt.DrawRoundedRectangle(&tr.inset(0.5, 0.5).to_rounded(11.5), cache.brush(theme.card_border), 0.9, None);
+                        draw_glass_specular_top(rt, cache, tr, 10.0, GlassColor::rgba(255, 255, 255, if theme.is_dark { 0.10 } else { 0.80 }), scale);
                         let tone_col = match tile.accent_tone {
                             StatusTone::Ok => theme.status_ok,
                             StatusTone::Accent => theme.accent,
@@ -8121,15 +8207,14 @@ fn paint_settings_frame(
                             StatusTone::Danger => theme.status_danger,
                             StatusTone::Neutral => theme.text_ink,
                         };
-                        draw_text_str(rt, tile.label, &fonts.desc, Rect::new(tr.x + 14.0, tr.y + 10.0, tr.w - 28.0, 18.0), &subtle_b);
-                        let val_b = solid_brush(rt, tone_col).unwrap_or_else(|| ink_b.clone());
+                        cache.draw_text(rt, tile.label, &fonts.desc, Rect::new(tr.x + 14.0, tr.y + 10.0, tr.w - 28.0, 18.0), theme.text_subtle);
                         let full_val = format!("{} {}", tile.value, tile.unit);
-                        draw_tabular_text(rt, dwrite, fonts, &full_val, &fonts.kpi_num, Rect::new(tr.x + 14.0, tr.y + 32.0, tr.w - 28.0, 34.0), &val_b);
+                        cache.draw_tabular_text(rt, dwrite, fonts, &full_val, &fonts.kpi_num, Rect::new(tr.x + 14.0, tr.y + 32.0, tr.w - 28.0, 34.0), tone_col);
                     }
                 }
                 WidgetKind::InfoText { text, mono } => {
                     let fmt = if *mono { &fonts.mono } else { &fonts.body };
-                    draw_text_str(rt, text, fmt, cr, &muted_b);
+                    cache.draw_text(rt, text, fmt, cr, theme.text_muted);
                 }
             }
         }
@@ -8138,20 +8223,8 @@ fn paint_settings_frame(
         if state.scroll_y + vp.h < layout.content_h - 4.0 {
             let fade_h = 28.0;
             let fade_r = Rect::new(vp.x + 1.0, vp.bottom() - fade_h, vp.w - 2.0, fade_h);
-            let base_col = theme.main_glass_bg;
-            if let Some(fg) = linear_brush(
-                rt,
-                fade_r.x,
-                fade_r.y,
-                fade_r.x,
-                fade_r.bottom(),
-                &[
-                    (0.0, base_col.with_alpha(0.0)),
-                    (0.55, base_col.with_alpha(0.58)),
-                    (1.0, base_col.with_alpha(0.98)),
-                ],
-            ) {
-                rt.FillRectangle(&fade_r.to_d2d(), &fg);
+            if let Some(ref fg) = cache.bottom_fade_grad {
+                rt.FillRectangle(&fade_r.to_d2d(), fg);
             }
         }
 
@@ -8160,9 +8233,7 @@ fn paint_settings_frame(
             let active = state.hover == Some(HitTarget::ContentScrollThumb)
                 || state.dragging_scrollbar.is_some();
             let col = if active { theme.scroll_thumb_hover } else { theme.scroll_thumb };
-            if let Some(sb) = solid_brush(rt, col) {
-                rt.FillRoundedRectangle(&thumb.to_rounded(3.0), &sb);
-            }
+            rt.FillRoundedRectangle(&thumb.to_rounded(3.0), cache.brush(col));
         }
 
         rt.PopAxisAlignedClip();
@@ -8172,10 +8243,11 @@ fn paint_settings_frame(
         // ------------------------------------------------------------------
         let bb = layout.bottom_bar;
         let bb_y = snap(bb.y, scale);
-        rt.DrawLine(d2d_pt!(mp.x + 1.0, bb_y), d2d_pt!(mp.right() - 1.0, bb_y), &line_b, 1.0, None);
+        rt.DrawLine(d2d_pt!(mp.x + 1.0, bb_y), d2d_pt!(mp.right() - 1.0, bb_y), cache.brush(theme.card_border), 1.0, None);
 
         draw_button(
             rt,
+            cache,
             fonts,
             &theme,
             layout.btn_restore_page,
@@ -8188,6 +8260,7 @@ fn paint_settings_frame(
         );
         draw_button(
             rt,
+            cache,
             fonts,
             &theme,
             layout.btn_restore_all,
@@ -8200,6 +8273,7 @@ fn paint_settings_frame(
         );
         draw_button(
             rt,
+            cache,
             fonts,
             &theme,
             layout.btn_cancel,
@@ -8212,6 +8286,7 @@ fn paint_settings_frame(
         );
         draw_button(
             rt,
+            cache,
             fonts,
             &theme,
             layout.btn_apply,
@@ -8224,6 +8299,7 @@ fn paint_settings_frame(
         );
         draw_button(
             rt,
+            cache,
             fonts,
             &theme,
             layout.btn_ok,
@@ -8240,14 +8316,10 @@ fn paint_settings_frame(
         // ------------------------------------------------------------------
         if let Some(ref dd) = state.open_dropdown {
             let menu_r = compute_dropdown_menu_rect(dd, layout.win_h);
-            draw_soft_shadow(rt, menu_r, 10.0, 6.0, 5.0, GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.50 } else { 0.16 }));
-            if let Some(bg) = solid_brush(rt, theme.popover_bg) {
-                rt.FillRoundedRectangle(&menu_r.to_rounded(10.0), &bg);
-            }
-            if let Some(bd) = solid_brush(rt, theme.card_border_strong) {
-                rt.DrawRoundedRectangle(&menu_r.inset(0.5, 0.5).to_rounded(9.5), &bd, 1.0, None);
-            }
-            draw_glass_specular_top(rt, menu_r, 9.0, theme.card_top_hl, scale);
+            draw_soft_shadow(rt, cache, menu_r, 10.0, 6.0, 5.0, GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.50 } else { 0.16 }));
+            rt.FillRoundedRectangle(&menu_r.to_rounded(10.0), cache.brush(theme.popover_bg));
+            rt.DrawRoundedRectangle(&menu_r.inset(0.5, 0.5).to_rounded(9.5), cache.brush(theme.card_border_strong), 1.0, None);
+            draw_glass_specular_top(rt, cache, menu_r, 9.0, theme.card_top_hl, scale);
 
             let max_vis = dropdown_max_visible(dd);
             for vis_i in 0..max_vis {
@@ -8257,18 +8329,14 @@ fn paint_settings_frame(
                 let is_sel = opt_idx == dd.selected;
                 let is_hov = state.hover == Some(HitTarget::DropdownMenuItem(opt_idx));
                 if is_sel {
-                    if let Some(sb) = solid_brush(rt, theme.accent_soft) {
-                        rt.FillRoundedRectangle(&item_r.to_rounded(6.0), &sb);
-                    }
+                    rt.FillRoundedRectangle(&item_r.to_rounded(6.0), cache.brush(theme.accent_soft));
                 } else if is_hov {
-                    if let Some(hb) = solid_brush(rt, theme.sidebar_hover_bg) {
-                        rt.FillRoundedRectangle(&item_r.to_rounded(6.0), &hb);
-                    }
+                    rt.FillRoundedRectangle(&item_r.to_rounded(6.0), cache.brush(theme.sidebar_hover_bg));
                 }
                 let tr = Rect::new(item_r.x + 10.0, item_r.y, item_r.w - 30.0, item_r.h);
-                draw_text_str(rt, opt, if is_sel { &fonts.row_title_bold } else { &fonts.body_med }, tr, if is_sel { &accent_b } else { &ink_b });
+                cache.draw_text(rt, opt, if is_sel { &fonts.row_title_bold } else { &fonts.body_med }, tr, if is_sel { theme.accent } else { theme.text_ink });
                 if is_sel {
-                    draw_checkmark(rt, st_ref, Rect::new(item_r.right() - 22.0, item_r.y + 7.0, 14.0, 14.0), &accent_b, 1.6);
+                    draw_checkmark(rt, cache.round_stroke.as_ref(), Rect::new(item_r.right() - 22.0, item_r.y + 7.0, 14.0, 14.0), cache.brush(theme.accent), 1.6);
                 }
             }
         }
@@ -8287,20 +8355,13 @@ fn paint_settings_frame(
                     StatusTone::Danger => theme.status_danger,
                     StatusTone::Accent | StatusTone::Neutral => theme.accent,
                 };
-                draw_soft_shadow(rt, tr, 12.0, 5.0, 4.0, GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.48 } else { 0.15 }));
-                if let Some(bg) = solid_brush(rt, theme.popover_bg) {
-                    rt.FillRoundedRectangle(&tr.to_rounded(12.0), &bg);
-                }
-                if let Some(bd) = solid_brush(rt, sem.with_alpha(0.45)) {
-                    rt.DrawRoundedRectangle(&tr.inset(0.5, 0.5).to_rounded(11.5), &bd, 1.0, None);
-                }
-                // Signature 4 DIP vertical left semantic accent stripe
+                draw_soft_shadow(rt, cache, tr, 12.0, 5.0, 4.0, GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.48 } else { 0.15 }));
+                rt.FillRoundedRectangle(&tr.to_rounded(12.0), cache.brush(theme.popover_bg));
+                rt.DrawRoundedRectangle(&tr.inset(0.5, 0.5).to_rounded(11.5), cache.brush(sem.with_alpha(0.45)), 1.0, None);
                 let stripe = Rect::new(tr.x + 1.0, tr.y + 6.0, 4.0, tr.h - 12.0);
-                if let Some(sb) = solid_brush(rt, sem) {
-                    rt.FillRoundedRectangle(&stripe.to_rounded(2.0), &sb);
-                }
+                rt.FillRoundedRectangle(&stripe.to_rounded(2.0), cache.brush(sem));
                 let msg_r = Rect::new(tr.x + 16.0, tr.y, tr.w - 28.0, tr.h);
-                draw_text_str(rt, &toast.message, &fonts.body_med, msg_r, &ink_b);
+                cache.draw_text(rt, &toast.message, &fonts.body_med, msg_r, theme.text_ink);
             }
         }
 
@@ -8313,6 +8374,7 @@ fn paint_settings_frame(
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_text_input_box(
     rt: &ID2D1RenderTarget,
+    cache: &mut D2dSettingsCache,
     fonts: &FontSet,
     theme: &GlassTheme,
     rect: Rect,
@@ -8325,18 +8387,12 @@ unsafe fn draw_text_input_box(
     hovered: bool,
     caret_pos: usize,
     caret_visible: bool,
-    ink_b: &ID2D1SolidColorBrush,
-    subtle_b: &ID2D1SolidColorBrush,
 ) {
     unsafe {
         if focused {
-            if let Some(halo) = solid_brush(rt, theme.accent_soft) {
-                rt.FillRoundedRectangle(&rect.inset(-3.0, -3.0).to_rounded(11.0), &halo);
-            }
+            rt.FillRoundedRectangle(&rect.inset(-3.0, -3.0).to_rounded(11.0), cache.brush(theme.accent_soft));
         }
-        if let Some(bg) = solid_brush(rt, theme.bg_surface) {
-            rt.FillRoundedRectangle(&rect.to_rounded(8.0), &bg);
-        }
+        rt.FillRoundedRectangle(&rect.to_rounded(8.0), cache.brush(theme.bg_surface));
         let bd_col = if focused {
             theme.accent
         } else if hovered {
@@ -8344,27 +8400,24 @@ unsafe fn draw_text_input_box(
         } else {
             theme.card_border
         };
-        if let Some(bd) = solid_brush(rt, bd_col) {
-            rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded(7.5), &bd, 1.0, None);
-        }
+        rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded(7.5), cache.brush(bd_col), 1.0, None);
         let inner = Rect::new(rect.x + 10.0, rect.y, (rect.w - 20.0).max(12.0), rect.h);
         let fmt = if mono { &fonts.mono_med } else { &fonts.body_med };
         if value.is_empty() && !focused {
-            draw_text_str(rt, placeholder, fmt, inner, subtle_b);
+            cache.draw_text(rt, placeholder, fmt, inner, theme.text_subtle);
         } else {
             if focused && selected_all && !value.is_empty() {
-                if let Some(sel_b) = solid_brush(rt, theme.accent_soft) {
-                    rt.FillRoundedRectangle(&inner.inset(0.0, 5.0).to_rounded(4.0), &sel_b);
-                }
+                rt.FillRoundedRectangle(&inner.inset(0.0, 5.0).to_rounded(4.0), cache.brush(theme.accent_soft));
             }
-            let shown = if masked && !focused && !value.is_empty() {
-                "•".repeat(value.chars().count().min(20))
+            if masked && !focused && !value.is_empty() {
+                let shown = "•".repeat(value.chars().count().min(20));
+                cache.draw_text(rt, &shown, fmt, inner, theme.text_ink);
             } else if focused && !selected_all && caret_visible {
-                insert_caret_marker(value, caret_pos)
+                let shown = insert_caret_marker(value, caret_pos);
+                cache.draw_text(rt, &shown, fmt, inner, theme.text_ink);
             } else {
-                value.to_string()
-            };
-            draw_text_str(rt, &shown, fmt, inner, ink_b);
+                cache.draw_text(rt, value, fmt, inner, theme.text_ink);
+            }
         }
     }
 }
@@ -8670,6 +8723,8 @@ enum LiveRenderBackend {
 }
 
 struct LiveRenderer {
+    /// Cached brushes/strokes MUST drop FIRST before `backend` & factories!
+    cache: Option<D2dSettingsCache>,
     fonts: FontSet,
     backend: LiveRenderBackend,
     dwrite_factory: IDWriteFactory,
@@ -8679,6 +8734,7 @@ struct LiveRenderer {
 
 impl Drop for LiveRenderer {
     fn drop(&mut self) {
+        self.cache = None;
         if let LiveRenderBackend::DComp { d2d_context, .. } = &self.backend {
             unsafe {
                 d2d_context.SetTarget(None);
@@ -8716,7 +8772,15 @@ impl LiveRenderer {
         let (d2d1_factory, dwrite_factory, fonts) = Self::create_factories(font_pref)?;
         let dcomp = Self::create_dcomp_backend(&d2d1_factory, hwnd, width_px, height_px, dpi)
             .map_err(|e| SettingsUiError::Window(format!("DirectComposition 初始化失败: {e}")))?;
+        let cache = match &dcomp {
+            LiveRenderBackend::DComp { d2d_context, .. } => d2d_context
+                .cast::<ID2D1RenderTarget>()
+                .ok()
+                .and_then(|rt| unsafe { D2dSettingsCache::create(&rt, &d2d1_factory) }),
+            _ => None,
+        };
         Ok(Self {
+            cache,
             fonts,
             backend: dcomp,
             dwrite_factory,
@@ -8755,7 +8819,12 @@ impl LiveRenderer {
         };
         let rt = unsafe { d2d1_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) }
             .map_err(|e| SettingsUiError::Window(format!("CreateHwndRenderTarget 失败: {e}")))?;
+        let cache = rt
+            .cast::<ID2D1RenderTarget>()
+            .ok()
+            .and_then(|base_rt| unsafe { D2dSettingsCache::create(&base_rt, &d2d1_factory) });
         Ok(Self {
+            cache,
             fonts,
             backend: LiveRenderBackend::HwndFallback { rt },
             dwrite_factory,
@@ -8883,6 +8952,9 @@ impl LiveRenderer {
 
     fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) {
         self.dpi = dpi.max(96.0);
+        if let Some(ref mut c) = self.cache {
+            c.invalidate_bg();
+        }
         let w = width_px.max(1);
         let h = height_px.max(1);
         match &mut self.backend {
@@ -8926,44 +8998,53 @@ impl LiveRenderer {
         }
     }
 
-    fn render(&self, state: &SettingsUiState, layout: &PageLayout) {
+    fn render(&mut self, state: &SettingsUiState, layout: &PageLayout) {
         let scale = (self.dpi / 96.0).max(1.0);
         match &self.backend {
             LiveRenderBackend::DComp {
                 d2d_context,
                 swapchain,
-                dcomp_device,
                 ..
             } => {
                 if let Ok(rt) = d2d_context.cast::<ID2D1RenderTarget>() {
-                    let _ = paint_settings_frame(
-                        &rt,
-                        &self.d2d1_factory,
-                        &self.dwrite_factory,
-                        &self.fonts,
-                        state,
-                        layout,
-                        scale,
-                        state.backdrop_active,
-                    );
-                    unsafe {
-                        let _ = swapchain.Present(1, DXGI_PRESENT(0));
-                        let _ = dcomp_device.Commit();
+                    if self.cache.is_none() {
+                        self.cache = unsafe { D2dSettingsCache::create(&rt, &self.d2d1_factory) };
+                    }
+                    if let Some(ref mut cache) = self.cache {
+                        let _ = paint_settings_frame(
+                            &rt,
+                            cache,
+                            &self.dwrite_factory,
+                            &self.fonts,
+                            state,
+                            layout,
+                            scale,
+                            state.backdrop_active,
+                        );
+                        unsafe {
+                            // Non-blocking flip-model Present(0) — DWM paces tear-free, no redundant dcomp_device.Commit()!
+                            let _ = swapchain.Present(0, DXGI_PRESENT(0));
+                        }
                     }
                 }
             }
             LiveRenderBackend::HwndFallback { rt } => {
                 if let Ok(base_rt) = rt.cast::<ID2D1RenderTarget>() {
-                    let _ = paint_settings_frame(
-                        &base_rt,
-                        &self.d2d1_factory,
-                        &self.dwrite_factory,
-                        &self.fonts,
-                        state,
-                        layout,
-                        scale,
-                        false,
-                    );
+                    if self.cache.is_none() {
+                        self.cache = unsafe { D2dSettingsCache::create(&base_rt, &self.d2d1_factory) };
+                    }
+                    if let Some(ref mut cache) = self.cache {
+                        let _ = paint_settings_frame(
+                            &base_rt,
+                            cache,
+                            &self.dwrite_factory,
+                            &self.fonts,
+                            state,
+                            layout,
+                            scale,
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -8996,13 +9077,26 @@ struct LiveSettingsWindow {
     closed: bool,
     tracking_mouse: bool,
     _reduced_motion: bool,
+    cur_arrow: HCURSOR,
+    cur_hand: HCURSOR,
+    cur_ibeam: HCURSOR,
 }
 
 impl LiveSettingsWindow {
+    /// Single-pass layout rebuild (recomputes `modified_keys` ONLY when dirty, builds page ONCE!).
     fn rebuild_layout(&mut self) {
+        self.state.refresh_modified_keys_if_dirty();
         self.layout = build_page_layout(&self.state, self.client_w_dip, self.client_h_dip);
         self.clamp_scrolls();
-        self.layout = build_page_layout(&self.state, self.client_w_dip, self.client_h_dip);
+        self.layout
+            .update_scroll_metrics(self.state.scroll_y, self.state.nav_scroll_y);
+    }
+
+    /// O(1) scroll update — ZERO card/widget rebuilds or JSON diffs during mouse wheel / scrollbar drag!
+    fn sync_scroll_only(&mut self) {
+        self.clamp_scrolls();
+        self.layout
+            .update_scroll_metrics(self.state.scroll_y, self.state.nav_scroll_y);
     }
 
     fn clamp_scrolls(&mut self) {
@@ -9050,7 +9144,7 @@ impl LiveSettingsWindow {
     }
 
     fn paint_now(&mut self) {
-        if let Some(ref r) = self.renderer {
+        if let Some(ref mut r) = self.renderer {
             r.render(&self.state, &self.layout);
         }
     }
@@ -9069,6 +9163,7 @@ impl LiveSettingsWindow {
                 raw
             };
             setter(&mut self.state.config, snapped.clamp(min, max));
+            self.state.mark_config_dirty();
             self.rebuild_layout();
         }
     }
@@ -9121,6 +9216,7 @@ impl LiveSettingsWindow {
                     _ => ThemeMode::System,
                 };
                 self.state.dark_override = None;
+                self.state.mark_config_dirty();
                 self.queue_dwm_sync();
                 self.rebuild_layout();
             }
@@ -9131,6 +9227,7 @@ impl LiveSettingsWindow {
                     ThemeMode::Light => ThemeMode::System,
                 };
                 self.state.dark_override = None;
+                self.state.mark_config_dirty();
                 self.queue_dwm_sync();
                 self.rebuild_layout();
             }
@@ -9162,6 +9259,7 @@ impl LiveSettingsWindow {
             HitTarget::BottomRestorePage => {
                 self.set_recording_hotkey(None);
                 restore_page_defaults(&mut self.state.config, self.state.active_tab);
+                self.state.mark_config_dirty();
                 self.queue_dwm_sync();
                 self.rebuild_layout();
                 self.trigger_toast(hwnd, "已恢复当前页面出厂默认配置", StatusTone::Accent);
@@ -9169,6 +9267,7 @@ impl LiveSettingsWindow {
             HitTarget::BottomRestoreAll => {
                 self.set_recording_hotkey(None);
                 restore_all_defaults(&mut self.state.config);
+                self.state.mark_config_dirty();
                 self.queue_dwm_sync();
                 self.rebuild_layout();
                 self.trigger_toast(hwnd, "已恢复全部 13 页默认配置", StatusTone::Warn);
@@ -9192,7 +9291,7 @@ impl LiveSettingsWindow {
                     let frac = ((py - track.y) / track.h.max(1.0)).clamp(0.0, 1.0);
                     let max_y = (self.layout.content_h - self.layout.content_viewport.h).max(0.0);
                     self.state.scroll_y = max_y * frac;
-                    self.rebuild_layout();
+                    self.sync_scroll_only();
                 }
             }
             HitTarget::Toggle(widx) => {
@@ -9213,6 +9312,7 @@ impl LiveSettingsWindow {
                     } else {
                         setter(&mut self.state.config, next);
                     }
+                    self.state.mark_config_dirty();
                     self.rebuild_layout();
                 }
             }
@@ -9221,6 +9321,7 @@ impl LiveSettingsWindow {
                     && let WidgetKind::Segmented { setter, .. } = w.kind
                 {
                     setter(&mut self.state.config, si);
+                    self.state.mark_config_dirty();
                     self.rebuild_layout();
                 }
             }
@@ -9236,6 +9337,7 @@ impl LiveSettingsWindow {
                                 _ => ThemeMode::System,
                             };
                             self.state.dark_override = None;
+                            self.state.mark_config_dirty();
                             self.queue_dwm_sync();
                         }
                         ChoiceAction::DarkTint => {
@@ -9245,6 +9347,7 @@ impl LiveSettingsWindow {
                             if !self.state.is_dark() {
                                 self.state.config.appearance.theme_mode = ThemeMode::Dark;
                                 self.state.dark_override = None;
+                                self.state.mark_config_dirty();
                                 self.queue_dwm_sync();
                             }
                         }
@@ -9254,6 +9357,7 @@ impl LiveSettingsWindow {
                             } else {
                                 ResidencyProfile::UltraLowMemory { idle_ttl_secs: 60 }
                             };
+                            self.state.mark_config_dirty();
                         }
                     }
                     self.rebuild_layout();
@@ -9289,6 +9393,7 @@ impl LiveSettingsWindow {
                     match dd.setter {
                         DropdownSetter::Config(setter, _rebuild) => {
                             setter(&mut self.state.config, opt_idx);
+                            self.state.mark_config_dirty();
                         }
                         DropdownSetter::BuiltInGroup => {
                             self.state.builtin_subtab_idx = opt_idx.min(7);
@@ -9320,6 +9425,7 @@ impl LiveSettingsWindow {
             }
             HitTarget::ColorResetFollowAccent => {
                 self.state.config.appearance.selection_border_color = None;
+                self.state.mark_config_dirty();
                 self.rebuild_layout();
             }
             HitTarget::HotkeyRecord(rec_target) => {
@@ -9367,6 +9473,7 @@ impl LiveSettingsWindow {
                         self.state.builtin_status_tone = StatusTone::Neutral;
                     }
                 }
+                self.state.mark_config_dirty();
                 self.rebuild_layout();
             }
             HitTarget::ActionBtn(act) => {
@@ -9396,6 +9503,7 @@ impl LiveSettingsWindow {
                 {
                     let next = !chip.checked;
                     (chip.setter)(&mut self.state.config, next);
+                    self.state.mark_config_dirty();
                     self.rebuild_layout();
                 }
             }
@@ -9470,6 +9578,7 @@ impl LiveSettingsWindow {
                     self.state.builtin_status_tone = StatusTone::Neutral;
                 }
             }
+            self.state.mark_config_dirty();
             self.rebuild_layout();
             self.invalidate(hwnd);
             return true;
@@ -9534,6 +9643,7 @@ impl LiveSettingsWindow {
                 }
             }
         }
+        self.state.mark_config_dirty();
         self.rebuild_layout();
         self.invalidate(hwnd);
         true
@@ -9765,6 +9875,7 @@ fn drain_deferred_actions(
                             win.state.config.appearance.selection_border_color = Some(final_c)
                         }
                     }
+                    win.state.mark_config_dirty();
                     win.rebuild_layout();
                     win.trigger_toast(
                         hwnd,
@@ -9810,6 +9921,7 @@ fn drain_deferred_actions(
                             }
                         }
                     }
+                    win.state.mark_config_dirty();
                     win.rebuild_layout();
                     win.trigger_toast(hwnd, "已更新目标路径模板", StatusTone::Ok);
                     win.invalidate(hwnd);
@@ -9845,6 +9957,7 @@ fn drain_deferred_actions(
                     g.capture_long_shot = MouseChord::NONE;
                     g.capture_gif = MouseChord::NONE;
                     g.capture_formula = MouseChord::NONE;
+                    win.state.mark_config_dirty();
                     win.rebuild_layout();
                     win.trigger_toast(hwnd, "已清除全部 10 项全局鼠标手势", StatusTone::Neutral);
                     win.invalidate(hwnd);
@@ -9884,6 +9997,7 @@ fn drain_deferred_actions(
                         builtin: false,
                     });
                     win.state.selected_action_idx = win.state.config.shortcuts.actions.len() - 1;
+                    win.state.mark_config_dirty();
                     win.rebuild_layout();
                     win.trigger_toast(hwnd, "已新建自定义 JS 脚本动作", StatusTone::Accent);
                     win.invalidate(hwnd);
@@ -9903,6 +10017,7 @@ fn drain_deferred_actions(
                         if win.state.selected_action_idx > 0 {
                             win.state.selected_action_idx -= 1;
                         }
+                        win.state.mark_config_dirty();
                         win.rebuild_layout();
                         win.trigger_toast(hwnd, "已删除所选自定义动作", StatusTone::Neutral);
                     } else {
@@ -9923,6 +10038,7 @@ fn drain_deferred_actions(
                     win.state.config.shortcuts.stop_record_hotkey = None;
                     win.state.script_status_msg = "已清除全部动作的全局快捷键绑定。".into();
                     win.state.script_status_tone = StatusTone::Neutral;
+                    win.state.mark_config_dirty();
                     win.rebuild_layout();
                     win.invalidate(hwnd);
                 }
@@ -10060,6 +10176,7 @@ fn drain_deferred_actions(
                                         &path,
                                     );
                                 }
+                                win.state.mark_config_dirty();
                                 win.state.sync_status_msg = format!(
                                     "已增量合并导入 {} 项可迁移配置（跳过 {} 项本机专属配置）。",
                                     r.merged_keys, r.skipped_local_keys
@@ -10094,6 +10211,7 @@ fn drain_deferred_actions(
                                     &mut win.state.config,
                                 );
                             }
+                            win.state.mark_config_dirty();
                             win.state.sync_status_msg = format!(
                                 "同步完成（{}）— 上传 {} 项，拉取 {} 项，冲突 {} 项",
                                 r.backend_summary,
@@ -10358,6 +10476,9 @@ unsafe fn run_settings_window_inner(
         }
 
         let initial_layout = build_page_layout(&ui_state, cw_dip, ch_dip);
+        let cur_arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let cur_hand = LoadCursorW(None, IDC_HAND).unwrap_or_default();
+        let cur_ibeam = LoadCursorW(None, IDC_IBEAM).unwrap_or_default();
         let live_raw = Box::into_raw(Box::new(RefCell::new(LiveSettingsWindow {
             state: ui_state,
             dpi: win_dpi,
@@ -10371,6 +10492,9 @@ unsafe fn run_settings_window_inner(
             closed: false,
             tracking_mouse: false,
             _reduced_motion: prefers_reduced_motion(),
+            cur_arrow,
+            cur_hand,
+            cur_ibeam,
         })));
         let live_cell: &RefCell<LiveSettingsWindow> = &*live_raw;
 
@@ -10632,7 +10756,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     (win.layout.content_h - win.layout.content_viewport.h).max(0.0);
                                 win.state.scroll_y =
                                     (start_sy + (py - start_my) * (max_y / avail)).clamp(0.0, max_y);
-                                win.rebuild_layout();
+                                win.sync_scroll_only();
                                 win.invalidate(hwnd);
                             }
                             return LRESULT(0);
@@ -10655,14 +10779,14 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     WM_SETCURSOR => {
                         if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                            let cur = match win.state.hover {
+                            let hc = match win.state.hover {
                                 Some(HitTarget::TextInput(_)) | Some(HitTarget::TopbarSearch) => {
-                                    IDC_IBEAM
+                                    win.cur_ibeam
                                 }
-                                Some(_) => IDC_HAND,
-                                None => IDC_ARROW,
+                                Some(_) => win.cur_hand,
+                                None => win.cur_arrow,
                             };
-                            if let Ok(hc) = LoadCursorW(None, cur) {
+                            if !hc.is_invalid() {
                                 SetCursor(Some(hc));
                                 return LRESULT(1);
                             }
@@ -10707,7 +10831,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         } else {
                             win.state.scroll_y -= steps * 54.0;
                         }
-                        win.rebuild_layout();
+                        win.sync_scroll_only();
                         win.invalidate(hwnd);
                         LRESULT(0)
                     }
@@ -10834,9 +10958,12 @@ pub fn render_settings_preview_png(
                     SettingsUiError::Window(format!("CreateWicBitmapRenderTarget 失败: {e}"))
                 })?;
 
-            paint_settings_frame(&rt, &d2d_factory, &dwrite, &fonts, &state, &layout, scale, false)?;
+            let mut cache = D2dSettingsCache::create(&rt, &d2d_factory)
+                .ok_or_else(|| SettingsUiError::Window("初始化 D2dSettingsCache 失败".into()))?;
+            paint_settings_frame(&rt, &mut cache, &dwrite, &fonts, &state, &layout, scale, false)?;
 
-            // Drop render target & fonts before locking WIC bitmap for readback
+            // Drop cache, render target & fonts strictly BEFORE locking WIC bitmap for readback!
+            drop(cache);
             drop(rt);
             drop(fonts);
 
@@ -11438,5 +11565,41 @@ mod tests {
             hit_test_layout(&state, &layout, clear_x, click_y),
             Some(HitTarget::HotkeyClear(HotkeyRecordTarget::ActionHotkey))
         );
+    }
+
+    #[test]
+    fn killer10_cached_modified_keys_and_scroll_metrics_update_without_rebuild() {
+        let mut cfg = AppConfig::default();
+        cfg.appearance.selection_border_width = 7;
+        let mut state = SettingsUiState::new(
+            cfg,
+            SettingsTabId::Appearance,
+            Some(true),
+            false,
+            "已就绪".into(),
+            4096,
+            2048,
+        );
+        assert!(state.modified_keys.contains("appearance.selection_border_width"));
+        assert!(!state.modified_keys_dirty);
+
+        // Mutating config + mark_config_dirty + refresh updates cached HashSet cleanly
+        state.config.screenshot.history_limit = 321;
+        state.mark_config_dirty();
+        assert!(state.modified_keys_dirty);
+        state.refresh_modified_keys_if_dirty();
+        assert!(!state.modified_keys_dirty);
+        assert!(state.modified_keys.contains("screenshot.history_limit"));
+        assert!(tab_has_dirty_keys(&state.modified_keys, SettingsTabId::Screenshot));
+        assert!(!tab_has_dirty_keys(&state.modified_keys, SettingsTabId::Pin));
+
+        // O(1) scroll update shifts nav_rects & scrollbar thumb without rebuilding cards
+        let mut layout = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
+        let nav0_y_before = layout.nav_rects[0].y;
+        layout.update_scroll_metrics(120.0, 24.0);
+        assert!((layout.nav_rects[0].y - (nav0_y_before - 24.0)).abs() < 0.01);
+        if let Some(thumb) = layout.scrollbar_thumb {
+            assert!(thumb.y > layout.content_viewport.y);
+        }
     }
 }

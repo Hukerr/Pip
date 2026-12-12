@@ -38,9 +38,10 @@ pub use pin_interact::{
 pub use window::{
     ClickThroughMiniStrip, ClickThroughStripAction, ImageTransformOp, KeyModifiers,
     LiveSourceStatus, LiveWindowBridge, NativePinWindow, NativeWindowInput, PinContextAction,
-    PinEvent, PinKey, PinMenuEntry, PinResetSnapshot, PinRuntimeMode, SavedFullView, ShakeDetector,
-    apply_permanent_crop, apply_thumbnail_viewport_bgra, apply_transform_op, clamp_thumbnail_roi,
-    compute_zoomed_rect, effective_thumbnail_roi, pump_pin_hwnds_nonblocking,
-    pump_pin_messages_nonblocking, query_cursor_pos, show_pin_context_menu_win32,
-    transformed_dimensions, zoom_thumbnail_state,
+    PinEvent, PinKey, PinMenuEntry, PinNotifyTarget, PinResetSnapshot, PinRuntimeMode,
+    ResampleScratch, SavedFullView, ShakeDetector, apply_permanent_crop,
+    apply_thumbnail_viewport_bgra, apply_transform_op, clamp_thumbnail_roi, compute_zoomed_rect,
+    div255_round, effective_thumbnail_roi, pump_pin_hwnds_nonblocking,
+    pump_pin_messages_nonblocking, query_cursor_pos, resample_and_premultiply_bgra,
+    show_pin_context_menu_win32, transformed_dimensions, zoom_thumbnail_state,
 };

@@ -3,7 +3,7 @@
 
 use app_shell::clipboard::{
     classify_file_list, classify_text_payload, decode_image_bytes_to_bgra,
-    downscale_for_hdpi_copy, ClipboardPinPayload,
+    downscale_for_hdpi_copy, encode_png_bytes_fast, ClipboardPinPayload,
 };
 use app_shell::floating_ball::{
     command_for_toolbar_slot, should_auto_hide_floating_bar, snap_to_monitor_edge,
@@ -22,7 +22,11 @@ use app_shell::hotkeys::{
 };
 use app_shell::longshot_ui::{compute_longshot_window_rects, is_long_shot_active};
 use app_shell::memory_reaper::{
-    query_process_memory_kb, trim_working_set, MemoryReaper, ReaperAction, ResidencyState,
+    compact_process_heaps, query_process_memory_kb, trim_working_set, MemoryReaper, ReaperAction,
+    ResidencyState,
+};
+use app_shell::ui_contract::{
+    FeaturePreviewKind, FeaturePreviewSpec, OcrAsyncSource, ProxySettings, TranslateAsyncSource,
 };
 use app_shell::recording_ui::{
     build_webcam_config_for_region, compute_recording_hud_rects, draw_ink_segment,
@@ -402,6 +406,74 @@ fn disk_backed_history_preserves_editable_annotations_and_region_ring() {
     f200.dpi_scale = 2.0;
     let f100 = downscale_for_hdpi_copy(&f200, 2.0, Some(100));
     assert_eq!((f100.width, f100.height), (50, 40));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn perf_1000x_lazy_history_heap_compact_fast_png_and_async_ui_contracts() {
+    let tmp = std::env::temp_dir().join(format!("swiftpin_perf1000x_{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_root(tmp.clone());
+    paths.ensure_dirs().unwrap();
+
+    // 1. Lazy disk history & pre-encoded PNG reuse
+    let frame = RgbaFrame::new_solid(48, 32, RgbaColor::rgba(32, 128, 255, 255));
+    let fast_png = encode_png_bytes_fast(&frame).expect("encode fast PNG");
+    let decoded = decode_image_bytes_to_bgra(&fast_png).expect("decode fast PNG");
+    assert_eq!((decoded.width, decoded.height), (48, 32));
+    assert_eq!(decoded.pixel_at(10, 10), Some(RgbaColor::rgba(32, 128, 255, 255)));
+
+    let reg = CaptureRegion::from_rect(PhysicalRect::new(0, 0, 48, 32));
+    let scene = AnnotationScene::default();
+    let hist = ScreenshotHistory::load(paths.history_dir.clone(), 10);
+    assert!(!hist.is_loaded(), "ScreenshotHistory must be lazy at startup");
+    hist.push_preencoded_png(&fast_png, &reg, &scene).unwrap();
+    assert!(hist.is_loaded());
+    assert_eq!(hist.len(), 1);
+
+    let hist_reopen = ScreenshotHistory::load(paths.history_dir.clone(), 10);
+    assert!(!hist_reopen.is_loaded());
+    assert_eq!(hist_reopen.len(), 1);
+    assert!(hist_reopen.is_loaded());
+
+    // 2. HeapCompact + trim_working_set
+    assert!(compact_process_heaps() >= 1);
+    assert!(trim_working_set());
+
+    // 3. Async OCR / Translation UI contracts & preview specs
+    let mut tr_called = false;
+    let mut ocr_src = OcrAsyncSource::new(frame.clone())
+        .with_initial_lang(Some("zh-Hans-CN".into()))
+        .with_translate_callback(|text, _ocr| {
+            assert_eq!(text, "hello");
+            tr_called = true;
+        });
+    assert!(ocr_src.cached_ocr.is_none());
+    if let Some(cb) = ocr_src.on_translate_text.as_mut() {
+        cb("hello".into(), None);
+    }
+    drop(ocr_src);
+    assert!(tr_called);
+
+    let mut pinned = false;
+    let mut tr_src = TranslateAsyncSource::new(frame.clone(), ProxySettings::default())
+        .with_initial_source_text(Some("source".into()))
+        .with_pin_callback(|img| {
+            assert_eq!((img.width, img.height), (48, 32));
+            pinned = true;
+        });
+    if let Some(cb) = tr_src.on_pin_translated_image.as_mut() {
+        cb(frame);
+    }
+    drop(tr_src);
+    assert!(pinned);
+
+    let spec = FeaturePreviewSpec {
+        kind: FeaturePreviewKind::Ocr,
+        out_path: tmp.join("ocr.png"),
+        dark_override: Some(true),
+    };
+    assert_eq!(spec.kind, FeaturePreviewKind::Ocr);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -9,11 +9,13 @@ use core_types::{
     expand_path_template, AnnotationScene, AppConfig, BgraFrame, CaptureRegion, ExportFormat,
     ExportOptions, PhysicalRect, RgbaFrame, ShotAction, TemplateContext,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::System::Registry::{
@@ -105,134 +107,25 @@ pub struct HistoryEntryMeta {
     pub scene_path: PathBuf,
 }
 
-/// Disk-backed compressed screenshot history (`< 20 KB` RAM for 100 entries!).
-pub struct ScreenshotHistory {
+struct ScreenshotHistoryInner {
     dir: PathBuf,
     index_path: PathBuf,
     entries: VecDeque<HistoryEntryMeta>,
+    loaded: bool,
     cursor: Option<usize>,
     limit: usize,
 }
 
-impl ScreenshotHistory {
-    pub fn load(dir: PathBuf, limit: u32) -> Self {
-        let index_path = dir.join("index.json");
-        let entries: VecDeque<HistoryEntryMeta> = fs::read_to_string(&index_path)
+impl ScreenshotHistoryInner {
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        self.entries = fs::read_to_string(&self.index_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        Self {
-            dir,
-            index_path,
-            entries,
-            cursor: None,
-            limit: limit as usize,
-        }
-    }
-
-    pub fn set_limit(&mut self, limit: u32) {
-        self.limit = limit as usize;
-        self.prune_excess();
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Persist a new capture (compressed PNG + editable JSON `AnnotationScene`) to disk.
-    pub fn push(
-        &mut self,
-        frame: &RgbaFrame,
-        region: &CaptureRegion,
-        scene: &AnnotationScene,
-    ) -> Result<(), String> {
-        if self.limit == 0 {
-            return Ok(());
-        }
-        fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let id = uuid::Uuid::now_v7().to_string();
-        let image_path = self.dir.join(format!("{id}.png"));
-        let scene_path = self.dir.join(format!("{id}.scene.json"));
-
-        let png_opts = ExportOptions {
-            format: ExportFormat::Png,
-            ..ExportOptions::default()
-        };
-        render_canvas::export_image_to_file(&image_path, frame, None, &png_opts)
-            .map_err(|e| format!("保存截图历史 PNG 失败: {e}"))?;
-        let scene_json = serde_json::to_string(scene).map_err(|e| e.to_string())?;
-        fs::write(&scene_path, scene_json).map_err(|e| e.to_string())?;
-
-        self.entries.push_back(HistoryEntryMeta {
-            id,
-            created_at_ms: now_unix_ms(),
-            region: region.clone(),
-            image_path,
-            scene_path,
-        });
-        self.cursor = None;
-        self.prune_excess();
-        self.persist_index();
-        Ok(())
-    }
-
-    /// Navigate backward (`,`) through saved history, lazily decoding the selected PNG & scene.
-    pub fn step_prev(&mut self) -> Option<(BgraFrame, CaptureRegion, AnnotationScene)> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let next_idx = match self.cursor {
-            None => self.entries.len() - 1,
-            Some(0) => 0,
-            Some(i) => i - 1,
-        };
-        self.cursor = Some(next_idx);
-        self.load_entry(next_idx)
-    }
-
-    /// Navigate forward (`.`) through saved history.
-    pub fn step_next(&mut self) -> Option<(BgraFrame, CaptureRegion, AnnotationScene)> {
-        let cur = self.cursor?;
-        if cur + 1 >= self.entries.len() {
-            return None;
-        }
-        let next_idx = cur + 1;
-        self.cursor = Some(next_idx);
-        self.load_entry(next_idx)
-    }
-
-    pub fn clear(&mut self) {
-        for meta in self.entries.drain(..) {
-            let _ = fs::remove_file(&meta.image_path);
-            let _ = fs::remove_file(&meta.scene_path);
-        }
-        self.cursor = None;
-        self.persist_index();
-    }
-
-    /// Load an entry by reverse chronological offset (`0` = most recent, `1` = second newest, ...).
-    pub fn load_recent_rgba(&self, rev_index: usize) -> Option<(RgbaFrame, AnnotationScene)> {
-        if rev_index >= self.entries.len() {
-            return None;
-        }
-        let idx = self.entries.len() - 1 - rev_index;
-        let (bgra, _, scene) = self.load_entry(idx)?;
-        Some((bgra.to_rgba(), scene))
-    }
-
-    fn load_entry(&self, idx: usize) -> Option<(BgraFrame, CaptureRegion, AnnotationScene)> {
-        let meta = self.entries.get(idx)?;
-        let png_bytes = fs::read(&meta.image_path).ok()?;
-        let frame = decode_png_bgra(&png_bytes)?;
-        let scene: AnnotationScene = fs::read_to_string(&meta.scene_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        Some((frame, meta.region.clone(), scene))
     }
 
     fn prune_excess(&mut self) {
@@ -250,94 +143,230 @@ impl ScreenshotHistory {
             let _ = fs::write(&self.index_path, json);
         }
     }
+
+    fn load_entry(&self, idx: usize) -> Option<(BgraFrame, CaptureRegion, AnnotationScene)> {
+        let meta = self.entries.get(idx)?;
+        let png_bytes = fs::read(&meta.image_path).ok()?;
+        let frame = decode_png_bgra(&png_bytes)?;
+        let scene: AnnotationScene = fs::read_to_string(&meta.scene_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Some((frame, meta.region.clone(), scene))
+    }
 }
 
-/// 100-item Region History (`R` / `Shift+R` & `SpRectLastShotRect`).
-pub struct RegionHistory {
+/// Disk-backed compressed screenshot history (`< 20 KB` RAM for 100 entries, **0 startup I/O**).
+///
+/// Lazy-loads `index.json` on first access so dormant tray idle consumes 0 disk reads / JSON
+/// allocations. Cheaply `Clone`-able (`Arc<Mutex<...>>`) so background I/O workers can persist
+/// compressed PNGs off the UI thread without stalling `Enter` copy.
+#[derive(Clone)]
+pub struct ScreenshotHistory {
+    inner: Arc<Mutex<ScreenshotHistoryInner>>,
+}
+
+impl ScreenshotHistory {
+    /// Create a lazy handle to disk-backed history (performs ZERO disk I/O until first access).
+    pub fn load(dir: PathBuf, limit: u32) -> Self {
+        let index_path = dir.join("index.json");
+        Self {
+            inner: Arc::new(Mutex::new(ScreenshotHistoryInner {
+                dir,
+                index_path,
+                entries: VecDeque::new(),
+                loaded: false,
+                cursor: None,
+                limit: limit as usize,
+            })),
+        }
+    }
+
+    /// Returns `true` if `index.json` has been lazily loaded from disk.
+    pub fn is_loaded(&self) -> bool {
+        self.inner.lock().loaded
+    }
+
+    pub fn set_limit(&mut self, limit: u32) {
+        let mut inner = self.inner.lock();
+        inner.limit = limit as usize;
+        if inner.loaded {
+            inner.prune_excess();
+            inner.persist_index();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        inner.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Persist a new capture (compressed PNG + editable JSON `AnnotationScene`) to disk.
+    pub fn push(
+        &mut self,
+        frame: &RgbaFrame,
+        region: &CaptureRegion,
+        scene: &AnnotationScene,
+    ) -> Result<(), String> {
+        self.push_frame(frame, region, scene)
+    }
+
+    /// Thread-safe `&self` variant suitable for background I/O workers (encodes PNG outside lock).
+    pub fn push_frame(
+        &self,
+        frame: &RgbaFrame,
+        region: &CaptureRegion,
+        scene: &AnnotationScene,
+    ) -> Result<(), String> {
+        let (dir, limit) = {
+            let inner = self.inner.lock();
+            (inner.dir.clone(), inner.limit)
+        };
+        if limit == 0 {
+            return Ok(());
+        }
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let image_path = dir.join(format!("{id}.png"));
+        let scene_path = dir.join(format!("{id}.scene.json"));
+
+        let png_opts = ExportOptions {
+            format: ExportFormat::Png,
+            ..ExportOptions::default()
+        };
+        render_canvas::export_image_to_file(&image_path, frame, None, &png_opts)
+            .map_err(|e| format!("保存截图历史 PNG 失败: {e}"))?;
+        let scene_json = serde_json::to_string(scene).map_err(|e| e.to_string())?;
+        fs::write(&scene_path, scene_json).map_err(|e| e.to_string())?;
+
+        self.record_written_entry(id, region, image_path, scene_path);
+        Ok(())
+    }
+
+    /// Persist a new capture using ALREADY-ENCODED PNG bytes (eliminates redundant PNG encoding!).
+    pub fn push_preencoded_png(
+        &self,
+        png_bytes: &[u8],
+        region: &CaptureRegion,
+        scene: &AnnotationScene,
+    ) -> Result<(), String> {
+        let (dir, limit) = {
+            let inner = self.inner.lock();
+            (inner.dir.clone(), inner.limit)
+        };
+        if limit == 0 {
+            return Ok(());
+        }
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let image_path = dir.join(format!("{id}.png"));
+        let scene_path = dir.join(format!("{id}.scene.json"));
+
+        fs::write(&image_path, png_bytes).map_err(|e| format!("保存截图历史 PNG 失败: {e}"))?;
+        let scene_json = serde_json::to_string(scene).map_err(|e| e.to_string())?;
+        fs::write(&scene_path, scene_json).map_err(|e| e.to_string())?;
+
+        self.record_written_entry(id, region, image_path, scene_path);
+        Ok(())
+    }
+
+    fn record_written_entry(
+        &self,
+        id: String,
+        region: &CaptureRegion,
+        image_path: PathBuf,
+        scene_path: PathBuf,
+    ) {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        inner.entries.push_back(HistoryEntryMeta {
+            id,
+            created_at_ms: now_unix_ms(),
+            region: region.clone(),
+            image_path,
+            scene_path,
+        });
+        inner.cursor = None;
+        inner.prune_excess();
+        inner.persist_index();
+    }
+
+    /// Navigate backward (`,`) through saved history, lazily decoding the selected PNG & scene.
+    pub fn step_prev(&mut self) -> Option<(BgraFrame, CaptureRegion, AnnotationScene)> {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        if inner.entries.is_empty() {
+            return None;
+        }
+        let next_idx = match inner.cursor {
+            None => inner.entries.len() - 1,
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        inner.cursor = Some(next_idx);
+        inner.load_entry(next_idx)
+    }
+
+    /// Navigate forward (`.`) through saved history.
+    pub fn step_next(&mut self) -> Option<(BgraFrame, CaptureRegion, AnnotationScene)> {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        let cur = inner.cursor?;
+        if cur + 1 >= inner.entries.len() {
+            return None;
+        }
+        let next_idx = cur + 1;
+        inner.cursor = Some(next_idx);
+        inner.load_entry(next_idx)
+    }
+
+    pub fn clear(&mut self) {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        for meta in inner.entries.drain(..) {
+            let _ = fs::remove_file(&meta.image_path);
+            let _ = fs::remove_file(&meta.scene_path);
+        }
+        inner.cursor = None;
+        inner.persist_index();
+    }
+
+    /// Load an entry by reverse chronological offset (`0` = most recent, `1` = second newest, ...).
+    pub fn load_recent_rgba(&self, rev_index: usize) -> Option<(RgbaFrame, AnnotationScene)> {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        if rev_index >= inner.entries.len() {
+            return None;
+        }
+        let idx = inner.entries.len() - 1 - rev_index;
+        let (bgra, _, scene) = inner.load_entry(idx)?;
+        Some((bgra.to_rgba(), scene))
+    }
+}
+
+struct RegionHistoryInner {
     file: PathBuf,
     regions: VecDeque<PhysicalRect>,
+    loaded: bool,
     cursor: Option<usize>,
     limit: usize,
 }
 
-impl RegionHistory {
-    pub fn load(file: PathBuf, limit: u32) -> Self {
-        let regions: VecDeque<PhysicalRect> = fs::read_to_string(&file)
+impl RegionHistoryInner {
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        self.regions = fs::read_to_string(&self.file)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        Self {
-            file,
-            regions,
-            cursor: None,
-            limit: limit as usize,
-        }
-    }
-
-    pub fn push(&mut self, rect: PhysicalRect) {
-        if self.limit == 0 || rect.is_empty() {
-            return;
-        }
-        if self.regions.back() == Some(&rect) {
-            self.cursor = None;
-            return;
-        }
-        self.regions.push_back(rect);
-        while self.regions.len() > self.limit {
-            self.regions.pop_front();
-        }
-        self.cursor = None;
-        self.save();
-    }
-
-    pub fn last(&self) -> Option<PhysicalRect> {
-        self.regions.back().copied()
-    }
-
-    pub fn len(&self) -> usize {
-        self.regions.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.regions.is_empty()
-    }
-
-    /// Fetch a historical region by reverse chronological offset (`0` = most recent).
-    pub fn get_recent(&self, rev_index: usize) -> Option<PhysicalRect> {
-        if rev_index >= self.regions.len() {
-            return None;
-        }
-        let idx = self.regions.len() - 1 - rev_index;
-        self.regions.get(idx).copied()
-    }
-
-    pub fn step_prev(&mut self) -> Option<PhysicalRect> {
-        if self.regions.is_empty() {
-            return None;
-        }
-        let idx = match self.cursor {
-            None => self.regions.len() - 1,
-            Some(0) => 0,
-            Some(i) => i - 1,
-        };
-        self.cursor = Some(idx);
-        self.regions.get(idx).copied()
-    }
-
-    pub fn step_next(&mut self) -> Option<PhysicalRect> {
-        let cur = self.cursor?;
-        if cur + 1 >= self.regions.len() {
-            return None;
-        }
-        let idx = cur + 1;
-        self.cursor = Some(idx);
-        self.regions.get(idx).copied()
-    }
-
-    pub fn clear(&mut self) {
-        self.regions.clear();
-        self.cursor = None;
-        self.save();
     }
 
     fn save(&self) {
@@ -347,6 +376,112 @@ impl RegionHistory {
         if let Ok(json) = serde_json::to_string_pretty(&self.regions) {
             let _ = fs::write(&self.file, json);
         }
+    }
+}
+
+/// 100-item Region History (`R` / `Shift+R` & `SpRectLastShotRect`, **0 startup I/O**).
+pub struct RegionHistory {
+    inner: Mutex<RegionHistoryInner>,
+}
+
+impl RegionHistory {
+    /// Create a lazy handle to `regions.json` (performs ZERO disk I/O until first access).
+    pub fn load(file: PathBuf, limit: u32) -> Self {
+        Self {
+            inner: Mutex::new(RegionHistoryInner {
+                file,
+                regions: VecDeque::new(),
+                loaded: false,
+                cursor: None,
+                limit: limit as usize,
+            }),
+        }
+    }
+
+    /// Returns `true` if `regions.json` has been lazily loaded from disk.
+    pub fn is_loaded(&self) -> bool {
+        self.inner.lock().loaded
+    }
+
+    pub fn push(&mut self, rect: PhysicalRect) {
+        let mut inner = self.inner.lock();
+        if inner.limit == 0 || rect.is_empty() {
+            return;
+        }
+        inner.ensure_loaded();
+        if inner.regions.back() == Some(&rect) {
+            inner.cursor = None;
+            return;
+        }
+        inner.regions.push_back(rect);
+        let limit = inner.limit;
+        while inner.regions.len() > limit {
+            inner.regions.pop_front();
+        }
+        inner.cursor = None;
+        inner.save();
+    }
+
+    pub fn last(&self) -> Option<PhysicalRect> {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        inner.regions.back().copied()
+    }
+
+    pub fn len(&self) -> usize {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        inner.regions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Fetch a historical region by reverse chronological offset (`0` = most recent).
+    pub fn get_recent(&self, rev_index: usize) -> Option<PhysicalRect> {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        if rev_index >= inner.regions.len() {
+            return None;
+        }
+        let idx = inner.regions.len() - 1 - rev_index;
+        inner.regions.get(idx).copied()
+    }
+
+    pub fn step_prev(&mut self) -> Option<PhysicalRect> {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        if inner.regions.is_empty() {
+            return None;
+        }
+        let idx = match inner.cursor {
+            None => inner.regions.len() - 1,
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        inner.cursor = Some(idx);
+        inner.regions.get(idx).copied()
+    }
+
+    pub fn step_next(&mut self) -> Option<PhysicalRect> {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        let cur = inner.cursor?;
+        if cur + 1 >= inner.regions.len() {
+            return None;
+        }
+        let idx = cur + 1;
+        inner.cursor = Some(idx);
+        inner.regions.get(idx).copied()
+    }
+
+    pub fn clear(&mut self) {
+        let mut inner = self.inner.lock();
+        inner.ensure_loaded();
+        inner.regions.clear();
+        inner.cursor = None;
+        inner.save();
     }
 }
 
@@ -404,6 +539,19 @@ pub fn maybe_auto_save(
     save_settings: &SaveSettings,
     ctx: &TemplateContext,
 ) -> Result<Option<PathBuf>, String> {
+    maybe_auto_save_with_png_bytes(frame, scene, None, action, save_settings, ctx)
+}
+
+/// Execute Auto-Save, optionally reusing `preencoded_png` bytes when target format is PNG and
+/// `write_exif` is disabled (avoids encoding a full 4K PNG a second time!).
+pub fn maybe_auto_save_with_png_bytes(
+    frame: &RgbaFrame,
+    scene: Option<&AnnotationScene>,
+    preencoded_png: Option<&[u8]>,
+    action: ShotAction,
+    save_settings: &SaveSettings,
+    ctx: &TemplateContext,
+) -> Result<Option<PathBuf>, String> {
     if !should_auto_save_for_action(&save_settings.auto_save, action) {
         return Ok(None);
     }
@@ -416,14 +564,22 @@ pub fn maybe_auto_save(
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let format = format_from_path(&path).unwrap_or(ExportFormat::Png);
-    let opts = ExportOptions {
-        format,
-        quality: save_settings.image_quality,
-        write_exif: save_settings.write_exif,
-        ..ExportOptions::default()
-    };
-    render_canvas::export_image_to_file(&path, frame, scene, &opts)
-        .map_err(|e| format!("自动保存失败: {e}"))?;
+    if format == ExportFormat::Png
+        && !save_settings.write_exif
+        && scene.is_none()
+        && let Some(bytes) = preencoded_png
+    {
+        fs::write(&path, bytes).map_err(|e| format!("自动保存失败: {e}"))?;
+    } else {
+        let opts = ExportOptions {
+            format,
+            quality: save_settings.image_quality,
+            write_exif: save_settings.write_exif,
+            ..ExportOptions::default()
+        };
+        render_canvas::export_image_to_file(&path, frame, scene, &opts)
+            .map_err(|e| format!("自动保存失败: {e}"))?;
+    }
 
     if save_settings.auto_save.auto_clean_enabled {
         if let Some(dir) = path.parent() {
@@ -720,6 +876,43 @@ mod tests {
             .unwrap();
         assert_ne!(p1, p2);
         assert!(p1.exists() && p2.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn screenshot_and_region_history_lazy_load_on_first_access() {
+        let tmp = std::env::temp_dir().join(format!("swiftpin_lazy_hist_{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_root(tmp.clone());
+        paths.ensure_dirs().unwrap();
+
+        let f1 = RgbaFrame::new_solid(8, 8, RgbaColor::rgb(12, 34, 56));
+        let r = CaptureRegion::from_rect(PhysicalRect::new(10, 20, 8, 8));
+        let scene = AnnotationScene::default();
+
+        // Populate initial disk state
+        {
+            let mut sh = ScreenshotHistory::load(paths.history_dir.clone(), 10);
+            assert!(!sh.is_loaded());
+            sh.push(&f1, &r, &scene).unwrap();
+            assert!(sh.is_loaded());
+
+            let mut rh = RegionHistory::load(paths.regions_file.clone(), 10);
+            assert!(!rh.is_loaded());
+            rh.push(PhysicalRect::new(10, 20, 8, 8));
+            assert!(rh.is_loaded());
+        }
+
+        // Re-open: MUST stay unloaded (0 disk reads) until first access!
+        let sh2 = ScreenshotHistory::load(paths.history_dir.clone(), 10);
+        assert!(!sh2.is_loaded(), "ScreenshotHistory must NOT read disk eagerly at startup");
+        assert_eq!(sh2.len(), 1);
+        assert!(sh2.is_loaded());
+
+        let rh2 = RegionHistory::load(paths.regions_file.clone(), 10);
+        assert!(!rh2.is_loaded(), "RegionHistory must NOT read disk eagerly at startup");
+        assert_eq!(rh2.last(), Some(PhysicalRect::new(10, 20, 8, 8)));
+        assert!(rh2.is_loaded());
 
         let _ = fs::remove_dir_all(&tmp);
     }

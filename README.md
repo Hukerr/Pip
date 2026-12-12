@@ -11,9 +11,10 @@
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-f97316?style=flat-square&labelColor=0f1624" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20Native-0078d4?style=flat-square&labelColor=0f1624" alt="Windows 10/11 Native" />
   <img src="https://img.shields.io/badge/Idle%20RAM-1.94%20MB%20(172%20KB%20WS)-0ea5e9?style=flat-square&labelColor=0f1624" alt="Idle RAM < 2 MB" />
-  <img src="https://img.shields.io/badge/Cold%20Start-~12%20ms-22c55e?style=flat-square&labelColor=0f1624" alt="Cold Start ~12 ms" />
+  <img src="https://img.shields.io/badge/Cold%20Start-~11%20ms-22c55e?style=flat-square&labelColor=0f1624" alt="Cold Start ~11 ms" />
+  <img src="https://img.shields.io/badge/GPU%20Overlay-0.09--0.14%20ms%2Fframe-8b5cf6?style=flat-square&labelColor=0f1624" alt="GPU Overlay 0.09-0.14 ms/frame" />
   <img src="https://img.shields.io/badge/Idle%20Heavy%20DLLs-0-6366f1?style=flat-square&labelColor=0f1624" alt="0 Heavy DLLs at Idle" />
-  <img src="https://img.shields.io/badge/Tests-147%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="147 Tests Passed" />
+  <img src="https://img.shields.io/badge/Tests-170%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="170 Tests Passed" />
   <a href="./LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-475569?style=flat-square&labelColor=0f1624" alt="License MIT/Apache-2.0" /></a>
 </p>
 
@@ -37,8 +38,8 @@
 
 <br />
 
-> **单个原生 `.exe`（`9.61 MB`），零 Qt / 零 Electron / 零 WebView2 / 零外部 FFmpeg 依赖。**  
-> 基于 **Rust 2024 + Win32 / Direct3D 11 / DXGI / Direct2D 1.1 / DirectWrite / DirectComposition / Media Foundation / WASAPI / WinRT OCR** 深度构建，日常驻留系统托盘仅占 **`172 KB` 工作集 / `1.94 MB` 私有内存**，冷启动 **`9–13 ms`**，**100% 开源免费**解锁截图、13 种矢量标注、7 种桌面贴图、长截图拼图、离线 OCR/条码/公式/表格/文档/TTS、硬件加速录屏与自有后端云同步等全部高级能力。
+> **单个原生 `.exe`（`11.59 MB`），零 Qt / 零 Electron / 零 WebView2 / 零外部 FFmpeg 依赖。**  
+> 基于 **Rust 2024 + Win32 / Direct3D 11 / DXGI / Direct2D 1.1 / DirectWrite / DirectComposition / Media Foundation / WASAPI / WinRT OCR** 深度构建，日常驻留系统托盘仅占 **`172 KB` 工作集 / `1.94 MB` 私有内存**，冷启动 **`10–11 ms`**；**v0.2.0** 全面升级**纯 GPU Direct2D 1.1 标注渲染管线（`0.09–0.14 ms/帧`）**、**13 工具鼠标滚轮调节粗细/字号/强度 + 实时光标预览环与液态玻璃 HUD 胶囊**，以及 **`< 12 ms` 瞬开异步液态玻璃 OCR 与 AI 翻译窗口**，**100% 开源免费**解锁全部高级能力。
 
 <br />
 
@@ -58,9 +59,25 @@
 <a id="preview"></a>
 ## 📸 界面预览
 
-SwiftPin 设置中心采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境底色**，内置 **浅色玻璃** 与 **3 套深色玻璃氛围**（`深空暮蓝 Dusk` · `烟熏钛金 Titanium` · `暖夜曜石 Warm`）、13 枚手绘矢量渐变圆角图标、全局跨页实时搜索与 `PrintScreen` 一键接管：
+SwiftPin 采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境底色**，覆盖 **设置中心**、**异步离线 OCR**、**AI 截图翻译** 与 **截图悬浮工具栏**，内置 **浅色玻璃** 与 **3 套深色玻璃氛围**（`深空暮蓝 Dusk` · `烟熏钛金 Titanium` · `暖夜曜石 Warm`）、手绘矢量图标、全局跨页实时搜索与 `PrintScreen` 一键接管：
 
 <table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/assets/ocr-dark.png">
+        <img src="./docs/assets/ocr-dark.png" alt="SwiftPin v0.2.0 液态玻璃异步离线 OCR（Live Text 划选与二维码识别）" width="100%" />
+      </a>
+      <p><strong>🔍 v0.2.0 液态玻璃异步离线 OCR（Live Text · 并行二维码）</strong><br />
+      <sub><code>&lt; 12 ms</code> 零卡顿瞬开，后台小图 2× Catmull-Rom 自动超分识别 + <code>rqrr</code> 并行二维码检测（绿角标与顶部快捷横幅）；支持图上直接拖选文字与右侧编辑区 1:1 双向定位高亮、智能分段/去空格/标点规范化、一键转翻译与离线 TTS 朗读。</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/assets/translate-dark.png">
+        <img src="./docs/assets/translate-dark.png" alt="SwiftPin v0.2.0 液态玻璃 AI 翻译（原位 WCAG 译图与双屏对照）" width="100%" />
+      </a>
+      <p><strong>🌐 v0.2.0 液态玻璃 AI 翻译（原位 WCAG 译图 · 双屏对照）</strong><br />
+      <sub><code>&lt; 12 ms</code> 瞬开，单次批量翻译 + 850 ms 免费源对冲竞速 + OpenAI/DeepSeek/Gemini/Ollama 实时流式输出；原位背景修复与 WCAG ≥ 4.5:1 高对比排版，支持按住 <code>Space</code> 瞬时对比原图、同步缩放与一键「贴到桌面」。</sub></p>
+    </td>
+  </tr>
   <tr>
     <td width="50%" valign="top">
       <a href="./docs/assets/settings-dark.png">
@@ -93,26 +110,28 @@ SwiftPin 设置中心采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限�
 <a id="benchmarks"></a>
 ## ⚡ 极致轻量化与性能实测
 
-> 测试环境：Windows 11 x64 / 多显卡 5 屏混合 DPI（含 `3840×2160@150%` 4K 主屏、副 GPU 屏幕及负坐标显示器）  
-> 实测命令：`.\target\release\swiftpin.exe --bench-idle`（真实托盘驻留 500 ms 后自动输出 JSON 内存与 DLL 遥测）
+> 测试环境：Windows 11 x64 / 多显卡 5 屏混合 DPI（含 `3840×2160@150%` 4K 主屏、副 GPU 屏幕及负坐标显示器，合计 `16,588,800` 像素 / `63.28 MiB` 桌面帧）  
+> 实测命令：`.\target\release\swiftpin.exe --bench-idle` 与 `.\target\release\swiftpin.exe --bench-capture`
 
-| 实测指标 | SwiftPin（瞬贴）实测 | 设计目标 | 工程对比说明 |
+| 实测指标 | SwiftPin v0.2.0 实测 | 设计目标 | 工程对比说明 |
 | :--- | :--- | :--- | :--- |
-| **独立单文件体积 (`swiftpin.exe`)** | **`9.61 MB`** (`10,075,136` bytes) | 单文件免安装 | 零外部运行时，内嵌 Per-Monitor DPI v2 清单与矢量图标 |
-| **冷启动初始化耗时 (`--bench-idle`)** | **`9.26 – 13.24 ms`** | `< 25 ms` | 静态链接 + 惰性按需初始化，几乎零感知启动 |
-| **常驻休眠工作集 (Idle Working Set)** | **`172 KB` (`0.17 MB`)**（修剪前 `12.0 MB`） | `< 500 KB` | 4 状态内存回收器 + `EmptyWorkingSet` 自动修剪 |
-| **常驻私有内存 (Private Commit)** | **`1.94 MB`** (`1,984 KB`) | `< 5 MB` | 仅为典型 Qt 工具的 **1/30**、Electron 工具的 **1/80** |
+| **独立单文件体积 (`swiftpin.exe`)** | **`11.59 MB`** (`12,153,344` bytes) | 单文件免安装 | 零外部运行时，6 大核心引擎 Crate 全开 `opt-level = 3` SIMD 向量化 |
+| **冷启动初始化耗时 (`--bench-idle`)** | **`10.35 – 11.03 ms`** | `< 25 ms` | 静态链接 + 历史惰性加载 (`history_lazy_unloaded: true`)，零感知瞬启 |
+| **常驻休眠工作集 (Idle Working Set)** | **`172 KB` (`0.17 MB`)**（释放后回落 `176 – 188 KB`） | `< 500 KB` | 4 状态内存回收器 + 堆压缩 `HeapCompact` + `EmptyWorkingSet` |
+| **常驻私有内存 (Private Commit)** | **`1.94 – 1.97 MB`** (`1,984 – 2,020 KB`) | `< 5 MB` | 仅为典型 Qt 工具的 **1/30**、Electron 工具的 **1/80** |
 | **空闲态加载的重型 DLL 数量** | **`0`** (`loaded_heavy_dlls: []`) | 严禁预加载 | 11 枚重型图形/媒体/UIA/网络 DLL 全部 `/DELAYLOAD` |
-| **4K (`3840×2160`) 画面 GPU→CPU 读回** | **`4.22 ms`**（DXGI Desktop Duplication） | `< 16 ms` | 较传统 GDI `BitBlt` (`111.98 ms`) 提速 **26.5×** |
-| **全工作区自动化测试** | **`147 / 147` 全部通过（`0` warnings）** | 零警告全绿 | 覆盖 7 个 Crate 的单元测试与真实 Win32 集成测试 |
+| **纯 GPU Direct2D 1.1 标注帧耗时 (`--bench-capture`)** | **`0.09 – 0.14 ms/帧`** | `< 1 ms/帧` | 较旧版 CPU 合成（`150–600 ms`）提速 **> 1,000×**；多屏脏位掩码 + `Present(0)` 锁满 144–240 Hz，空闲 **0% GPU** |
+| **1080p `Enter` 极速复制耗时 (`fast_dibv5_copy_prep_ms`)** | **`1.63 – 1.93 ms`**（后台 PNG 编码 `5.53 – 6.02 ms`） | `< 5 ms` | 主线程零拷贝行写入 `CF_DIBV5`，历史与自动保存单次 `Compression::Fast` 编码全异步落盘 |
+| **5 屏捕获停泊释放 (`park_warm`) 与暖态重捕** | **`1.93 – 2.10 ms`** 释放帧缓冲；二次 5 屏暖态 **`104.64 ms`** | `< 5 ms` 释放 | 立刻释放 DXGI Duplication 与 `~65 MiB` 桌面帧缓冲，保留热 D3D11 设备 + 复写 Staging 纹理 |
+| **全工作区自动化测试** | **`170 / 170` 全部通过（`0` warnings）** | 零警告全绿 | 覆盖 7 个 Crate 的单元测试、GPU 13 工具烟测与真实 Win32 集成测试 |
 
 ### 横向资源占用对比
 
 | 维度 | ⚡ SwiftPin（Rust 原生） | 典型 Qt / C++ 截图工具 | 典型 Electron / WebView2 工具 |
 | :--- | :---: | :---: | :---: |
 | **后台托盘私有内存** | **`~1.94 MB`（WS `172 KB`）** | `45 – 90 MB` | `150 – 320 MB` |
-| **冷启动响应速度** | **`~12 ms`** | `150 – 400 ms` | `600 – 1,800 ms` |
-| **安装包 / 分发形态** | **单个 `9.61 MB` 绿色 `.exe`** | `60 – 150 MB`（数十个 Qt DLL） | `120 – 250 MB`（Chromium + Node） |
+| **冷启动响应速度** | **`~11 ms`** | `150 – 400 ms` | `600 – 1,800 ms` |
+| **安装包 / 分发形态** | **单个 `11.59 MB` 绿色 `.exe`** | `60 – 150 MB`（数十个 Qt DLL） | `120 – 250 MB`（Chromium + Node） |
 | **空闲态 GPU / 显存占用** | **`0 MB`（未加载 `d3d11/dxgi/d2d1`）** | 常驻渲染上下文 | 常驻 GPU 进程 + 合成器 |
 
 ### 为什么能做到 `< 2 MB` 极低驻留？
@@ -146,10 +165,11 @@ SwiftPin 完整内置并解锁了现代截图生产力工具的全部核心能�
     <td width="50%" valign="top">
       <h3>✏️ 13 种矢量标注工具（支持二次编辑）</h3>
       <ul>
-        <li><strong>图形与线条</strong>：几何（矩形圆角 / 椭圆 / 扇形 / 圆环）、折线（曲线 / 波浪线 / 6 种端点）、箭头（10 种形态 / 贝塞尔弯曲 / 行内注释）、铅笔（角度吸附与平滑）、荧光笔（正片叠底 / 半透明）。</li>
-        <li><strong>序号与文本</strong>：序号标注（5 种编号形式 / 5 种外观 / 全局自增与自动补号）、矢量文本（描边 / 背景色 / 指向箭头 / RTL 排版）。</li>
-        <li><strong>离线智能擦除 &amp; 自动隐私马赛克</strong>：马赛克工具集成像素化、高斯模糊、纯色填充与 <strong>100% 本地离线 Telea FMM 智能擦除</strong>；自动马赛克可离线检测手机号、邮箱、IP、URL、二维码与头像并一键脱敏。</li>
-        <li><strong>聚焦与版权</strong>：多区域并集聚光灯、局部放大镜标注、支持时间变量模板的动态水印、橡皮擦、完整撤销/重做与非破坏性二次编辑。</li>
+        <li><strong>纯 GPU Direct2D 1.1 实时渲染 + 鼠标滚轮直调</strong>：全部 13 种工具在交互期直接由 GPU Direct2D 1.1 渲染（<code>0.09–0.14 ms/帧</code>）；支持 <strong>滚轮 / <code>Ctrl+滚轮</code> / <code>Shift+滚轮</code></strong> 实时调节线宽、字号、马赛克强度、倍率与透明度（含二次编辑选中项），伴随<strong>真实像素光标预览环</strong>与<strong>液态玻璃 HUD 胶囊提示</strong>，以及工具栏近距自动半透明避让。</li>
+        <li><strong>图形与线条</strong>：几何（矩形圆角 / 椭圆 / 扇形 / 圆环）、折线（曲线 / 波浪线 / 6 种端点）、箭头（10 种形态 / 贝塞尔弯曲 / 行内注释）、铅笔（Catmull-Rom 3 级平滑与角度吸附）、荧光笔（GPU 正片叠底 / 半透明）。</li>
+        <li><strong>序号与文本</strong>：序号标注（5 种编号形式 / 5 种外观 / 实时光标幽灵序号预览）、矢量文本（DirectWrite 选区光标 / 原生中文 IME 输入法跟随 / 描边 / 背景色 / 指向箭头）。</li>
+        <li><strong>离线智能擦除 &amp; 自动隐私马赛克</strong>：马赛克工具集成 GPU 像素化、GPU 高斯模糊、纯色填充与 <strong>异步局部 ROI 离线 Telea FMM 智能擦除</strong>；自动马赛克可离线检测手机号、邮箱、IP、URL、二维码与头像并一键脱敏。</li>
+        <li><strong>聚焦与版权</strong>：多区域并集聚光灯、纯 GPU 局部放大镜标注、支持时间变量模板的动态水印、橡皮擦、完整撤销/重做与非破坏性二次编辑。</li>
       </ul>
     </td>
   </tr>
@@ -157,7 +177,7 @@ SwiftPin 完整内置并解锁了现代截图生产力工具的全部核心能�
     <td width="50%" valign="top">
       <h3>📌 7 种桌面贴图与多维管理</h3>
       <ul>
-        <li><strong>图片贴图 + 贴图内 OCR 划选标记</strong>：缩放、透明度、旋转翻转、灰度反色、亮度、永久裁剪、<code>Space</code> 二次标注；贴图内可直接划选 OCR 文字并弹出 <strong>5 色高亮 / 波浪线 / 下划线 / 删除线</strong> 快捷标记。</li>
+        <li><strong>图片贴图 + 贴图内 OCR 划选标记</strong>：<code>SetWindowPos</code> 零重绘 240 Hz 极速拖动、缓存 DIB + SIMD 缩放、透明度、旋转翻转、灰度反色、亮度、永久裁剪、<code>Space</code> 二次标注；贴图内可直接划选 OCR 文字并弹出液态玻璃 <strong>复制 · 翻译 · 5 色高亮 / 波浪线 / 下划线 / 删除线</strong> 快捷标记条。</li>
         <li><strong>文本 / 颜色 / 文件启动器</strong>：富文本 &amp; HTML 卡片、色块卡片（点击取色）、多文件悬浮启动器贴图。</li>
         <li><strong>动图 &amp; 实时窗口画中画 &amp; 公式</strong>：GIF / APNG / WebP 动图贴图（<code>0.1–8×</code> 倍速与逐帧步进）；<strong>DWM 实时窗口画中画</strong>（原窗口被遮挡仍实时刷新 + 一键定格转图）；矢量 LaTeX 公式贴图。</li>
         <li><strong>工作流增强</strong>：鼠标穿透与悬浮控制条、缩略图 ROI 局部监视模式、贴图分组、最近关闭历史恢复、<code>Ctrl</code> 多选自动对齐、快速摇晃贴图隐藏其他贴图。</li>
@@ -177,11 +197,11 @@ SwiftPin 完整内置并解锁了现代截图生产力工具的全部核心能�
     <td width="50%" valign="top">
       <h3>🔍 离线 OCR、20+ 条码与 AI 套件</h3>
       <ul>
-        <li><strong>离线 WinRT OCR</strong>：调用 Windows 系统原生离线文字识别，支持智能分段、合并换行、中英标点规范化与竖排文本顺序。</li>
-        <li><strong>QR + 20+ 种工业条码（100% 离线）</strong>：纯 Rust <code>rqrr</code> + <code>rxing</code> 识别 Code128 / 39 / 93、EAN-8/13、UPC-A/E、ITF、Codabar、DataMatrix、PDF417、Aztec 等（自动支持 90° 旋转）。</li>
+        <li><strong>异步液态玻璃离线 WinRT OCR</strong>：<code>&lt; 12 ms</code> 瞬开窗口，零 UI 阻塞；内置小图 2× Catmull-Rom 自动超分 + 边缘自适应补边、Live Text 图上划选与右侧编辑区 1:1 双向定位高亮、智能分段、合并换行、中英标点规范化与竖排文本顺序。</li>
+        <li><strong>QR + 20+ 种工业条码（100% 离线）</strong>：选区松手后台异步 <code>rqrr</code> 毫秒级二维码识别（零卡顿），并内置纯 Rust <code>rxing</code> 支持 Code128 / 39 / 93、EAN-8/13、UPC-A/E、ITF、Codabar、DataMatrix、PDF417、Aztec 等（自动支持 90° 旋转）。</li>
         <li><strong>AI 翻译与表格 / 公式 / 文档识别</strong>：
           <ul>
-            <li><strong>翻译</strong>：17+ 语言、图文对照与原位图到图渲染（同步缩放），开箱即用或自配 OpenAI / Ollama / 有道 / 百度。</li>
+            <li><strong>液态玻璃 AI 翻译</strong>：18 种语言、图译图原位 WCAG ≥ 4.5:1 覆盖 / 图译文对照 / 双屏同步缩放、<code>Space</code> 按住瞬时对比原图、单次批量翻译 + 850 ms 免费源对冲竞速，支持 OpenAI / DeepSeek / Gemini / 本地 Ollama SSE 流式输出及有道 / 百度，一键「贴到桌面」。</li>
             <li><strong>表格识别 (<code>Shift+Q</code>)</strong>：可编辑网格（合并/拆分/排序），导出原生 <code>.xlsx</code> / <code>.csv</code>。</li>
             <li><strong>公式识别 (<code>Shift+F</code>)</strong>：多公式提取，7 种定界符 × 7 种复制格式（LaTeX / 纯文本 / 图像 / MathML / AsciiMath / Typst / Word OMML）与 DOCX / SVG / PNG 导出。</li>
             <li><strong>文档识别 (<code>Shift+E</code>)</strong>：双栏版面还原，导出 <code>.docx</code> / <code>.pdf</code> / <code>.tex</code> / <code>.md</code>。</li>
@@ -249,6 +269,7 @@ SwiftPin 完整内置并解锁了现代截图生产力工具的全部核心能�
 | :--- | :--- | :--- | :--- |
 | <kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Tab</kbd> | 切换窗口元素检测 / 切换 4 种截图模式 | <kbd>Alt</kbd> / <kbd>C</kbd> / <kbd>Shift</kbd> | 放大镜十字辅助线 / 取色 / 切换色值格式 |
 | <kbd>Shift</kbd> + <kbd>1</kbd>..<kbd>0</kbd> / <kbd>-</kbd> / <kbd>=</kbd> / <kbd>[</kbd> | 快速切换全部 13 种矢量标注工具 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd> / <kbd>Shift</kbd>+<kbd>Z</kbd> | 撤销 / 重做 / 清空标注 |
+| <kbd>滚轮</kbd> / <kbd>Ctrl</kbd>+<kbd>滚轮</kbd> | 13 工具实时调节线宽/字号/强度/透明度（含选中项） | <kbd>Space</kbd>+拖动 / <kbd>Alt</kbd>+拖动 | 拖动中实时平移选区 / 中心对称缩放选区 |
 | <kbd>L</kbd> / <kbd>G</kbd> | 长截图（`A` 自动滚动、`J`/`K` 裁剪）/ 屏幕录制 | <kbd>Shift</kbd>+<kbd>C</kbd> / <kbd>Q</kbd> / <kbd>Ctrl</kbd>+<kbd>Q</kbd> | 离线 OCR / 二维码条码 / AI 截图翻译 |
 | <kbd>Shift</kbd>+<kbd>Q</kbd> / <kbd>F</kbd> / <kbd>E</kbd> | 表格识别 / 公式识别 / 文档识别 | <kbd>Alt</kbd>+<kbd>W</kbd> / <kbd>Alt</kbd>+<kbd>D</kbd> | 实时窗口画中画贴图 / 多图拼接窗口 |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> / <kbd>Enter</kbd> | 贴图到桌面 / 复制并完成 | <kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | 现代保存窗口 / 快速保存 |
@@ -276,7 +297,7 @@ SwiftPin 完整内置并解锁了现代截图生产力工具的全部核心能�
 git clone https://github.com/Hukerr/SwiftPin.git
 cd SwiftPin
 
-# 1. 运行全部 7 个 Crate 的 147 项单元测试与集成测试（强制 0 警告）
+# 1. 运行全部 7 个 Crate 的 170 项单元测试与集成测试（强制 0 警告）
 $env:RUSTFLAGS = "-D warnings"
 cargo test --workspace --locked
 
@@ -297,7 +318,10 @@ cargo build --release --locked -p app-shell
 swiftpin.exe --version                                           # 打印版本号
 swiftpin.exe --help                                              # 打印命令行帮助
 swiftpin.exe --bench-idle                                        # 运行 500ms 托盘休眠实测，输出启动耗时/内存/DLL JSON 报告
+swiftpin.exe --bench-capture                                     # 运行多屏捕获、GPU 标注帧率、park_warm 与极速复制压测报告
 swiftpin.exe --preview-settings out.png dark 0                   # 离线无头渲染液态玻璃设置预览图 (dark|light, tab 0..12)
+swiftpin.exe --preview-ocr out.png dark                          # 离线无头渲染液态玻璃异步 OCR 预览图 (dark|light)
+swiftpin.exe --preview-translate out.png dark                    # 离线无头渲染液态玻璃 AI 翻译预览图 (dark|light)
 swiftpin.exe -r "pixpin.screenShotAndCopy()"                     # 在常驻实例中执行内联 JS 脚本（兼容 pixpin.* / swiftpin.*）
 swiftpin.exe -f "C:\scripts\workflow.js"                         # 执行 UTF-8（支持 BOM）JS 脚本文件
 swiftpin.exe --pin-file "C:\images\demo.png"                     # 直接将指定图片/动图/文件贴图到桌面
@@ -366,7 +390,7 @@ folder_path = "C:\\Users\\YourName\\OneDrive\\SwiftPinSync"
 <a id="architecture"></a>
 ## 🏗️ 7-Crate 原生架构与零驻留状态机
 
-SwiftPin 采用清晰解耦的 **7-Crate Cargo Workspace** 架构：主壳层 `app-shell` 保持极简事件编排，5 大引擎按需惰性拉起，所有共享数据模型沉淀在零 GUI 依赖的 `core-types` 中。热路径引擎（`capture-engine` / `screen-recorder` / `ocr-barcode`）使用 `opt-level = 3` 释放 SIMD 极限吞吐，其余模块以 `opt-level = "z" + fat LTO + strip` 压缩二进制体积。
+SwiftPin 采用清晰解耦的 **7-Crate Cargo Workspace** 架构：主壳层 `app-shell` 保持极简事件编排，5 大引擎按需惰性拉起，所有共享数据模型沉淀在零 GUI 依赖的 `core-types` 中。全部 6 个热路径引擎与计算 Crate（`capture-engine` / `render-canvas` / `pin-manager` / `core-types` / `ocr-barcode` / `screen-recorder`）使用 `opt-level = 3` 释放 SIMD 极限吞吐，`app-shell` 以 `opt-level = "z" + fat LTO + strip` 压缩二进制体积。
 
 ```mermaid
 flowchart TB

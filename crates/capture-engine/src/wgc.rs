@@ -25,7 +25,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoIncrementMTAUsage, CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -33,7 +35,18 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
 use windows::core::{IInspectable, Interface, Ref};
 
-const WGC_FRAME_TIMEOUT: Duration = Duration::from_millis(450);
+const WGC_WINDOW_FRAME_TIMEOUT: Duration = Duration::from_millis(450);
+const WGC_MONITOR_FALLBACK_TIMEOUT: Duration = Duration::from_millis(120);
+
+/// Pin the process-global WinRT Multithreaded Apartment (MTA) lazily on first WGC usage so
+/// transient worker threads calling `CoUninitialize()` NEVER drop the process MTA refcount
+/// to zero while `Windows.Graphics.Capture`'s background DWM threadpool is still tearing down
+/// `Direct3D11CaptureFramePool` / `GraphicsCaptureSession` COM objects (prevents `0xc0000005`
+/// access violation after parallel WGC captures!). Zero overhead when WGC is never invoked.
+fn ensure_process_mta_pinned() {
+    static MTA_PINNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let _ = MTA_PINNED.get_or_init(|| unsafe { CoIncrementMTAUsage().is_ok() });
+}
 
 struct ComGuard {
     should_uninit: bool,
@@ -41,6 +54,7 @@ struct ComGuard {
 
 impl ComGuard {
     fn init_mta() -> Self {
+        ensure_process_mta_pinned();
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         // S_OK or S_FALSE means we incremented COM init count; RPC_E_CHANGED_MODE means
         // the calling thread is already STA (still valid for free-threaded WGC!).
@@ -168,6 +182,7 @@ fn readback_d3d11_texture_bgra(
 fn capture_item_single_frame(
     item: &GraphicsCaptureItem,
     include_cursor: bool,
+    timeout: Duration,
 ) -> Result<(u32, u32, Vec<u8>), CaptureError> {
     let size = item
         .Size()
@@ -217,7 +232,7 @@ fn capture_item_single_frame(
         return Err(CaptureError::Wgc(format!("StartCapture failed: {e}")));
     }
 
-    let wait_res = rx.recv_timeout(WGC_FRAME_TIMEOUT);
+    let wait_res = rx.recv_timeout(timeout);
 
     let capture_res = match wait_res {
         Ok(()) => {
@@ -244,6 +259,11 @@ fn capture_item_single_frame(
     let _ = frame_pool.RemoveFrameArrived(token);
     let _ = session.Close();
     let _ = frame_pool.Close();
+    drop(session);
+    drop(frame_pool);
+    drop(winrt_device);
+    drop(context);
+    drop(device);
 
     capture_res
 }
@@ -286,7 +306,8 @@ pub fn capture_window_wgc(hwnd_raw: u64, include_cursor: bool) -> Result<BgraFra
     let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
         .map_err(|e| CaptureError::Wgc(format!("CreateForWindow(0x{hwnd_raw:x}) failed: {e}")))?;
 
-    let (w, h, bytes) = capture_item_single_frame(&item, include_cursor)?;
+    let (w, h, bytes) =
+        capture_item_single_frame(&item, include_cursor, WGC_WINDOW_FRAME_TIMEOUT)?;
     let mut frame = BgraFrame::from_vec(w, h, w * 4, bytes)
         .ok_or_else(|| CaptureError::Wgc("failed to construct WGC BgraFrame".into()))?;
 
@@ -347,7 +368,8 @@ pub fn capture_monitor_wgc(
     let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmonitor) }
         .map_err(|e| CaptureError::Wgc(format!("CreateForMonitor failed: {e}")))?;
 
-    let (w, h, bytes) = capture_item_single_frame(&item, include_cursor)?;
+    let (w, h, bytes) =
+        capture_item_single_frame(&item, include_cursor, WGC_MONITOR_FALLBACK_TIMEOUT)?;
     let mut frame = BgraFrame::from_vec(w, h, w * 4, bytes)
         .ok_or_else(|| CaptureError::Wgc("failed to construct WGC monitor frame".into()))?;
     frame.origin = monitor.bounds.origin();

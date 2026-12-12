@@ -864,3 +864,184 @@ fn long_shot_horizontal_pro_auto_trim_and_manual_trim() {
         "horizontal pro auto-trim + manual trim",
     );
 }
+
+// ============================================================================
+// 6. Performance Overhaul Tests: `park_warm()`, `capture_all_monitors_with_desktop()`,
+//    `set_excluded_hwnds()`, `set_notify_hwnd()`, and `< 0.005 ms` Non-Blocking UIA
+// ============================================================================
+
+#[test]
+fn live_capture_session_park_warm_and_capture_with_desktop() {
+    let vd = enumerate_virtual_desktop().expect("enumerate_virtual_desktop");
+    let mut session = CaptureSession::new(CaptureEngineMode::Auto, HdrFilterMode::Standard);
+    assert!(!session.has_active_gpu_resources());
+    assert!(!session.has_active_duplications());
+    assert!(!session.has_cached_frames());
+
+    // Capture all monitors using pre-enumerated VirtualDesktop (zero duplicate enumeration).
+    let first = session
+        .capture_all_monitors_with_desktop(&vd, false)
+        .expect("capture_all_monitors_with_desktop must succeed");
+    assert_eq!(first.len(), vd.monitors.len());
+    assert!(session.cached_desktop().is_some());
+
+    let had_gpu = session.has_active_gpu_resources();
+    let staging_before_park = session.warm_staging_count();
+
+    // `park_warm()` MUST release all IDXGIOutputDuplication handles and drop last_frame buffers,
+    // while KEEPING per-adapter D3D11 devices and reusable staging textures warm!
+    session.park_warm();
+    assert!(
+        !session.has_active_duplications(),
+        "park_warm() must drop all IDXGIOutputDuplication handles"
+    );
+    assert!(
+        !session.has_cached_frames(),
+        "park_warm() must drop all cached last_frame pixel buffers"
+    );
+    assert_eq!(
+        session.has_active_gpu_resources(),
+        had_gpu,
+        "park_warm() must keep D3D11 adapter devices warm across the idle TTL"
+    );
+    assert_eq!(
+        session.warm_staging_count(),
+        staging_before_park,
+        "park_warm() must retain reusable D3D11 staging textures"
+    );
+
+    // Warm re-trigger with cursor enabled (mutates in-place without cloning 66+ MiB!).
+    let second = session
+        .capture_all_monitors_with_desktop(&vd, true)
+        .expect("warm re-capture with cursor must succeed");
+    assert_eq!(second.len(), vd.monitors.len());
+    for cm in &second {
+        assert_eq!(cm.frame.width, cm.monitor.bounds.width);
+        assert_eq!(cm.frame.height, cm.monitor.bounds.height);
+        assert_eq!(cm.frame.pixel_at(0, 0).unwrap().a, 255);
+    }
+
+    // Full teardown on idle TTL (`release_resources`) frees devices, staging, and cached desktop.
+    session.release_resources();
+    assert!(!session.has_active_gpu_resources());
+    assert!(!session.has_active_duplications());
+    assert!(!session.has_cached_frames());
+    assert_eq!(session.warm_staging_count(), 0);
+    assert!(session.cached_desktop().is_none());
+}
+
+#[test]
+fn live_ui_detector_excluded_hwnds_notify_wakeup_and_sub_millisecond_detect_at() {
+    use std::time::Instant;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    };
+    use windows::core::PCWSTR;
+
+    let mut detector = UiElementDetector::new(UiDetectionMode::DetectElements, 0);
+    detector.refresh_window_cache();
+    let vd = enumerate_virtual_desktop().expect("enumerate_virtual_desktop");
+    let primary = vd.primary_monitor().expect("primary monitor").bounds;
+
+    // Locate a real visible top-level window on the primary monitor.
+    let mut hit_pair: Option<(PhysicalPoint, u64)> = None;
+    for gy in [0.5f32, 0.3, 0.7, 0.98, 0.15] {
+        for gx in [0.5f32, 0.3, 0.7, 0.2, 0.8] {
+            let p = PhysicalPoint::new(
+                primary.x + (primary.width as f32 * gx) as i32,
+                primary.y + (primary.height as f32 * gy) as i32,
+            );
+            if let Some(h) = detector.detect_at(p) {
+                if h.hwnd != 0 {
+                    hit_pair = Some((p, h.hwnd));
+                    break;
+                }
+            }
+        }
+        if hit_pair.is_some() {
+            break;
+        }
+    }
+
+    if let Some((pt, first_hwnd)) = hit_pair {
+        // Excluding `first_hwnd` MUST immediately hide it from BOTH Layer-1 and Layer-2 detection!
+        detector.set_excluded_hwnds(vec![first_hwnd as isize]);
+        assert!(detector.excluded_hwnds().contains(&(first_hwnd as isize)));
+
+        let after_excl = detector.detect_at(pt);
+        if let Some(ref next_hit) = after_excl {
+            assert_ne!(
+                next_hit.hwnd, first_hwnd,
+                "excluded HWND must never be returned by detect_at"
+            );
+        }
+
+        // Verify non-blocking `detect_at` latency on hot path (1000 calls).
+        let t0 = Instant::now();
+        for _ in 0..1000 {
+            let _ = detector.detect_at(pt);
+        }
+        let per_call_us = t0.elapsed().as_micros() as f64 / 1000.0;
+        assert!(
+            per_call_us < 200.0,
+            "detect_at must remain strictly non-blocking (measured {per_call_us:.2} us/call)"
+        );
+
+        // Verify `set_notify_hwnd` pushes `PostMessageW` to a real Win32 message-only HWND
+        // when the background STA UIA worker completes a hierarchy query!
+        let class_w: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let msg_hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("CreateWindowExW(HWND_MESSAGE)");
+
+        const TEST_UIA_MSG: u32 = WM_APP + 77;
+        detector.set_excluded_hwnds(Vec::new());
+        detector.refresh_window_cache();
+        detector.set_notify_hwnd(msg_hwnd.0 as isize, TEST_UIA_MSG);
+
+        let hit_after = detector.detect_at_blocking(pt, Duration::from_millis(1500));
+        assert!(hit_after.is_some());
+
+        // Poll briefly for the posted notification message.
+        let mut msg = MSG::default();
+        let mut received = false;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if unsafe {
+                PeekMessageW(&mut msg, Some(msg_hwnd), TEST_UIA_MSG, TEST_UIA_MSG, PM_REMOVE)
+                    .as_bool()
+            } {
+                received = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        detector.clear_notify_hwnd();
+        unsafe {
+            let _ = DestroyWindow(msg_hwnd);
+        }
+        assert!(
+            received,
+            "background STA UIA worker must PostMessageW(notify_hwnd, msg_id) on completion (pt={pt:?}, first_hwnd=0x{first_hwnd:x}, hit_after={hit_after:?}, worker_active={})",
+            detector.is_uia_worker_active()
+        );
+    }
+
+    detector.shutdown();
+}

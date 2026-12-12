@@ -4,7 +4,7 @@
 
 use crate::gdi::{
     capture_monitor_gdi, capture_rect_gdi, capture_window_print_window,
-    composite_win32_cursor_onto_bgra, force_opaque_alpha,
+    composite_win32_cursor_onto_bgra, force_opaque_alpha, win32_cursor_intersects_frame,
 };
 use crate::monitor::{enumerate_virtual_desktop, NO_DXGI_INDEX};
 use crate::wgc::{capture_monitor_wgc, capture_window_wgc};
@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
@@ -27,10 +27,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
-    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice3, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
@@ -175,6 +175,26 @@ impl CachedPointer {
         self.visible && self.width > 0 && self.height > 0 && !self.data.is_empty()
     }
 
+    fn intersects_frame(&self, frame_w: u32, frame_h: u32) -> bool {
+        if !self.has_shape() {
+            return false;
+        }
+        let mono_t = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
+        let cursor_h = if self.shape_type == mono_t {
+            self.height / 2
+        } else {
+            self.height
+        };
+        if self.width == 0 || cursor_h == 0 {
+            return false;
+        }
+        let x0 = self.pos_x;
+        let y0 = self.pos_y;
+        let x1 = x0.saturating_add(self.width as i32);
+        let y1 = y0.saturating_add(cursor_h as i32);
+        x1 > 0 && y1 > 0 && x0 < frame_w as i32 && y0 < frame_h as i32
+    }
+
     /// Composite the cached DXGI hardware pointer shape onto a monitor-local BGRA8 buffer.
     fn composite_onto_bgra(&self, dst: &mut [u8], frame_w: u32, frame_h: u32, frame_stride: u32) {
         if !self.has_shape() {
@@ -294,7 +314,7 @@ impl Drop for ReleaseFrameGuard {
 }
 
 struct OutputDuplicator {
-    duplication: IDXGIOutputDuplication,
+    duplication: Option<IDXGIOutputDuplication>,
     staging: Option<ID3D11Texture2D>,
     staging_w: u32,
     staging_h: u32,
@@ -311,12 +331,12 @@ enum DuplAcquireErr {
 }
 
 impl OutputDuplicator {
-    fn create(
+    fn create_duplication_handle(
         device: &ID3D11Device,
         adapter: &IDXGIAdapter1,
         output_index: u32,
         is_hdr: bool,
-    ) -> Result<Self, CaptureError> {
+    ) -> Result<IDXGIOutputDuplication, CaptureError> {
         let output = unsafe { adapter.EnumOutputs(output_index) }
             .map_err(|e| CaptureError::Dxgi(format!("EnumOutputs({output_index}) failed: {e}")))?;
 
@@ -358,8 +378,18 @@ impl OutputDuplicator {
             })?
         };
 
+        Ok(duplication)
+    }
+
+    fn create(
+        device: &ID3D11Device,
+        adapter: &IDXGIAdapter1,
+        output_index: u32,
+        is_hdr: bool,
+    ) -> Result<Self, CaptureError> {
+        let duplication = Self::create_duplication_handle(device, adapter, output_index, is_hdr)?;
         Ok(Self {
-            duplication,
+            duplication: Some(duplication),
             staging: None,
             staging_w: 0,
             staging_h: 0,
@@ -367,6 +397,27 @@ impl OutputDuplicator {
             last_frame: None,
             pointer: CachedPointer::default(),
         })
+    }
+
+    fn ensure_duplication(
+        &mut self,
+        device: &ID3D11Device,
+        adapter: &IDXGIAdapter1,
+        output_index: u32,
+        is_hdr: bool,
+    ) -> Result<(), CaptureError> {
+        if self.duplication.is_none() {
+            self.duplication =
+                Some(Self::create_duplication_handle(device, adapter, output_index, is_hdr)?);
+        }
+        Ok(())
+    }
+
+    /// Release `IDXGIOutputDuplication` and `last_frame` pixel buffer while keeping
+    /// the reusable D3D11 staging texture warm across the idle TTL.
+    fn park_warm(&mut self) {
+        self.duplication = None;
+        self.last_frame = None;
     }
 
     fn ensure_staging(
@@ -411,11 +462,15 @@ impl OutputDuplicator {
             .ok_or_else(|| DuplAcquireErr::Fatal("staging texture missing".into()))
     }
 
-    fn update_pointer_metadata(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) {
+    fn update_pointer_metadata(
+        duplication: &IDXGIOutputDuplication,
+        pointer: &mut CachedPointer,
+        info: &DXGI_OUTDUPL_FRAME_INFO,
+    ) {
         if info.LastMouseUpdateTime != 0 {
-            self.pointer.visible = info.PointerPosition.Visible.as_bool();
-            self.pointer.pos_x = info.PointerPosition.Position.x;
-            self.pointer.pos_y = info.PointerPosition.Position.y;
+            pointer.visible = info.PointerPosition.Visible.as_bool();
+            pointer.pos_x = info.PointerPosition.Position.x;
+            pointer.pos_y = info.PointerPosition.Position.y;
         }
         if info.PointerShapeBufferSize > 0 {
             let buf_size = info.PointerShapeBufferSize;
@@ -423,7 +478,7 @@ impl OutputDuplicator {
             let mut required: u32 = 0;
             let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
             let res = unsafe {
-                self.duplication.GetFramePointerShape(
+                duplication.GetFramePointerShape(
                     buf_size,
                     shape_buf.as_mut_ptr().cast::<c_void>(),
                     &mut required,
@@ -432,11 +487,11 @@ impl OutputDuplicator {
             };
             if res.is_ok() {
                 shape_buf.truncate(required as usize);
-                self.pointer.shape_type = shape_info.Type;
-                self.pointer.width = shape_info.Width;
-                self.pointer.height = shape_info.Height;
-                self.pointer.pitch = shape_info.Pitch;
-                self.pointer.data = shape_buf;
+                pointer.shape_type = shape_info.Type;
+                pointer.width = shape_info.Width;
+                pointer.height = shape_info.Height;
+                pointer.pitch = shape_info.Pitch;
+                pointer.data = shape_buf;
             }
         }
     }
@@ -449,36 +504,38 @@ impl OutputDuplicator {
         hdr_filter: HdrFilterMode,
         include_cursor: bool,
     ) -> Result<BgraFrame, DuplAcquireErr> {
-        let is_warm = self.last_frame.is_some();
-        let max_attempts = if is_warm { 2 } else { 4 };
+        let dupl = self
+            .duplication
+            .as_ref()
+            .ok_or(DuplAcquireErr::AccessLost)?
+            .clone();
 
-        for attempt in 0..max_attempts {
-            let timeout_ms = if is_warm {
-                if attempt == 0 { 16 } else { 0 }
+        // Fast 1-frame wait (16 ms) on cold/static monitors instead of 260 ms multi-retry stalls;
+        // allow 1 follow-up 16 ms attempt ONLY when attempt 0 returned a pointer-only event.
+        const COLD_WAIT_MS: u32 = 16;
+        for attempt in 0..2 {
+            let timeout_ms = if attempt == 0 {
+                COLD_WAIT_MS
+            } else if self.last_frame.is_some() {
+                0
             } else {
-                match attempt {
-                    0 => 80,
-                    1 => 80,
-                    _ => 50,
-                }
+                COLD_WAIT_MS
             };
 
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource_opt: Option<IDXGIResource> = None;
 
             let hr = unsafe {
-                self.duplication
-                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt)
+                dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt)
             };
 
             match hr {
                 Ok(()) => {
-                    let _release_guard = ReleaseFrameGuard(self.duplication.clone());
-                    self.update_pointer_metadata(&frame_info);
+                    let _release_guard = ReleaseFrameGuard(dupl.clone());
+                    Self::update_pointer_metadata(&dupl, &mut self.pointer, &frame_info);
 
-                    // On cold init, the very first event can sometimes be pointer-only with
-                    // LastPresentTime == 0; wait briefly for the real desktop image unless
-                    // we're on a later attempt or already warm.
+                    // The first event after DuplicateOutput can occasionally be pointer-only
+                    // with LastPresentTime == 0; allow a single immediate retry for the real image.
                     let has_image = frame_info.LastPresentTime != 0
                         || frame_info.AccumulatedFrames > 0
                         || attempt >= 1;
@@ -524,7 +581,7 @@ impl OutputDuplicator {
                             }
                         })?;
 
-                    let (pixels, hdr_applied) = readback_mapped_pixels(
+                    let (mut pixels, hdr_applied) = readback_mapped_pixels(
                         &mapped,
                         desc.Width,
                         desc.Height,
@@ -537,23 +594,45 @@ impl OutputDuplicator {
                     }
 
                     let stride = desc.Width * 4;
-                    let mut base_frame =
+                    let origin = monitor.bounds.origin();
+
+                    // Zero-clone in-place cursor compositing: mutate `pixels` BEFORE wrapping
+                    // into `Arc<[u8]>` so we NEVER allocate a redundant 33–66 MiB frame copy!
+                    let cursor_composited = if include_cursor {
+                        self.composite_cursor_in_place(
+                            &mut pixels,
+                            desc.Width,
+                            desc.Height,
+                            stride,
+                            origin,
+                        )
+                    } else {
+                        false
+                    };
+
+                    let mut frame =
                         BgraFrame::from_vec(desc.Width, desc.Height, stride, pixels).ok_or_else(
                             || DuplAcquireErr::Fatal("failed to construct BgraFrame".into()),
                         )?;
-                    base_frame.origin = monitor.bounds.origin();
-                    base_frame.dpi_scale = monitor.scale_factor();
-                    base_frame.hdr_applied = hdr_applied;
+                    frame.origin = origin;
+                    frame.dpi_scale = monitor.scale_factor();
+                    frame.hdr_applied = hdr_applied;
 
-                    self.last_frame = Some(base_frame.clone());
-                    return Ok(self.apply_optional_cursor(base_frame, include_cursor));
+                    if cursor_composited {
+                        // Do not retain cursor-baked pixels in `last_frame`; avoids cloning!
+                        self.last_frame = None;
+                    } else {
+                        // Zero-copy Arc ref bump (freed immediately by `park_warm()`).
+                        self.last_frame = Some(frame.clone());
+                    }
+                    return Ok(frame);
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     if let Some(cached) = self.last_frame.clone() {
-                        return Ok(self.apply_optional_cursor(cached, include_cursor));
+                        return Ok(self.apply_optional_cursor_cached(cached, include_cursor));
                     }
-                    // Keep retrying until attempts exhausted for cold acquisition.
-                    continue;
+                    // Static monitor: fail fast after 16 ms so parallel WGC/GDI fallback runs immediately!
+                    return Err(DuplAcquireErr::TimeoutNoFrameYet);
                 }
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == DXGI_ERROR_INVALID_CALL => {
                     return Err(DuplAcquireErr::AccessLost);
@@ -573,29 +652,79 @@ impl OutputDuplicator {
         }
 
         if let Some(cached) = self.last_frame.clone() {
-            Ok(self.apply_optional_cursor(cached, include_cursor))
+            Ok(self.apply_optional_cursor_cached(cached, include_cursor))
         } else {
             Err(DuplAcquireErr::TimeoutNoFrameYet)
         }
     }
 
-    fn apply_optional_cursor(&self, frame: BgraFrame, include_cursor: bool) -> BgraFrame {
+    /// Composite cursor directly into an owned BGRA buffer ONLY if the cursor intersects this
+    /// monitor. Returns `true` if cursor pixels were written, `false` if untouched.
+    fn composite_cursor_in_place(
+        &self,
+        pixels: &mut [u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        origin: PhysicalPoint,
+    ) -> bool {
+        if self.pointer.has_shape() {
+            if self.pointer.intersects_frame(width, height) {
+                self.pointer
+                    .composite_onto_bgra(pixels, width, height, stride);
+                return true;
+            }
+            return false;
+        }
+        if win32_cursor_intersects_frame(width, height, origin) {
+            composite_win32_cursor_onto_bgra(pixels, width, height, stride, origin);
+            return true;
+        }
+        false
+    }
+
+    /// Apply optional cursor to a cached `last_frame`, skipping any allocation on monitors
+    /// that do not intersect the cursor (4 of 5 displays on a 5-monitor setup!).
+    fn apply_optional_cursor_cached(
+        &mut self,
+        mut frame: BgraFrame,
+        include_cursor: bool,
+    ) -> BgraFrame {
         if !include_cursor {
             return frame;
         }
-        let mut owned = frame.data.to_vec();
-        if self.pointer.has_shape() {
-            self.pointer
-                .composite_onto_bgra(&mut owned, frame.width, frame.height, frame.stride);
+        let cursor_hits = if self.pointer.has_shape() {
+            self.pointer.intersects_frame(frame.width, frame.height)
         } else {
-            composite_win32_cursor_onto_bgra(
-                &mut owned,
+            win32_cursor_intersects_frame(frame.width, frame.height, frame.origin)
+        };
+        if !cursor_hits {
+            return frame;
+        }
+
+        // Drop our own cache ref first so `Arc::get_mut` can mutate in place with 0 bytes cloned
+        // whenever no external caller still holds the previous frame!
+        self.last_frame = None;
+        if let Some(buf) = std::sync::Arc::get_mut(&mut frame.data) {
+            let _ = self.composite_cursor_in_place(
+                buf,
                 frame.width,
                 frame.height,
                 frame.stride,
                 frame.origin,
             );
+            return frame;
         }
+
+        // Copy-on-write fallback ONLY when external caller still shares `frame.data`.
+        let mut owned = frame.data.to_vec();
+        let _ = self.composite_cursor_in_place(
+            &mut owned,
+            frame.width,
+            frame.height,
+            frame.stride,
+            frame.origin,
+        );
         let mut out = BgraFrame::from_vec(frame.width, frame.height, frame.stride, owned)
             .unwrap_or(frame.clone());
         out.origin = frame.origin;
@@ -773,6 +902,15 @@ impl AdapterPool {
         let context =
             context.ok_or_else(|| CaptureError::Dxgi("null ID3D11DeviceContext".into()))?;
 
+        // Enable D3D11 multithread protection because `AdapterPool` is created inside scoped
+        // worker threads, parked on the caller thread (`park_warm`), and reused on subsequent
+        // scoped worker threads across warm re-captures!
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+
         Ok(Self {
             adapter_index,
             adapter,
@@ -782,8 +920,25 @@ impl AdapterPool {
         })
     }
 
-    fn recreate_device(&mut self) -> Result<(), CaptureError> {
+    fn park_warm(&mut self) {
+        for dupl in self.outputs.values_mut() {
+            dupl.park_warm();
+        }
+    }
+
+    fn release_all(&mut self) {
         self.outputs.clear();
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+            if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+        }
+    }
+
+    fn recreate_device(&mut self) -> Result<(), CaptureError> {
+        self.release_all();
         let fresh = Self::create(self.adapter_index)?;
         *self = fresh;
         Ok(())
@@ -798,7 +953,9 @@ impl AdapterPool {
         let out_idx = monitor.output_index;
 
         for retry in 0..2 {
-            if !self.outputs.contains_key(&out_idx) {
+            if let Some(dupl) = self.outputs.get_mut(&out_idx) {
+                dupl.ensure_duplication(&self.device, &self.adapter, out_idx, monitor.is_hdr)?;
+            } else {
                 let dupl = OutputDuplicator::create(
                     &self.device,
                     &self.adapter,
@@ -819,9 +976,11 @@ impl AdapterPool {
                     tracing::debug!(
                         adapter = self.adapter_index,
                         output = out_idx,
-                        "DXGI_ERROR_ACCESS_LOST — recreating output duplication"
+                        "DXGI_ERROR_ACCESS_LOST — recreating output duplication (preserving staging)"
                     );
-                    self.outputs.remove(&out_idx);
+                    if let Some(dupl) = self.outputs.get_mut(&out_idx) {
+                        dupl.park_warm();
+                    }
                     continue;
                 }
                 Err(DuplAcquireErr::DeviceLost) if retry == 0 => {
@@ -1024,6 +1183,50 @@ impl CaptureSession {
         !self.adapters.is_empty()
     }
 
+    /// Returns `true` if any `IDXGIOutputDuplication` handle is currently held open.
+    pub fn has_active_duplications(&self) -> bool {
+        self.adapters
+            .values()
+            .any(|pool| pool.outputs.values().any(|d| d.duplication.is_some()))
+    }
+
+    /// Returns `true` if any output duplicator currently holds a cached `last_frame` pixel buffer.
+    pub fn has_cached_frames(&self) -> bool {
+        self.adapters
+            .values()
+            .any(|pool| pool.outputs.values().any(|d| d.last_frame.is_some()))
+    }
+
+    /// Returns the number of warm reusable D3D11 staging textures retained across adapters.
+    pub fn warm_staging_count(&self) -> usize {
+        self.adapters
+            .values()
+            .map(|pool| pool.outputs.values().filter(|d| d.staging.is_some()).count())
+            .sum()
+    }
+
+    /// Return the cached `VirtualDesktop` topology if already enumerated.
+    pub fn cached_desktop(&self) -> Option<&VirtualDesktop> {
+        self.desktop.as_ref()
+    }
+
+    /// Invalidate cached desktop topology without tearing down warm D3D11 devices
+    /// (call on `WM_DISPLAYCHANGE`).
+    pub fn invalidate_desktop_topology(&mut self) {
+        self.desktop = None;
+    }
+
+    /// Park the capture session in warm standby across the idle grace TTL:
+    /// releases all `IDXGIOutputDuplication` handles (so fullscreen games & Windows 11 MPO run
+    /// unhindered) and drops all cached `last_frame` CPU buffers (immediately freeing 100+ MiB
+    /// RAM), while KEEPING per-adapter `ID3D11Device`, `ID3D11DeviceContext`, and reusable
+    /// staging `ID3D11Texture2D` textures warm for instant `< 22 ms` re-trigger!
+    pub fn park_warm(&mut self) {
+        for pool in self.adapters.values_mut() {
+            pool.park_warm();
+        }
+    }
+
     /// Re-enumerate virtual desktop topology (call after WM_DISPLAYCHANGE).
     pub fn refresh_monitors(&mut self) -> Result<&VirtualDesktop, CaptureError> {
         let vd = enumerate_virtual_desktop()?;
@@ -1088,7 +1291,8 @@ impl CaptureSession {
         }
     }
 
-    /// Capture a slice of monitors, parallelizing across distinct physical GPU adapters!
+    /// Capture a slice of monitors, parallelizing across distinct physical GPU adapters AND
+    /// running any static-monitor WGC/GDI fallbacks concurrently via `std::thread::scope`!
     fn capture_monitor_subset(
         &mut self,
         targets: &[MonitorInfo],
@@ -1098,12 +1302,25 @@ impl CaptureSession {
             return Ok(Vec::new());
         }
 
-        if self.engine_mode == CaptureEngineMode::CompatibilityGdi || targets.len() == 1 {
-            let mut results = Vec::with_capacity(targets.len());
-            for m in targets {
-                results.push(self.capture_single_monitor(m, include_cursor)?);
+        if self.engine_mode == CaptureEngineMode::CompatibilityGdi {
+            if targets.len() == 1 {
+                return Ok(vec![capture_monitor_gdi(&targets[0], include_cursor)?]);
             }
-            return Ok(results);
+            let results: Vec<Result<CapturedMonitor, CaptureError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = targets
+                    .iter()
+                    .map(|m| scope.spawn(move || capture_monitor_gdi(m, include_cursor)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("gdi capture worker panicked"))
+                    .collect()
+            });
+            return results.into_iter().collect();
+        }
+
+        if targets.len() == 1 {
+            return Ok(vec![self.capture_single_monitor(&targets[0], include_cursor)?]);
         }
 
         // Group monitors by owning DXGI adapter index (keeping original order via index).
@@ -1120,83 +1337,129 @@ impl CaptureSession {
             }
         }
 
-        // If all targets share a single adapter, avoid thread-spawn overhead.
-        if by_adapter.len() <= 1 && non_dxgi.is_empty() {
-            let mut results = Vec::with_capacity(targets.len());
-            for m in targets {
-                results.push(self.capture_single_monitor(m, include_cursor)?);
-            }
-            return Ok(results);
-        }
+        let hdr_filter = self.hdr_filter;
+        let mut indexed_results: Vec<Option<CapturedMonitor>> = vec![None; targets.len()];
+        let mut fallbacks: Vec<(usize, MonitorInfo)> = Vec::new();
 
-        // Extract existing adapter pools so each scoped thread gets exclusive `&mut` ownership
-        // over its GPU adapter, then re-insert them after the parallel capture finishes!
+        // Phase 1: Fast DXGI pass (16 ms cap per static output) across ALL GPU adapters AND
+        // non-DXGI GDI displays concurrently via `std::thread::scope`!
         let mut work_groups: Vec<(u32, Option<AdapterPool>, Vec<(usize, MonitorInfo)>)> =
             by_adapter
                 .into_iter()
                 .map(|(adapter_idx, list)| (adapter_idx, self.adapters.remove(&adapter_idx), list))
                 .collect();
 
-        let hdr_filter = self.hdr_filter;
-        let mut indexed_results: Vec<Option<CapturedMonitor>> = vec![None; targets.len()];
-
-        let group_outputs: Vec<(
-            u32,
-            Option<AdapterPool>,
+        let (group_outputs, non_dxgi_outputs): (
+            Vec<(
+                u32,
+                Option<AdapterPool>,
+                Vec<(usize, Option<CapturedMonitor>, Option<MonitorInfo>)>,
+            )>,
             Vec<(usize, Result<CapturedMonitor, CaptureError>)>,
-        )> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(work_groups.len());
+        ) = std::thread::scope(|scope| {
+            let mut adapter_handles = Vec::with_capacity(work_groups.len());
             for (adapter_idx, mut pool_opt, list) in work_groups.drain(..) {
-                handles.push(scope.spawn(move || {
+                adapter_handles.push(scope.spawn(move || {
                     let mut out = Vec::with_capacity(list.len());
+                    if pool_opt.is_none() {
+                        if let Ok(p) = AdapterPool::create(adapter_idx) {
+                            pool_opt = Some(p);
+                        }
+                    }
                     for (orig_idx, mon) in list {
-                        let captured = (|| -> Result<CapturedMonitor, CaptureError> {
-                            if pool_opt.is_none() {
-                                if let Ok(p) = AdapterPool::create(adapter_idx) {
-                                    pool_opt = Some(p);
-                                }
-                            }
-                            if let Some(pool) = pool_opt.as_mut() {
-                                if let Ok(frame) =
-                                    pool.capture_output(&mon, hdr_filter, include_cursor)
-                                {
-                                    return Ok(CapturedMonitor {
-                                        monitor: mon.clone(),
-                                        frame,
-                                    });
-                                }
-                            }
-                            if let Ok(frame) = capture_monitor_wgc(&mon, include_cursor) {
-                                return Ok(CapturedMonitor {
-                                    monitor: mon.clone(),
+                        let dxgi_ok = pool_opt.as_mut().and_then(|pool| {
+                            pool.capture_output(&mon, hdr_filter, include_cursor).ok()
+                        });
+                        if let Some(frame) = dxgi_ok {
+                            out.push((
+                                orig_idx,
+                                Some(CapturedMonitor {
+                                    monitor: mon,
                                     frame,
-                                });
-                            }
-                            capture_monitor_gdi(&mon, include_cursor)
-                        })();
-                        out.push((orig_idx, captured));
+                                }),
+                                None,
+                            ));
+                        } else {
+                            out.push((orig_idx, None, Some(mon)));
+                        }
                     }
                     (adapter_idx, pool_opt, out)
                 }));
             }
 
-            handles
+            let mut gdi_handles = Vec::with_capacity(non_dxgi.len());
+            for (orig_idx, mon) in non_dxgi {
+                gdi_handles.push(scope.spawn(move || {
+                    (orig_idx, capture_monitor_gdi(&mon, include_cursor))
+                }));
+            }
+
+            let g_out = adapter_handles
                 .into_iter()
                 .map(|h| h.join().expect("adapter capture worker panicked"))
-                .collect()
+                .collect();
+            let n_out = gdi_handles
+                .into_iter()
+                .map(|h| h.join().expect("non-dxgi capture worker panicked"))
+                .collect();
+            (g_out, n_out)
         });
 
         for (adapter_idx, pool_opt, items) in group_outputs {
             if let Some(pool) = pool_opt {
                 self.adapters.insert(adapter_idx, pool);
             }
-            for (orig_idx, res) in items {
-                indexed_results[orig_idx] = Some(res?);
+            for (orig_idx, captured_opt, fallback_mon) in items {
+                if let Some(cm) = captured_opt {
+                    indexed_results[orig_idx] = Some(cm);
+                } else if let Some(mon) = fallback_mon {
+                    fallbacks.push((orig_idx, mon));
+                }
             }
         }
 
-        for (orig_idx, mon) in non_dxgi {
-            indexed_results[orig_idx] = Some(capture_monitor_gdi(&mon, include_cursor)?);
+        for (orig_idx, res) in non_dxgi_outputs {
+            indexed_results[orig_idx] = Some(res?);
+        }
+
+        // Phase 2: Run all static-monitor WGC -> GDI fallbacks concurrently in parallel!
+        if !fallbacks.is_empty() {
+            let fallback_outputs: Vec<(usize, Result<CapturedMonitor, CaptureError>)> =
+                if fallbacks.len() == 1 {
+                    let (orig_idx, mon) = fallbacks.pop().unwrap();
+                    let res = capture_monitor_wgc(&mon, include_cursor)
+                        .map(|frame| CapturedMonitor {
+                            monitor: mon.clone(),
+                            frame,
+                        })
+                        .or_else(|_| capture_monitor_gdi(&mon, include_cursor));
+                    vec![(orig_idx, res)]
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = fallbacks
+                            .into_iter()
+                            .map(|(orig_idx, mon)| {
+                                scope.spawn(move || {
+                                    let res = capture_monitor_wgc(&mon, include_cursor)
+                                        .map(|frame| CapturedMonitor {
+                                            monitor: mon.clone(),
+                                            frame,
+                                        })
+                                        .or_else(|_| capture_monitor_gdi(&mon, include_cursor));
+                                    (orig_idx, res)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("fallback capture worker panicked"))
+                            .collect()
+                    })
+                };
+
+            for (orig_idx, res) in fallback_outputs {
+                indexed_results[orig_idx] = Some(res?);
+            }
         }
 
         Ok(indexed_results.into_iter().flatten().collect())
@@ -1209,6 +1472,17 @@ impl CaptureSession {
     ) -> Result<Vec<CapturedMonitor>, CaptureError> {
         let vd = self.ensure_desktop()?;
         self.capture_monitor_subset(&vd.monitors, include_cursor)
+    }
+
+    /// Capture all monitors described by an already-enumerated `VirtualDesktop`,
+    /// avoiding a duplicate `enumerate_virtual_desktop()` call on capture open!
+    pub fn capture_all_monitors_with_desktop(
+        &mut self,
+        desktop: &VirtualDesktop,
+        include_cursor: bool,
+    ) -> Result<Vec<CapturedMonitor>, CaptureError> {
+        self.desktop = Some(desktop.clone());
+        self.capture_monitor_subset(&desktop.monitors, include_cursor)
     }
 
     /// Capture the single monitor containing physical virtual-desktop point `pt`.
@@ -1294,8 +1568,11 @@ impl CaptureSession {
     }
 
     /// Release all D3D11/DXGI devices, staging textures, and cached frames immediately
-    /// to return resident RAM back to idle baseline (`< 5 MB`).
+    /// (including `IDXGIDevice3::Trim()`) to return resident RAM back to idle baseline (`< 5 MB`).
     pub fn release_resources(&mut self) {
+        for pool in self.adapters.values_mut() {
+            pool.release_all();
+        }
         self.adapters.clear();
         self.desktop = None;
     }

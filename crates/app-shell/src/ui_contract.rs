@@ -5,11 +5,11 @@
 //! - `settings_ui.rs`
 //! - `feature_windows.rs`
 
-use core_types::config::{CustomCapturePreset, TranslationSystemSettings};
+use core_types::config::{CustomCapturePreset, ProxyConfig, TranslationSystemSettings};
 use core_types::{
     AnnotationScene, AppConfig, ExportOptions, FormulaItem, OcrResult, PhysicalPoint, PhysicalRect,
     RecordingFormat, RgbaFrame, ShotAction, SpecialRect, StructuredDocument, TableDocument,
-    TemplateContext, TranslationResult,
+    TemplateContext, TranslationMode, TranslationResult,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -348,3 +348,164 @@ pub struct FeatureWindowContext<'a> {
     pub initial_formulas: Vec<FormulaItem>,
     pub initial_document: Option<StructuredDocument>,
 }
+
+// ============================================================================
+// 5. Async Liquid Glass OCR / Translation & Preview Contract (`feature_windows.rs`)
+// ============================================================================
+
+/// Alias for `core_types::config::ProxyConfig` used by async Translation launch contracts.
+pub type ProxySettings = ProxyConfig;
+
+/// Callback invoked when the user clicks "翻译此段" inside the Liquid Glass OCR window.
+/// Receives `(selected_or_all_text, latest_ocr_result)`.
+pub type OcrTranslateCallback<'a> = Box<dyn FnMut(String, Option<OcrResult>) + 'a>;
+
+/// Callback invoked when the user clicks "贴到桌面" inside the Liquid Glass Translation window.
+/// Receives the translated `RgbaFrame` to pin onto the desktop immediately.
+pub type PinTranslatedImageCallback<'a> = Box<dyn FnMut(RgbaFrame) + 'a>;
+
+/// Launch contract for the `< 12 ms` Liquid Glass async OCR window (`open_ocr_window_async`).
+///
+/// Opens immediately showing `frame` + glass shimmer while a background worker runs WinRT OCR
+/// and fast QR detection (or reuses `cached_ocr` directly when launched from an Image Pin).
+pub struct OcrAsyncSource<'a> {
+    pub frame: RgbaFrame,
+    pub cached_ocr: Option<OcrResult>,
+    pub initial_lang: Option<String>,
+    pub on_translate_text: Option<OcrTranslateCallback<'a>>,
+}
+
+impl<'a> std::fmt::Debug for OcrAsyncSource<'a> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcrAsyncSource")
+            .field("frame_dims", &(self.frame.width, self.frame.height))
+            .field("has_cached_ocr", &self.cached_ocr.is_some())
+            .field("initial_lang", &self.initial_lang)
+            .field("has_on_translate_text", &self.on_translate_text.is_some())
+            .finish()
+    }
+}
+
+impl<'a> OcrAsyncSource<'a> {
+    pub fn new(frame: RgbaFrame) -> Self {
+        Self {
+            frame,
+            cached_ocr: None,
+            initial_lang: None,
+            on_translate_text: None,
+        }
+    }
+
+    pub fn with_cached_ocr(mut self, ocr: Option<OcrResult>) -> Self {
+        self.cached_ocr = ocr;
+        self
+    }
+
+    pub fn with_initial_lang(mut self, lang: Option<String>) -> Self {
+        self.initial_lang = lang;
+        self
+    }
+
+    pub fn with_translate_callback<F>(mut self, cb: F) -> Self
+    where
+        F: FnMut(String, Option<OcrResult>) + 'a,
+    {
+        self.on_translate_text = Some(Box::new(cb));
+        self
+    }
+}
+
+/// Launch contract for the `< 12 ms` Liquid Glass async AI Translation window
+/// (`open_translation_window_async`).
+///
+/// Opens immediately showing `frame` + glass shimmer while a background worker runs OCR (unless
+/// `cached_ocr` / `initial_source_text` / `initial_result` is already provided) and fast batched
+/// translation with `proxy`.
+pub struct TranslateAsyncSource<'a> {
+    pub frame: RgbaFrame,
+    pub cached_ocr: Option<OcrResult>,
+    pub initial_source_text: Option<String>,
+    pub initial_result: Option<TranslationResult>,
+    pub initial_mode: Option<TranslationMode>,
+    pub proxy: ProxySettings,
+    pub on_pin_translated_image: Option<PinTranslatedImageCallback<'a>>,
+}
+
+impl<'a> std::fmt::Debug for TranslateAsyncSource<'a> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslateAsyncSource")
+            .field("frame_dims", &(self.frame.width, self.frame.height))
+            .field("has_cached_ocr", &self.cached_ocr.is_some())
+            .field("has_initial_source_text", &self.initial_source_text.is_some())
+            .field("has_initial_result", &self.initial_result.is_some())
+            .field("initial_mode", &self.initial_mode)
+            .field("proxy", &self.proxy)
+            .field(
+                "has_on_pin_translated_image",
+                &self.on_pin_translated_image.is_some(),
+            )
+            .finish()
+    }
+}
+
+impl<'a> TranslateAsyncSource<'a> {
+    pub fn new(frame: RgbaFrame, proxy: ProxySettings) -> Self {
+        Self {
+            frame,
+            cached_ocr: None,
+            initial_source_text: None,
+            initial_result: None,
+            initial_mode: None,
+            proxy,
+            on_pin_translated_image: None,
+        }
+    }
+
+    pub fn with_cached_ocr(mut self, ocr: Option<OcrResult>) -> Self {
+        self.cached_ocr = ocr;
+        self
+    }
+
+    pub fn with_initial_source_text(mut self, text: Option<String>) -> Self {
+        self.initial_source_text = text;
+        self
+    }
+
+    pub fn with_initial_result(mut self, result: Option<TranslationResult>) -> Self {
+        self.initial_result = result;
+        self
+    }
+
+    pub fn with_initial_mode(mut self, mode: Option<TranslationMode>) -> Self {
+        self.initial_mode = mode;
+        self
+    }
+
+    pub fn with_pin_callback<F>(mut self, cb: F) -> Self
+    where
+        F: FnMut(RgbaFrame) + 'a,
+    {
+        self.on_pin_translated_image = Some(Box::new(cb));
+        self
+    }
+}
+
+/// Target Liquid Glass window kind for offline 150% HiDPI PNG preview export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FeaturePreviewKind {
+    Ocr,
+    Translate,
+}
+
+/// Offline preview export specification for `--preview-ocr` and `--preview-translate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaturePreviewSpec {
+    pub kind: FeaturePreviewKind,
+    pub out_path: PathBuf,
+    pub dark_override: Option<bool>,
+}
+
+/// Signature implemented by `feature_windows::render_ocr_preview_png` and
+/// `feature_windows::render_translate_preview_png`.
+pub type FeaturePreviewHook =
+    fn(&AppConfig, &Path, Option<bool>) -> Result<(), FeatureWindowError>;
