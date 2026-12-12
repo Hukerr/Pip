@@ -1,0 +1,1489 @@
+//! Real Interactive Screen Recording HUD & Live Capture Controller (`P0-10`, `P0-12`):
+//! - Topmost dashed red recording border (`WDA_EXCLUDEFROMCAPTURE`) with click-through interior
+//!   and toggleable `[PRO]` live annotation (`边录边标注`) drawing layer
+//! - Floating Chinese HUD control bar (`WDA_EXCLUDEFROMCAPTURE`) with FPS (`5/16/24/30/60`),
+//!   Delay (`0/1/2/3/5/10s`), Normal vs Quick Direct MP4, System Audio, Microphone, Mouse/Key
+//!   HUD animations, Webcam PiP, Live Annotate, Start/Pause/Resume/Stop, Discard, and live timer
+//! - Dedicated background capture worker thread paced drift-free to the selected FPS, pushing
+//!   live region frames (+ live `WebcamCapture` + `InputEventHook` + WASAPI audio) into `RecordingSession`
+//! - External global hotkey hooks (`Ctrl+Shift+R` stop, pause hotkey) via atomic HUD HWND messaging.
+
+use capture_engine::CaptureSession;
+use core_types::{
+    AppConfig, AudioMixConfig, FpsPreset, PhysicalPoint, PhysicalRect, RecordingMode,
+    RecordingQuality, RecordingSessionConfig, RgbaColor, RgbaFrame, WebcamOverlayConfig,
+    WebcamShape,
+};
+use parking_lot::Mutex;
+use screen_recorder::{enumerate_webcams, RecordedClip, RecordingSession};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
+    DeleteObject, EndPaint, FillRect, GetMonitorInfoW, MonitorFromPoint, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    FF_DONTCARE, FW_NORMAL, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, ReleaseCapture, SetCapture,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, UpdateLayeredWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
+    BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MSG, SWP_NOACTIVATE,
+    SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_APP,
+    WM_CAPTURECHANGED, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE,
+};
+
+const BORDER_PAD: i32 = 5;
+const TIMER_HUD_TICK_ID: usize = 1201;
+const WM_REC_EXTERNAL_STOP: u32 = WM_APP + 31;
+const WM_REC_EXTERNAL_PAUSE: u32 = WM_APP + 32;
+
+// HUD control IDs
+const ID_CB_FPS: u16 = 6201;
+const ID_CB_DELAY: u16 = 6202;
+const ID_CB_MODE: u16 = 6203;
+const ID_CHK_SYS_AUDIO: u16 = 6204;
+const ID_CHK_MIC_AUDIO: u16 = 6205;
+const ID_CHK_INPUT_HUD: u16 = 6206;
+const ID_CHK_WEBCAM: u16 = 6207;
+const ID_CHK_ANNOTATE: u16 = 6208;
+const ID_BTN_CLEAR_INK: u16 = 6209;
+const ID_BTN_START_PAUSE: u16 = 6210;
+const ID_BTN_STOP: u16 = 6211;
+const ID_BTN_DISCARD: u16 = 6212;
+
+const FPS_PRESETS: [(FpsPreset, &str); 5] = [
+    (FpsPreset::Fps5, "5 FPS"),
+    (FpsPreset::Fps16, "16 FPS"),
+    (FpsPreset::Fps24, "24 FPS"),
+    (FpsPreset::Fps30, "30 FPS"),
+    (FpsPreset::Fps60, "60 FPS"),
+];
+
+const DELAY_OPTIONS: [(u8, &str); 6] = [
+    (0, "无延时"),
+    (1, "延时 1 秒"),
+    (2, "延时 2 秒"),
+    (3, "延时 3 秒"),
+    (5, "延时 5 秒"),
+    (10, "延时 10 秒"),
+];
+
+static ACTIVE_REC_HUD_HWND: AtomicIsize = AtomicIsize::new(0);
+static REC_CLASSES_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+
+/// Returns `true` while an interactive recording HUD session is open.
+pub fn is_recording_hud_active() -> bool {
+    ACTIVE_REC_HUD_HWND.load(Ordering::Acquire) != 0
+}
+
+/// Request the active recording HUD to stop cleanly (invoked by global `Ctrl+Shift+R` hotkey).
+pub fn request_stop_active_recording() -> bool {
+    let raw = ACTIVE_REC_HUD_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut _)),
+            WM_REC_EXTERNAL_STOP,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+    true
+}
+
+/// Request the active recording HUD to pause/resume cleanly (invoked by global pause hotkey).
+pub fn request_toggle_pause_active_recording() -> bool {
+    let raw = ACTIVE_REC_HUD_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut _)),
+            WM_REC_EXTERNAL_PAUSE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+    true
+}
+
+/// Result returned when the interactive Recording HUD finishes.
+pub enum RecordingHudOutcome {
+    Completed {
+        clip: RecordedClip,
+        mode: RecordingMode,
+        quick_mp4_path: Option<PathBuf>,
+    },
+    Discarded,
+    Error(String),
+}
+
+/// Pure layout calculator for `(border_rect, hud_rect)` clamped inside monitor `work_area`.
+pub fn compute_recording_hud_rects(
+    region: PhysicalRect,
+    work_area: PhysicalRect,
+) -> (PhysicalRect, PhysicalRect) {
+    let border_rect = region.inflate(BORDER_PAD);
+    let hud_w = 780u32.min(work_area.width.saturating_sub(16).max(360));
+    let hud_h = 84u32;
+    let hud_x = border_rect
+        .left()
+        .clamp(work_area.left() + 4, (work_area.right() - hud_w as i32 - 4).max(work_area.left()));
+    let hud_y = if work_area.bottom() - border_rect.bottom() >= (hud_h as i32) + 8 {
+        border_rect.bottom() + 8
+    } else if border_rect.top() - work_area.top() >= (hud_h as i32) + 8 {
+        border_rect.top() - (hud_h as i32) - 8
+    } else {
+        (work_area.bottom() - hud_h as i32 - 8).max(work_area.top())
+    };
+    (border_rect, PhysicalRect::new(hud_x, hud_y, hud_w, hud_h))
+}
+
+/// Format recording elapsed milliseconds as `MM:SS.d`.
+pub fn format_elapsed_ms(ms: u64) -> String {
+    let total_tenths = ms / 100;
+    let tenths = total_tenths % 10;
+    let total_secs = total_tenths / 10;
+    let secs = total_secs % 60;
+    let mins = total_secs / 60;
+    format!("{mins:02}:{secs:02}.{tenths}")
+}
+
+/// Build a bottom-right circular/rounded webcam PiP placement inside `region`.
+pub fn build_webcam_config_for_region(device_id: String, region: PhysicalRect) -> WebcamOverlayConfig {
+    let size = ((region.width.min(region.height) as f32) * 0.24)
+        .round()
+        .clamp(96.0, 260.0) as u32;
+    let margin = 16i32;
+    let x = (region.width as i32 - size as i32 - margin).max(0);
+    let y = (region.height as i32 - size as i32 - margin).max(0);
+    WebcamOverlayConfig {
+        device_id,
+        enabled: true,
+        bounds: PhysicalRect::new(x, y, size, size),
+        shape: WebcamShape::Circle { pan_x: 0.0, pan_y: 0.0 },
+        rotation_steps: 0,
+        mirror_horizontal: true,
+        border_width: 3.0,
+        border_color: RgbaColor::WHITE,
+    }
+}
+
+/// Draw a smooth ink stroke segment directly onto a mutable RGBA pixel slice (`边录边标注`).
+pub fn draw_ink_segment_buf(
+    data: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    p0: (i32, i32),
+    p1: (i32, i32),
+    radius: i32,
+    color: RgbaColor,
+) {
+    let dx = (p1.0 - p0.0) as f32;
+    let dy = (p1.1 - p0.1) as f32;
+    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+    let r2 = radius * radius;
+    let w = width as i32;
+    let h = height as i32;
+    let stride_u = stride as usize;
+
+    for s in 0..=steps {
+        let t = s as f32 / steps as f32;
+        let cx = (p0.0 as f32 + dx * t).round() as i32;
+        let cy = (p0.1 as f32 + dy * t).round() as i32;
+        let y0 = (cy - radius).max(0);
+        let y1 = (cy + radius).min(h - 1);
+        let x0 = (cx - radius).max(0);
+        let x1 = (cx + radius).min(w - 1);
+        for y in y0..=y1 {
+            let dy2 = (y - cy) * (y - cy);
+            let row = (y as usize) * stride_u;
+            for x in x0..=x1 {
+                let dx2 = (x - cx) * (x - cx);
+                if dx2 + dy2 <= r2 {
+                    let i = row + (x as usize) * 4;
+                    if i + 4 <= data.len() {
+                        data[i] = color.r;
+                        data[i + 1] = color.g;
+                        data[i + 2] = color.b;
+                        data[i + 3] = color.a;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draw a smooth red ink stroke segment onto a transparent RGBA overlay (`边录边标注`).
+pub fn draw_ink_segment(
+    frame: &mut RgbaFrame,
+    p0: (i32, i32),
+    p1: (i32, i32),
+    radius: i32,
+    color: RgbaColor,
+) {
+    let mut buf = frame.data.to_vec();
+    draw_ink_segment_buf(&mut buf, frame.width, frame.height, frame.stride, p0, p1, radius, color);
+    frame.data = buf.into();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecPhase {
+    Ready,
+    Countdown,
+    Recording,
+    Paused,
+}
+
+struct CaptureWorkerHandle {
+    stop_flag: Arc<AtomicBool>,
+    discard_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    elapsed_ms: Arc<AtomicU64>,
+    frame_count: Arc<AtomicU64>,
+    live_annotation: Arc<Mutex<Option<RgbaFrame>>>,
+    annotation_dirty: Arc<AtomicBool>,
+    join: Option<JoinHandle<Result<Option<RecordedClip>, String>>>,
+    quick_mp4_path: Option<PathBuf>,
+    mode: RecordingMode,
+}
+
+impl CaptureWorkerHandle {
+    fn finish(mut self, discard: bool) -> Result<(Option<RecordedClip>, RecordingMode, Option<PathBuf>), String> {
+        self.discard_flag.store(discard, Ordering::Release);
+        self.stop_flag.store(true, Ordering::Release);
+        let clip_res = match self.join.take() {
+            Some(h) => h.join().map_err(|_| "录屏采集线程异常退出".to_string())?,
+            None => Ok(None),
+        };
+        clip_res.map(|c| (c, self.mode, self.quick_mp4_path))
+    }
+}
+
+struct HudState {
+    region: PhysicalRect,
+    work_area: PhysicalRect,
+    config: AppConfig,
+    recovery_dir: PathBuf,
+    quick_mp4_target: Option<PathBuf>,
+
+    phase: RecPhase,
+    selected_fps: FpsPreset,
+    selected_delay_secs: u8,
+    selected_mode: RecordingMode,
+    sys_audio: bool,
+    mic_audio: bool,
+    input_hud: bool,
+    webcam_enabled: bool,
+    live_annotate: bool,
+
+    countdown_until: Option<Instant>,
+    worker: Option<CaptureWorkerHandle>,
+    ink_frame: Option<RgbaFrame>,
+    drawing_ink: bool,
+    last_ink_pt: Option<(i32, i32)>,
+
+    // Drag-reposition border before recording starts
+    dragging_border: bool,
+    drag_start_cursor: POINT,
+    drag_start_region: PhysicalRect,
+
+    // Win32 handles
+    border_hwnd: HWND,
+    hud_hwnd: HWND,
+    cb_fps: HWND,
+    cb_delay: HWND,
+    cb_mode: HWND,
+    chk_sys: HWND,
+    chk_mic: HWND,
+    chk_input: HWND,
+    chk_cam: HWND,
+    chk_annotate: HWND,
+    btn_clear_ink: HWND,
+    btn_start_pause: HWND,
+    btn_stop: HWND,
+    lbl_status: HWND,
+
+    dash_phase: i32,
+    finished: bool,
+    outcome: Option<RecordingHudOutcome>,
+}
+
+impl HudState {
+    fn sync_controls_from_ui(&mut self) {
+        unsafe {
+            let fps_idx = SendMessageW(self.cb_fps, CB_GETCURSEL, None, None).0 as usize;
+            if let Some(&(preset, _)) = FPS_PRESETS.get(fps_idx) {
+                self.selected_fps = preset;
+            }
+            let delay_idx = SendMessageW(self.cb_delay, CB_GETCURSEL, None, None).0 as usize;
+            if let Some(&(secs, _)) = DELAY_OPTIONS.get(delay_idx) {
+                self.selected_delay_secs = secs;
+            }
+            let mode_idx = SendMessageW(self.cb_mode, CB_GETCURSEL, None, None).0;
+            self.selected_mode = if mode_idx == 1 {
+                RecordingMode::QuickDirectMp4
+            } else {
+                RecordingMode::Normal
+            };
+            self.sys_audio = SendMessageW(self.chk_sys, BM_GETCHECK, None, None).0 != 0;
+            self.mic_audio = SendMessageW(self.chk_mic, BM_GETCHECK, None, None).0 != 0;
+            self.input_hud = SendMessageW(self.chk_input, BM_GETCHECK, None, None).0 != 0;
+            self.webcam_enabled = SendMessageW(self.chk_cam, BM_GETCHECK, None, None).0 != 0;
+            self.live_annotate = SendMessageW(self.chk_annotate, BM_GETCHECK, None, None).0 != 0;
+        }
+    }
+
+    fn set_prestart_controls_enabled(&self, enabled: bool) {
+        unsafe {
+            for h in [
+                self.cb_fps,
+                self.cb_delay,
+                self.cb_mode,
+                self.chk_sys,
+                self.chk_mic,
+                self.chk_input,
+                self.chk_cam,
+            ] {
+                if !h.is_invalid() {
+                    let _ = EnableWindow(h, enabled);
+                }
+            }
+            if !self.btn_stop.is_invalid() {
+                let _ = EnableWindow(self.btn_stop, !enabled);
+            }
+        }
+    }
+
+    fn begin_or_toggle_pause(&mut self) {
+        match self.phase {
+            RecPhase::Ready => {
+                self.sync_controls_from_ui();
+                if self.selected_delay_secs > 0 {
+                    self.phase = RecPhase::Countdown;
+                    self.countdown_until =
+                        Some(Instant::now() + Duration::from_secs(self.selected_delay_secs as u64));
+                    self.set_prestart_controls_enabled(false);
+                    unsafe {
+                        set_ctrl_text(self.btn_start_pause, "取消倒计时");
+                    }
+                    self.update_status_and_border();
+                } else {
+                    self.start_capture_worker();
+                }
+            }
+            RecPhase::Countdown => {
+                self.phase = RecPhase::Ready;
+                self.countdown_until = None;
+                self.set_prestart_controls_enabled(true);
+                unsafe {
+                    set_ctrl_text(self.btn_start_pause, "开始录制");
+                }
+                self.update_status_and_border();
+            }
+            RecPhase::Recording => {
+                if let Some(ref w) = self.worker {
+                    w.paused_flag.store(true, Ordering::Release);
+                }
+                self.phase = RecPhase::Paused;
+                unsafe {
+                    set_ctrl_text(self.btn_start_pause, "继续");
+                }
+                self.update_status_and_border();
+            }
+            RecPhase::Paused => {
+                if let Some(ref w) = self.worker {
+                    w.paused_flag.store(false, Ordering::Release);
+                }
+                self.phase = RecPhase::Recording;
+                unsafe {
+                    set_ctrl_text(self.btn_start_pause, "暂停");
+                }
+                self.update_status_and_border();
+            }
+        }
+    }
+
+    fn start_capture_worker(&mut self) {
+        self.sync_controls_from_ui();
+        let webcams = if self.webcam_enabled {
+            enumerate_webcams()
+                .into_iter()
+                .take(1)
+                .map(|dev| build_webcam_config_for_region(dev.device_id, self.region))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let rec_cfg = RecordingSessionConfig {
+            mode: self.selected_mode,
+            region: self.region,
+            fps: self.selected_fps,
+            delay_secs: self.selected_delay_secs,
+            audio: AudioMixConfig {
+                record_system_audio: self.sys_audio,
+                record_microphone: self.mic_audio,
+                ..AudioMixConfig::default()
+            },
+            record_mouse_events: self.input_hud,
+            record_key_events: self.input_hud,
+            webcams,
+            use_hardware_encoder: self.config.screenshot.recorder.hardware_accel_encode,
+            quick_quality: RecordingQuality::Standard,
+        };
+
+        let quick_path = if self.selected_mode == RecordingMode::QuickDirectMp4 {
+            self.quick_mp4_target.clone()
+        } else {
+            None
+        };
+        let quick_path_for_worker = quick_path.clone();
+        let recovery_dir_for_worker = self.recovery_dir.clone();
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let discard_flag = Arc::new(AtomicBool::new(false));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let elapsed_ms = Arc::new(AtomicU64::new(0));
+        let frame_count = Arc::new(AtomicU64::new(0));
+        let live_annotation: Arc<Mutex<Option<RgbaFrame>>> =
+            Arc::new(Mutex::new(self.ink_frame.clone()));
+        let annotation_dirty = Arc::new(AtomicBool::new(self.ink_frame.is_some()));
+
+        let stop_c = Arc::clone(&stop_flag);
+        let discard_c = Arc::clone(&discard_flag);
+        let paused_c = Arc::clone(&paused_flag);
+        let elapsed_c = Arc::clone(&elapsed_ms);
+        let frames_c = Arc::clone(&frame_count);
+        let ann_c = Arc::clone(&live_annotation);
+        let ann_dirty_c = Arc::clone(&annotation_dirty);
+
+        let region = self.region;
+        let fps_num = self.selected_fps.as_fps().max(1);
+        let cap_mode = self.config.screenshot.capture_engine;
+        let hdr = self.config.screenshot.hdr_filter;
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
+
+        let join = thread::Builder::new()
+            .name("swiftpin-rec-capture".into())
+            .spawn(move || -> Result<Option<RecordedClip>, String> {
+                // Start `RecordingSession` strictly on the worker thread (keeps Media Foundation COM affine!)
+                let started = if let Some(ref mp4) = quick_path_for_worker {
+                    if let Some(p) = mp4.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    RecordingSession::start_quick_mp4(rec_cfg, mp4.clone())
+                } else {
+                    RecordingSession::start(rec_cfg, recovery_dir_for_worker)
+                };
+                let mut session = match started {
+                    Ok(s) => {
+                        let _ = ready_tx.send(Ok(()));
+                        s
+                    }
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        let _ = ready_tx.send(Err(msg.clone()));
+                        return Err(msg);
+                    }
+                };
+
+                let mut cap = CaptureSession::new(cap_mode, hdr);
+                let period = Duration::from_nanos(1_000_000_000 / fps_num as u64);
+                let mut next_deadline = Instant::now();
+                let mut was_paused = false;
+
+                while !stop_c.load(Ordering::Acquire) {
+                    let want_pause = paused_c.load(Ordering::Acquire);
+                    if want_pause && !was_paused {
+                        session.pause();
+                        was_paused = true;
+                    } else if !want_pause && was_paused {
+                        session.resume();
+                        was_paused = false;
+                        next_deadline = Instant::now();
+                    }
+
+                    if ann_dirty_c.swap(false, Ordering::AcqRel) {
+                        let ov = ann_c.lock().clone();
+                        session.set_live_annotation_overlay(ov);
+                    }
+
+                    if !want_pause {
+                        let ts_ms = session.elapsed_ms();
+                        if let Ok(frame) = cap.capture_region(region, true) {
+                            let _ = session.push_video_frame(frame, ts_ms);
+                            elapsed_c.store(session.elapsed_ms(), Ordering::Release);
+                            frames_c.store(session.recorded_frame_count(), Ordering::Release);
+                        }
+                    }
+
+                    next_deadline += period;
+                    let now = Instant::now();
+                    if next_deadline > now {
+                        let sleep_dur = (next_deadline - now).min(Duration::from_millis(50));
+                        thread::sleep(sleep_dur);
+                    } else if now.saturating_duration_since(next_deadline) > period * 3 {
+                        next_deadline = now;
+                    }
+                }
+
+                cap.release_resources();
+                let clip = session
+                    .stop_to_playback()
+                    .map_err(|e| format!("结束录屏失败: {e}"))?;
+                if discard_c.load(Ordering::Acquire) {
+                    let _ = clip.cleanup_spool();
+                    Ok(None)
+                } else {
+                    Ok(Some(clip))
+                }
+            })
+            .ok();
+
+        let Some(join) = join else {
+            self.phase = RecPhase::Ready;
+            self.set_prestart_controls_enabled(true);
+            return;
+        };
+
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = join.join();
+                self.phase = RecPhase::Ready;
+                self.set_prestart_controls_enabled(true);
+                unsafe {
+                    set_ctrl_text(self.btn_start_pause, "开始录制");
+                    set_ctrl_text(self.lbl_status, &format!("启动录屏失败：{e}"));
+                }
+                return;
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = join.join();
+                self.phase = RecPhase::Ready;
+                self.set_prestart_controls_enabled(true);
+                unsafe {
+                    set_ctrl_text(self.btn_start_pause, "开始录制");
+                    set_ctrl_text(self.lbl_status, "启动录屏超时");
+                }
+                return;
+            }
+        }
+
+        self.worker = Some(CaptureWorkerHandle {
+            stop_flag,
+            discard_flag,
+            paused_flag,
+            elapsed_ms,
+            frame_count,
+            live_annotation,
+            annotation_dirty,
+            join: Some(join),
+            quick_mp4_path: quick_path,
+            mode: self.selected_mode,
+        });
+        self.phase = RecPhase::Recording;
+        self.set_prestart_controls_enabled(false);
+        unsafe {
+            set_ctrl_text(self.btn_start_pause, "暂停");
+        }
+        self.update_status_and_border();
+    }
+
+    fn stop_and_complete(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            unsafe {
+                set_ctrl_text(self.lbl_status, "正在封装录屏，请稍候...");
+            }
+            match worker.finish(false) {
+                Ok((Some(clip), mode, quick_mp4_path)) => {
+                    self.outcome = Some(RecordingHudOutcome::Completed {
+                        clip,
+                        mode,
+                        quick_mp4_path,
+                    });
+                }
+                Ok((None, _, _)) => {
+                    self.outcome = Some(RecordingHudOutcome::Discarded);
+                }
+                Err(e) => {
+                    self.outcome = Some(RecordingHudOutcome::Error(e));
+                }
+            }
+        } else {
+            self.outcome = Some(RecordingHudOutcome::Discarded);
+        }
+        self.finished = true;
+    }
+
+    fn discard_and_close(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.finish(true);
+        }
+        self.outcome = Some(RecordingHudOutcome::Discarded);
+        self.finished = true;
+    }
+
+    fn push_ink_to_worker(&self) {
+        if let Some(ref w) = self.worker {
+            *w.live_annotation.lock() = self.ink_frame.clone();
+            w.annotation_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    fn clear_ink(&mut self) {
+        self.ink_frame = None;
+        self.push_ink_to_worker();
+        self.update_status_and_border();
+    }
+
+    fn update_status_and_border(&self) {
+        let status = match self.phase {
+            RecPhase::Ready => format!(
+                "就绪  {}×{}  |  点击“开始录制”或拖动边框微调区域",
+                self.region.width, self.region.height
+            ),
+            RecPhase::Countdown => {
+                let rem = self
+                    .countdown_until
+                    .map(|t| t.saturating_duration_since(Instant::now()).as_secs_f32())
+                    .unwrap_or(0.0);
+                format!("倒计时 {:.1} 秒后开始录制（Esc 取消）...", rem.max(0.0))
+            }
+            RecPhase::Recording => {
+                let (ms, frames) = self
+                    .worker
+                    .as_ref()
+                    .map(|w| {
+                        (
+                            w.elapsed_ms.load(Ordering::Acquire),
+                            w.frame_count.load(Ordering::Acquire),
+                        )
+                    })
+                    .unwrap_or((0, 0));
+                let ann_hint = if self.live_annotate { " | 标注画笔开" } else { "" };
+                format!(
+                    "● 录制中  {}  |  {} FPS  |  {} 帧{ann_hint}",
+                    format_elapsed_ms(ms),
+                    self.selected_fps.as_fps(),
+                    frames
+                )
+            }
+            RecPhase::Paused => {
+                let (ms, frames) = self
+                    .worker
+                    .as_ref()
+                    .map(|w| {
+                        (
+                            w.elapsed_ms.load(Ordering::Acquire),
+                            w.frame_count.load(Ordering::Acquire),
+                        )
+                    })
+                    .unwrap_or((0, 0));
+                format!(
+                    "❚❚ 已暂停  {}  |  {} 帧  |  点击“继续”恢复或“停止完成”",
+                    format_elapsed_ms(ms),
+                    frames
+                )
+            }
+        };
+        let live_annotate_active =
+            self.live_annotate && matches!(self.phase, RecPhase::Recording | RecPhase::Paused);
+        unsafe {
+            set_ctrl_text(self.lbl_status, &status);
+            render_rec_border(
+                self.border_hwnd,
+                self.region,
+                self.phase,
+                self.dash_phase,
+                live_annotate_active,
+                self.ink_frame.as_ref(),
+            );
+        }
+    }
+}
+
+/// Launch the real interactive Screen Recording Border + Chinese HUD Bar + Paced Capture Thread.
+pub fn run_interactive_recording_hud(
+    initial_region: PhysicalRect,
+    initial_mode: RecordingMode,
+    config: &AppConfig,
+    recovery_dir: PathBuf,
+    quick_mp4_target: Option<PathBuf>,
+) -> RecordingHudOutcome {
+    if initial_region.is_empty() || is_recording_hud_active() {
+        return RecordingHudOutcome::Discarded;
+    }
+    if let Err(e) = ensure_rec_classes() {
+        return RecordingHudOutcome::Error(e);
+    }
+
+    let work_area = monitor_work_area_for(initial_region.center());
+    let (border_rect, hud_rect) = compute_recording_hud_rects(initial_region, work_area);
+    let ui_font = unsafe { create_ui_font(13, FW_NORMAL.0 as i32) };
+
+    let mut state = HudState {
+        region: initial_region,
+        work_area,
+        config: config.clone(),
+        recovery_dir,
+        quick_mp4_target,
+        phase: RecPhase::Ready,
+        selected_fps: FpsPreset::Fps24,
+        selected_delay_secs: 0,
+        selected_mode: initial_mode,
+        sys_audio: true,
+        mic_audio: false,
+        input_hud: true,
+        webcam_enabled: false,
+        live_annotate: false,
+        countdown_until: None,
+        worker: None,
+        ink_frame: None,
+        drawing_ink: false,
+        last_ink_pt: None,
+        dragging_border: false,
+        drag_start_cursor: POINT::default(),
+        drag_start_region: initial_region,
+        border_hwnd: HWND::default(),
+        hud_hwnd: HWND::default(),
+        cb_fps: HWND::default(),
+        cb_delay: HWND::default(),
+        cb_mode: HWND::default(),
+        chk_sys: HWND::default(),
+        chk_mic: HWND::default(),
+        chk_input: HWND::default(),
+        chk_cam: HWND::default(),
+        chk_annotate: HWND::default(),
+        btn_clear_ink: HWND::default(),
+        btn_start_pause: HWND::default(),
+        btn_stop: HWND::default(),
+        lbl_status: HWND::default(),
+        dash_phase: 0,
+        finished: false,
+        outcome: None,
+    };
+
+    let state_ptr = &mut state as *mut HudState as isize;
+    let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
+        unsafe {
+            let _ = DeleteObject(ui_font.into());
+        }
+        return RecordingHudOutcome::Error("GetModuleHandleW failed".into());
+    };
+
+    let border_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("SwiftPinRecBorder"),
+            w!("SwiftPin 录屏边框"),
+            WS_POPUP,
+            border_rect.x,
+            border_rect.y,
+            border_rect.width as i32,
+            border_rect.height as i32,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .ok()
+    };
+    let Some(border_hwnd) = border_hwnd else {
+        unsafe {
+            let _ = DeleteObject(ui_font.into());
+        }
+        return RecordingHudOutcome::Error("创建录屏边框窗口失败".into());
+    };
+
+    let hud_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            w!("SwiftPinRecHud"),
+            w!("瞬贴录屏控制栏"),
+            WS_POPUP | WS_BORDER,
+            hud_rect.x,
+            hud_rect.y,
+            hud_rect.width as i32,
+            hud_rect.height as i32,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .ok()
+    };
+    let Some(hud_hwnd) = hud_hwnd else {
+        unsafe {
+            let _ = DestroyWindow(border_hwnd);
+            let _ = DeleteObject(ui_font.into());
+        }
+        return RecordingHudOutcome::Error("创建录屏控制栏窗口失败".into());
+    };
+
+    state.border_hwnd = border_hwnd;
+    state.hud_hwnd = hud_hwnd;
+    ACTIVE_REC_HUD_HWND.store(hud_hwnd.0 as isize, Ordering::Release);
+
+    struct ActiveHudGuard;
+    impl Drop for ActiveHudGuard {
+        fn drop(&mut self) {
+            ACTIVE_REC_HUD_HWND.store(0, Ordering::Release);
+        }
+    }
+    let _active_guard = ActiveHudGuard;
+
+    unsafe {
+        let _ = SetWindowDisplayAffinity(border_hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let _ = SetWindowDisplayAffinity(hud_hwnd, WDA_EXCLUDEFROMCAPTURE);
+
+        SetWindowLongPtrW(border_hwnd, GWLP_USERDATA, state_ptr);
+        SetWindowLongPtrW(hud_hwnd, GWLP_USERDATA, state_ptr);
+
+        let mk_combo = |id: u16, x: i32, y: i32, w: i32, h: i32, items: &[&str], sel: usize| -> HWND {
+            let cb = CreateWindowExW(
+                Default::default(),
+                w!("COMBOBOX"),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+                x,
+                y,
+                w,
+                h,
+                Some(hud_hwnd),
+                Some(HMENU(id as usize as *mut _)),
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SendMessageW(cb, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
+            for item in items {
+                let w = to_wide(item);
+                let _ = SendMessageW(cb, CB_ADDSTRING, None, Some(LPARAM(w.as_ptr() as isize)));
+            }
+            let _ = SendMessageW(cb, CB_SETCURSEL, Some(WPARAM(sel)), None);
+            cb
+        };
+
+        let mk_chk = |id: u16, label: &str, x: i32, y: i32, w: i32, checked: bool| -> HWND {
+            let wl = to_wide(label);
+            let chk = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                PCWSTR(wl.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                x,
+                y,
+                w,
+                24,
+                Some(hud_hwnd),
+                Some(HMENU(id as usize as *mut _)),
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SendMessageW(chk, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
+            let _ = SendMessageW(
+                chk,
+                BM_SETCHECK,
+                Some(WPARAM(if checked { 1 } else { 0 })),
+                None,
+            );
+            chk
+        };
+
+        let mk_btn = |id: u16, label: &str, x: i32, y: i32, w: i32| -> HWND {
+            let wl = to_wide(label);
+            let btn = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                PCWSTR(wl.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                x,
+                y,
+                w,
+                28,
+                Some(hud_hwnd),
+                Some(HMENU(id as usize as *mut _)),
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap_or_default();
+            let _ = SendMessageW(btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
+            btn
+        };
+
+        // Row 1: FPS, Delay, Mode, Audio/HUD/Cam/Annotate toggles
+        let fps_labels: Vec<&str> = FPS_PRESETS.iter().map(|(_, s)| *s).collect();
+        let delay_labels: Vec<&str> = DELAY_OPTIONS.iter().map(|(_, s)| *s).collect();
+        let mode_labels = ["普通可剪辑", "快速 MP4 直录"];
+        let mut x = 8;
+        state.cb_fps = mk_combo(ID_CB_FPS, x, 8, 76, 160, &fps_labels, 2); // 24 FPS default
+        x += 80;
+        state.cb_delay = mk_combo(ID_CB_DELAY, x, 8, 86, 180, &delay_labels, 0);
+        x += 90;
+        let init_mode_sel = usize::from(initial_mode == RecordingMode::QuickDirectMp4);
+        state.cb_mode = mk_combo(ID_CB_MODE, x, 8, 114, 120, &mode_labels, init_mode_sel);
+        x += 120;
+        state.chk_sys = mk_chk(ID_CHK_SYS_AUDIO, "系统音", x, 9, 68, true);
+        x += 70;
+        state.chk_mic = mk_chk(ID_CHK_MIC_AUDIO, "麦克风", x, 9, 68, false);
+        x += 70;
+        state.chk_input = mk_chk(ID_CHK_INPUT_HUD, "键鼠动画", x, 9, 80, true);
+        x += 82;
+        state.chk_cam = mk_chk(ID_CHK_WEBCAM, "摄像头画中画", x, 9, 108, false);
+        x += 110;
+        state.chk_annotate = mk_chk(ID_CHK_ANNOTATE, "边录边标注", x, 9, 96, false);
+
+        // Row 2: Action buttons + live elapsed timer status
+        state.btn_start_pause = mk_btn(ID_BTN_START_PAUSE, "开始录制", 8, 44, 84);
+        state.btn_stop = mk_btn(ID_BTN_STOP, "停止完成", 96, 44, 80);
+        state.btn_clear_ink = mk_btn(ID_BTN_CLEAR_INK, "清除标注", 180, 44, 76);
+        let _ = mk_btn(ID_BTN_DISCARD, "放弃", 260, 44, 56);
+
+        let st_w = to_wide("就绪");
+        state.lbl_status = CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            PCWSTR(st_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            326,
+            49,
+            (hud_rect.width as i32 - 334).max(120),
+            22,
+            Some(hud_hwnd),
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .unwrap_or_default();
+        let _ = SendMessageW(
+            state.lbl_status,
+            WM_SETFONT,
+            Some(WPARAM(ui_font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+
+        let _ = ShowWindow(border_hwnd, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE);
+    }
+
+    state.set_prestart_controls_enabled(true);
+    state.update_status_and_border();
+
+    unsafe {
+        let _ = SetTimer(Some(hud_hwnd), TIMER_HUD_TICK_ID, 120, None);
+    }
+
+    let mut msg = MSG::default();
+    while !state.finished {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0).0 };
+        if ret < 0 {
+            break;
+        }
+        if ret == 0 {
+            state.stop_and_complete();
+            unsafe {
+                PostQuitMessage(msg.wParam.0 as i32);
+            }
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Guarantee worker stopped even on unexpected loop exit
+    if state.worker.is_some() {
+        state.discard_and_close();
+    }
+
+    unsafe {
+        let _ = KillTimer(Some(hud_hwnd), TIMER_HUD_TICK_ID);
+        SetWindowLongPtrW(border_hwnd, GWLP_USERDATA, 0);
+        SetWindowLongPtrW(hud_hwnd, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(hud_hwnd);
+        let _ = DestroyWindow(border_hwnd);
+        if !ui_font.is_invalid() {
+            let _ = DeleteObject(ui_font.into());
+        }
+    }
+
+    state.outcome.unwrap_or(RecordingHudOutcome::Discarded)
+}
+
+fn ensure_rec_classes() -> Result<(), String> {
+    REC_CLASSES_INIT
+        .get_or_init(|| unsafe {
+            let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+            let register = |name: PCWSTR,
+                            proc: unsafe extern "system" fn(
+                                HWND,
+                                u32,
+                                WPARAM,
+                                LPARAM,
+                            ) -> LRESULT|
+             -> Result<(), String> {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: name,
+                    ..Default::default()
+                };
+                if RegisterClassExW(&wc) == 0 {
+                    return Err("RegisterClassExW failed for recording HUD".into());
+                }
+                Ok(())
+            };
+            register(w!("SwiftPinRecBorder"), rec_border_wnd_proc)?;
+            register(w!("SwiftPinRecHud"), rec_hud_wnd_proc)?;
+            Ok(())
+        })
+        .clone()
+}
+
+unsafe extern "system" fn rec_border_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HudState };
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &mut *ptr };
+
+    match msg {
+        WM_NCHITTEST => {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let inside = st.region.contains(PhysicalPoint::new(sx, sy));
+            if inside {
+                if st.live_annotate && matches!(st.phase, RecPhase::Recording | RecPhase::Paused) {
+                    LRESULT(HTCLIENT as isize)
+                } else {
+                    LRESULT(HTTRANSPARENT as isize)
+                }
+            } else if st.phase == RecPhase::Ready {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+        WM_LBUTTONDOWN => {
+            let mut cur = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+                SetCapture(hwnd);
+            }
+            if st.live_annotate && matches!(st.phase, RecPhase::Recording | RecPhase::Paused) {
+                let lx = (cur.x - st.region.x).clamp(0, st.region.width as i32 - 1);
+                let ly = (cur.y - st.region.y).clamp(0, st.region.height as i32 - 1);
+                let frame = st.ink_frame.get_or_insert_with(|| {
+                    RgbaFrame::new_solid(st.region.width, st.region.height, RgbaColor::TRANSPARENT)
+                });
+                draw_ink_segment(frame, (lx, ly), (lx, ly), 3, RgbaColor::rgba(239, 68, 68, 235));
+                st.drawing_ink = true;
+                st.last_ink_pt = Some((lx, ly));
+                st.push_ink_to_worker();
+                st.update_status_and_border();
+            } else if st.phase == RecPhase::Ready {
+                st.dragging_border = true;
+                st.drag_start_cursor = cur;
+                st.drag_start_region = st.region;
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let mut cur = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+            }
+            if st.drawing_ink {
+                let lx = (cur.x - st.region.x).clamp(0, st.region.width as i32 - 1);
+                let ly = (cur.y - st.region.y).clamp(0, st.region.height as i32 - 1);
+                let prev = st.last_ink_pt.unwrap_or((lx, ly));
+                let frame = st.ink_frame.get_or_insert_with(|| {
+                    RgbaFrame::new_solid(st.region.width, st.region.height, RgbaColor::TRANSPARENT)
+                });
+                draw_ink_segment(frame, prev, (lx, ly), 3, RgbaColor::rgba(239, 68, 68, 235));
+                st.last_ink_pt = Some((lx, ly));
+                st.push_ink_to_worker();
+                st.update_status_and_border();
+            } else if st.dragging_border && st.phase == RecPhase::Ready {
+                let dx = cur.x - st.drag_start_cursor.x;
+                let dy = cur.y - st.drag_start_cursor.y;
+                st.region = PhysicalRect::new(
+                    st.drag_start_region.x + dx,
+                    st.drag_start_region.y + dy,
+                    st.drag_start_region.width,
+                    st.drag_start_region.height,
+                );
+                let (b, h) = compute_recording_hud_rects(st.region, st.work_area);
+                unsafe {
+                    let _ = SetWindowPos(
+                        st.border_hwnd,
+                        Some(HWND_TOPMOST),
+                        b.x,
+                        b.y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    let _ = SetWindowPos(
+                        st.hud_hwnd,
+                        Some(HWND_TOPMOST),
+                        h.x,
+                        h.y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                st.update_status_and_border();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if st.drawing_ink || st.dragging_border {
+                st.drawing_ink = false;
+                st.last_ink_pt = None;
+                st.dragging_border = false;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn rec_hud_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HudState };
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &mut *ptr };
+
+    match msg {
+        WM_TIMER if wparam.0 == TIMER_HUD_TICK_ID => {
+            st.dash_phase = (st.dash_phase + 2) % 16;
+            if st.phase == RecPhase::Countdown {
+                if let Some(deadline) = st.countdown_until {
+                    if Instant::now() >= deadline {
+                        st.countdown_until = None;
+                        st.start_capture_worker();
+                        return LRESULT(0);
+                    }
+                }
+            }
+            st.update_status_and_border();
+            LRESULT(0)
+        }
+        WM_REC_EXTERNAL_STOP => {
+            if matches!(st.phase, RecPhase::Recording | RecPhase::Paused) {
+                st.stop_and_complete();
+            } else {
+                st.discard_and_close();
+            }
+            LRESULT(0)
+        }
+        WM_REC_EXTERNAL_PAUSE => {
+            if matches!(st.phase, RecPhase::Recording | RecPhase::Paused) {
+                st.begin_or_toggle_pause();
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            match id {
+                ID_BTN_START_PAUSE => st.begin_or_toggle_pause(),
+                ID_BTN_STOP => st.stop_and_complete(),
+                ID_BTN_CLEAR_INK => st.clear_ink(),
+                ID_BTN_DISCARD => st.discard_and_close(),
+                ID_CHK_ANNOTATE => {
+                    st.sync_controls_from_ui();
+                    st.update_status_and_border();
+                }
+                ID_CB_FPS | ID_CB_DELAY | ID_CB_MODE | ID_CHK_SYS_AUDIO | ID_CHK_MIC_AUDIO
+                | ID_CHK_INPUT_HUD | ID_CHK_WEBCAM => {
+                    st.sync_controls_from_ui();
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u32 == 0x1B {
+                if st.phase == RecPhase::Countdown {
+                    st.begin_or_toggle_pause();
+                } else {
+                    st.discard_and_close();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let bg = CreateSolidBrush(COLORREF(0x00F4_F6FA));
+                let _ = FillRect(hdc, &ps.rcPaint, bg);
+                let _ = DeleteObject(bg.into());
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe fn render_rec_border(
+    hwnd: HWND,
+    region: PhysicalRect,
+    phase: RecPhase,
+    dash_phase: i32,
+    live_annotate_active: bool,
+    ink_frame: Option<&RgbaFrame>,
+) {
+    let b = region.inflate(BORDER_PAD);
+    let w = b.width as i32;
+    let h = b.height as i32;
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+        return;
+    }
+
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let Ok(hbmp) = (unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) })
+    else {
+        return;
+    };
+    if bits.is_null() {
+        unsafe {
+            let _ = DeleteObject(hbmp.into());
+        }
+        return;
+    }
+
+    let px = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize) };
+    px.fill(0);
+    if live_annotate_active {
+        // Fill interior pixels with alpha=1 (invisible & excluded via WDA_EXCLUDEFROMCAPTURE)
+        // so Windows DWM delivers drag strokes to `rec_border_wnd_proc` instead of passing through!
+        for y in BORDER_PAD..(h - BORDER_PAD) {
+            for x in BORDER_PAD..(w - BORDER_PAD) {
+                let i = ((y * w + x) * 4) as usize;
+                px[i + 3] = 1;
+            }
+        }
+    }
+
+    // BGRA dashed border color
+    let (cb, cg, cr) = match phase {
+        RecPhase::Recording => (68u8, 68u8, 239u8), // crisp recording red #EF4444
+        RecPhase::Paused | RecPhase::Countdown => (11u8, 158u8, 245u8), // amber #F59E0B
+        RecPhase::Ready => (247u8, 133u8, 4u8),     // brand blue #0485F7
+    };
+
+    for y in 0..h {
+        for x in 0..w {
+            let on_ring = x < BORDER_PAD
+                || x >= w - BORDER_PAD
+                || y < BORDER_PAD
+                || y >= h - BORDER_PAD;
+            if !on_ring {
+                continue;
+            }
+            let i = ((y * w + x) * 4) as usize;
+            let dash = ((x + y + dash_phase) / 8) % 2 == 0;
+            if dash {
+                px[i] = cb;
+                px[i + 1] = cg;
+                px[i + 2] = cr;
+                px[i + 3] = 255;
+            } else {
+                px[i] = 255;
+                px[i + 1] = 255;
+                px[i + 2] = 255;
+                px[i + 3] = 210;
+            }
+        }
+    }
+
+    // Composite live annotation ink strokes visibly over the interior when present
+    if let Some(ink) = ink_frame {
+        let iw = ink.width.min(region.width) as usize;
+        let ih = ink.height.min(region.height) as usize;
+        for y in 0..ih {
+            let srow = y * ink.stride as usize;
+            let dy = y + BORDER_PAD as usize;
+            for x in 0..iw {
+                let s = srow + x * 4;
+                let a = ink.data[s + 3];
+                if a == 0 {
+                    continue;
+                }
+                let dx = x + BORDER_PAD as usize;
+                let d = (dy * w as usize + dx) * 4;
+                let pm = |c: u8| ((c as u16 * a as u16) / 255) as u8;
+                px[d] = pm(ink.data[s + 2]);
+                px[d + 1] = pm(ink.data[s + 1]);
+                px[d + 2] = pm(ink.data[s]);
+                px[d + 3] = a;
+            }
+        }
+    }
+
+    unsafe {
+        let hdc_mem = CreateCompatibleDC(None);
+        let old = SelectObject(hdc_mem, hbmp.into());
+        let pt_dst = POINT { x: b.x, y: b.y };
+        let pt_src = POINT { x: 0, y: 0 };
+        let sz = SIZE { cx: w, cy: h };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            None,
+            Some(&pt_dst),
+            Some(&sz),
+            Some(hdc_mem),
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        SelectObject(hdc_mem, old);
+        let _ = DeleteDC(hdc_mem);
+        let _ = DeleteObject(hbmp.into());
+    }
+}
+
+fn monitor_work_area_for(pt: PhysicalPoint) -> PhysicalRect {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: pt.x, y: pt.y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return PhysicalRect::from_ltrb(
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right,
+                mi.rcWork.bottom,
+            );
+        }
+    }
+    PhysicalRect::new(0, 0, 1920, 1040)
+}
+
+unsafe fn create_ui_font(height: i32, weight: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            w!("Microsoft YaHei UI"),
+        )
+    }
+}
+
+unsafe fn set_ctrl_text(hwnd: HWND, text: &str) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let wide = to_wide(text);
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_hud_layout_timer_webcam_and_ink() {
+        let work = PhysicalRect::new(0, 0, 1920, 1040);
+        let reg = PhysicalRect::new(100, 100, 800, 500);
+        let (b, h) = compute_recording_hud_rects(reg, work);
+        assert_eq!(b, reg.inflate(BORDER_PAD));
+        assert!(h.top() >= b.bottom());
+        assert!(h.bottom() <= work.bottom());
+
+        assert_eq!(format_elapsed_ms(0), "00:00.0");
+        assert_eq!(format_elapsed_ms(65_430), "01:05.4");
+
+        let cam = build_webcam_config_for_region("cam0".into(), reg);
+        assert!(cam.enabled);
+        assert!(cam.bounds.right() <= reg.width as i32);
+        assert!(cam.bounds.bottom() <= reg.height as i32);
+
+        let mut ink = RgbaFrame::new_solid(40, 40, RgbaColor::TRANSPARENT);
+        draw_ink_segment(&mut ink, (4, 4), (20, 20), 2, RgbaColor::rgba(255, 0, 0, 255));
+        assert_eq!(ink.pixel_at(12, 12), Some(RgbaColor::rgba(255, 0, 0, 255)));
+        assert_eq!(ink.pixel_at(38, 2), Some(RgbaColor::TRANSPARENT));
+    }
+}

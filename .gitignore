@@ -1,0 +1,33 @@
+# Rust / Cargo build outputs (Cargo.lock is intentionally tracked for reproducible --locked builds)
+/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+
+# Logs, temporary files & local runtime artifacts
+*.log
+*.tmp
+*.bak
+*.swp
+/config.toml
+/portable.flag
+/history/
+/cache/
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.iml
+
+# Internal development specs & audit scratch documents (keep public repo clean)
+docs/AUDIT_*.md
+docs/WINDECK_UI_STYLE_GUIDE.md
+docs/ENV_AND_TECH_STACK.md
+docs/CRATE_CONTRACTS.md
+docs/PIXPIN_FEATURE_SPEC.md

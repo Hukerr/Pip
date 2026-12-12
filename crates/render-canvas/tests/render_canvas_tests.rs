@@ -1,0 +1,2210 @@
+//! Comprehensive unit & integration tests for `render-canvas`:
+//! - All 13 PixPin annotation tools + non-rectangular CaptureRegion + corner radius + Shadow/Border
+//! - `[PRO/PAID]` Smart Erase local offline inpainting
+//! - Multi-format export (PNG+EXIF, JPEG+quality+EXIF, BMP, WebP+EXIF, TIFF 300DPI, AVIF, SVG, `[PRO]` Multi-page PDF + Resize)
+//! - Multi-Image Stitch Canvas (Vertical, Horizontal, Free, AutoEdgeSample)
+//! - `GpuContext` lazy-init -> ensure_initialized -> release_resources lifecycle on live host GPU
+//! - `OverlayState` & `ToolbarLayout` across negative-coordinate mixed-DPI multi-monitor virtual desktop
+
+use core_types::annotation::{
+    AnnotationKind, AnnotationScene, AnnotationToolKind, ArrowAnnotation, ArrowComment,
+    ArrowCommentOrientation, ArrowShape, AutoMosaicAnnotation, EndpointMarker, EraserAnnotation,
+    EraserRegion, GeometryAnnotation, GeometryShape, HighlighterAnnotation, HighlighterBlend,
+    HighlighterGeometry, LineCapStyle, LineDashStyle, LineJoinStyle, MagnifierCalloutAnnotation,
+    MagnifierCalloutShape, MagnifierConnector, MosaicAnnotation, MosaicEffect, MosaicRegion,
+    PencilAnnotation, PolylineAnnotation, PrivacyDetection, PrivacyKind, SerialBadgeStyle,
+    SerialNote, SerialNumberAnnotation, SerialNumberFormat, SizeTier, SpotlightAnnotation,
+    SpotlightShape, TextAnnotation, TextBackground, TextStroke, TextWrapMode, WatermarkAnnotation,
+    WatermarkLayout,
+};
+use core_types::command::{
+    CaptureFrameEffect, ExportFormat, ExportOptions, ExportResize, PdfExportConfig, ShotAction,
+};
+use core_types::geometry::{
+    CaptureRegion, CaptureShapeMode, MonitorInfo, PhysicalPoint, PhysicalRect, PointF, RectF,
+    RegionBoolOp, RegionShape, VirtualDesktop,
+};
+use core_types::stitch::{
+    StitchAlign, StitchBackground, StitchCanvasConfig, StitchItem, StitchLayoutMode, StitchMargins,
+};
+use core_types::config::{
+    CaptureWheelAction, QrDetectMode, SecondaryEditMode, UiDetectionMode,
+};
+use core_types::ocr::{BarcodeFormat, BarcodeResult};
+use core_types::{AppConfig, BgraFrame, RgbaColor, RgbaFrame};
+use render_canvas::{
+    apply_smart_erase_inpaint, composite_annotations, compute_magnifier_metrics,
+    export_image_bytes, export_image_to_file, render_stitch_canvas, GpuContext, KeyMods,
+    OverlayHost, OverlayState, ToolbarCommand,
+};
+use std::io::Cursor;
+
+fn make_gradient_frame(w: u32, h: u32) -> RgbaFrame {
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            data[i] = ((x * 255) / w.max(1)) as u8;
+            data[i + 1] = ((y * 255) / h.max(1)) as u8;
+            data[i + 2] = 128;
+            data[i + 3] = 255;
+        }
+    }
+    RgbaFrame::from_vec(w, h, w * 4, data).unwrap()
+}
+
+fn make_checker_frame(w: u32, h: u32) -> RgbaFrame {
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let light = ((x / 4) + (y / 4)) % 2 == 0;
+            let v = if light { 230 } else { 30 };
+            data[i] = v;
+            data[i + 1] = v;
+            data[i + 2] = v;
+            data[i + 3] = 255;
+        }
+    }
+    RgbaFrame::from_vec(w, h, w * 4, data).unwrap()
+}
+
+fn count_diff_pixels(a: &RgbaFrame, b: &RgbaFrame) -> usize {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let mut diff = 0usize;
+    for y in 0..a.height {
+        for x in 0..a.width {
+            if a.pixel_at(x, y) != b.pixel_at(x, y) {
+                diff += 1;
+            }
+        }
+    }
+    diff
+}
+
+// ============================================================================
+// 1. All 13 PixPin Annotation Tools + Region Clip + Corner Radius + Frame Effects
+// ============================================================================
+
+#[test]
+fn all_13_annotation_tools_render_visually_and_accurately() {
+    let base = RgbaFrame::new_solid(240, 240, RgbaColor::WHITE);
+
+    // Tool #1: Geometry (Rounded Rect + Rotated Ring Sector + Dash)
+    {
+        let mut scene = AnnotationScene::default();
+        scene.push(AnnotationKind::Geometry(GeometryAnnotation {
+            bounds: RectF::new(15.0, 15.0, 70.0, 50.0),
+            shape: GeometryShape::Rectangle { corner_radius: 10.0 },
+            filled: true,
+            stroke_width: 3.0,
+            dash: LineDashStyle::Solid,
+            color: RgbaColor::rgb(220, 40, 40),
+            opacity: 1.0,
+            rotation_deg: 15.0,
+        }));
+        scene.push(AnnotationKind::Geometry(GeometryAnnotation {
+            bounds: RectF::new(110.0, 20.0, 90.0, 90.0),
+            shape: GeometryShape::Ellipse {
+                start_deg: 0.0,
+                sweep_deg: 210.0,
+                inner_ratio: 0.45,
+            },
+            filled: false,
+            stroke_width: 4.0,
+            dash: LineDashStyle::DashDot,
+            color: RgbaColor::BRAND_BLUE,
+            opacity: 0.9,
+            rotation_deg: 0.0,
+        }));
+        let out = composite_annotations(&base, &scene, None, 0, None).unwrap();
+        assert!(count_diff_pixels(&base, &out) > 2500);
+        // Center of filled red rect should be red
+        assert_eq!(out.pixel_at(50, 40), Some(RgbaColor::rgb(220, 40, 40)));
+    }
+
+    // Tool #2: Polyline (Catmull-Rom smooth + Wavy + Filled Polygon + Start/End Markers)
+    {
+        let mut scene = AnnotationScene::default();
+        scene.push(AnnotationKind::Polyline(PolylineAnnotation {
+            points: vec![
+                PointF::new(20.0, 50.0),
+                PointF::new(80.0, 20.0),
+                PointF::new(140.0, 80.0),
+                PointF::new(200.0, 40.0),
+            ],
+            smooth_curve: true,
+            filled_polygon: false,
+            dash: LineDashStyle::Wavy,
+            join: LineJoinStyle::Miter,
+            cap: LineCapStyle::Square,
+            start_marker: EndpointMarker::Diamond,
+            end_marker: EndpointMarker::Arrow,
+            stroke_width: 3.0,
+            color: RgbaColor::rgb(30, 140, 60),
+            opacity: 1.0,
+        }));
+        scene.push(AnnotationKind::Polyline(PolylineAnnotation {
+            points: vec![
+                PointF::new(30.0, 140.0),
+                PointF::new(110.0, 130.0),
+                PointF::new(90.0, 200.0),
+            ],
+            smooth_curve: false,
+            filled_polygon: true,
+            dash: LineDashStyle::Solid,
+            join: LineJoinStyle::Round,
+            cap: LineCapStyle::Round,
+            start_marker: EndpointMarker::Dot,
+            end_marker: EndpointMarker::Cross,
+            stroke_width: 2.0,
+            color: RgbaColor::rgb(120, 40, 200),
+            opacity: 0.75,
+        }));
+        let out = composite_annotations(&base, &scene, None, 0, None).unwrap();
+        assert!(count_diff_pixels(&base, &out) > 2000);
+    }
+
+    // Tool #3: Arrow (all 10 shapes + Bezier bend + inline comment badge)
+    {
+        let shapes = [
+            ArrowShape::StraightSingle,
+            ArrowShape::StraightDouble,
+            ArrowShape::LineSingle,
+            ArrowShape::LineDouble,
+            ArrowShape::SolidSingle,
+            ArrowShape::SolidDouble,
+            ArrowShape::TaperedOutline,
+            ArrowShape::TaperedFilled,
+            ArrowShape::DimensionLine,
+            ArrowShape::DimensionArrow,
+        ];
+        for (i, &shape) in shapes.iter().enumerate() {
+            let mut scene = AnnotationScene::default();
+            scene.push(AnnotationKind::Arrow(ArrowAnnotation {
+                start: PointF::new(20.0, 40.0),
+                end: PointF::new(200.0, 120.0),
+                bend_control: (i % 2 == 0).then_some(PointF::new(110.0, 20.0)),
+                shape,
+                dash: if i % 3 == 0 {
+                    LineDashStyle::Dash
+                } else {
+                    LineDashStyle::Solid
+                },
+                stroke_width: 4.0,
+                color: RgbaColor::rgb(230, 60, 40),
+                opacity: 1.0,
+                comment: (i == 0).then(|| ArrowComment {
+                    text: "Step".into(),
+                    orientation: ArrowCommentOrientation::FollowArrow,
+                    font_family: "Microsoft YaHei UI".into(),
+                    font_size: Some(14.0),
+                    bold: true,
+                    italic: false,
+                    text_color: RgbaColor::WHITE,
+                    background: Some(RgbaColor::rgb(30, 30, 40)),
+                }),
+            }));
+            let out = composite_annotations(&base, &scene, None, 0, None).unwrap();
+            assert!(
+                count_diff_pixels(&base, &out) > 300,
+                "Arrow shape {shape:?} produced too few pixels"
+            );
+        }
+    }
+
+    // Tool #4: Serial Number (all 5 formats & 5 styles + pointer arrow + note w/ guide line)
+    {
+        let mut scene = AnnotationScene::default();
+        let configs = [
+            (1, SerialNumberFormat::Arabic, SerialBadgeStyle::FilledCircle, 35.0),
+            (4, SerialNumberFormat::Roman, SerialBadgeStyle::OutlinedFilledCircle, 85.0),
+            (2, SerialNumberFormat::LowerAlpha, SerialBadgeStyle::HollowCircle, 135.0),
+            (3, SerialNumberFormat::UpperAlpha, SerialBadgeStyle::TextOnly, 180.0),
+            (5, SerialNumberFormat::Chinese, SerialBadgeStyle::RoundedSquare, 120.0),
+        ];
+        for (idx, (num, fmt, style, x)) in configs.into_iter().enumerate() {
+            let y = if idx == 4 { 150.0 } else { 55.0 };
+            scene.push(AnnotationKind::SerialNumber(SerialNumberAnnotation {
+                position: PointF::new(x, y),
+                number: num,
+                format: fmt,
+                style,
+                radius: 16.0,
+                color: RgbaColor::BRAND_BLUE,
+                foreground_color: None,
+                opacity: 1.0,
+                arrow_tip: (idx == 0).then_some(PointF::new(12.0, 95.0)),
+                text_size: SizeTier::Medium,
+                arrow_size: SizeTier::Large,
+                note: (idx == 4).then(|| SerialNote {
+                    text: "Click".into(),
+                    offset: PointF::new(40.0, -8.0),
+                    show_guide_line: true,
+                    stroke: Some((1.5, RgbaColor::WHITE)),
+                }),
+            }));
+        }
+        let out = composite_annotations(&base, &scene, None, 0, None).unwrap();
+        assert!(count_diff_pixels(&base, &out) > 2000);
+    }
+
+    // Tool #5: Pencil (smooth stroke + dash)
+    {
+        let mut scene = AnnotationScene::default();
+        scene.push(AnnotationKind::Pencil(PencilAnnotation {
+            points: vec![
+                PointF::new(15.0, 20.0),
+                PointF::new(60.0, 75.0),
+                PointF::new(130.0, 35.0),
+                PointF::new(210.0, 120.0),
+            ],
+            smoothed: true,
+            dash: LineDashStyle::Dot,
+            stroke_width: 5.0,
+            color: RgbaColor::rgb(20, 20, 20),
+            opacity: 0.9,
+        }));
+        let out = composite_annotations(&base, &scene, None, 0, None).unwrap();
+        assert!(count_diff_pixels(&base, &out) > 400);
+    }
+
+    // Tool #6: Highlighter — verify TRUE Multiply blend vs SemiTransparent math!
+    {
+        let mut split_bytes = vec![255u8; 100 * 60 * 4];
+        // Left half white (255,255,255), right half black (0,0,0)
+        for y in 0..60 {
+            for x in 50..100 {
+                let i = ((y * 100 + x) * 4) as usize;
+                split_bytes[i] = 0;
+                split_bytes[i + 1] = 0;
+                split_bytes[i + 2] = 0;
+                split_bytes[i + 3] = 255;
+            }
+        }
+        let split_base = RgbaFrame::from_vec(100, 60, 400, split_bytes).unwrap();
+        let yellow = RgbaColor::rgb(255, 235, 59);
+
+        let mut scene_mult = AnnotationScene::default();
+        scene_mult.push(AnnotationKind::Highlighter(HighlighterAnnotation {
+            geometry: HighlighterGeometry::Rect(RectF::new(10.0, 10.0, 80.0, 40.0)),
+            blend: HighlighterBlend::Multiply,
+            stroke_width: 16.0,
+            color: yellow,
+            opacity: 1.0,
+        }));
+        let out_mult = composite_annotations(&split_base, &scene_mult, None, 0, None).unwrap();
+        // On white background: white * yellow = yellow
+        assert_eq!(out_mult.pixel_at(25, 30), Some(yellow));
+        // On black text/background: black * yellow = crisp black (0,0,0)!
+        assert_eq!(out_mult.pixel_at(75, 30), Some(RgbaColor::BLACK));
+
+        let mut scene_semi = AnnotationScene::default();
+        scene_semi.push(AnnotationKind::Highlighter(HighlighterAnnotation {
+            geometry: HighlighterGeometry::Line {
+                start: PointF::new(10.0, 30.0),
+                end: PointF::new(90.0, 30.0),
+            },
+            blend: HighlighterBlend::SemiTransparent,
+            stroke_width: 24.0,
+            color: yellow,
+            opacity: 0.5,
+        }));
+        let out_semi = composite_annotations(&split_base, &scene_semi, None, 0, None).unwrap();
+        // SemiTransparent tints black toward yellow (~128, 118, 30)
+        let on_black = out_semi.pixel_at(75, 30).unwrap();
+        assert!(on_black.r > 100 && on_black.g > 90);
+    }
+
+    // Tools #7 & #8: Mosaic (Pixelate, GaussianBlur, SolidFill, SmartErase) & AutoMosaic
+    {
+        let checker = make_checker_frame(160, 120);
+        let mut scene = AnnotationScene::default();
+        scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+            region: MosaicRegion::Rect {
+                bounds: RectF::new(10.0, 10.0, 40.0, 40.0),
+                corner_radius: 4.0,
+                rotation_deg: 0.0,
+            },
+            effect: MosaicEffect::Pixelate,
+            strength: 50,
+        }));
+        scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+            region: MosaicRegion::BrushStroke {
+                points: vec![PointF::new(70.0, 25.0), PointF::new(110.0, 45.0)],
+                width: 20.0,
+            },
+            effect: MosaicEffect::GaussianBlur,
+            strength: 40,
+        }));
+        scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+            region: MosaicRegion::Rect {
+                bounds: RectF::new(10.0, 70.0, 40.0, 35.0),
+                corner_radius: 0.0,
+                rotation_deg: 0.0,
+            },
+            effect: MosaicEffect::SolidFill {
+                color: RgbaColor::rgb(12, 34, 56),
+            },
+            strength: 50,
+        }));
+        scene.push(AnnotationKind::AutoMosaic(AutoMosaicAnnotation {
+            detections: vec![
+                PrivacyDetection {
+                    id: 1,
+                    kind: PrivacyKind::Phone,
+                    bounds: RectF::new(70.0, 70.0, 40.0, 24.0),
+                    group_key: None,
+                    masked: true,
+                },
+                PrivacyDetection {
+                    id: 2,
+                    kind: PrivacyKind::Email,
+                    bounds: RectF::new(115.0, 70.0, 35.0, 24.0),
+                    group_key: None,
+                    masked: false,
+                },
+            ],
+            effect: MosaicEffect::SolidFill {
+                color: RgbaColor::BLACK,
+            },
+            strength: 50,
+            sync_similar: true,
+        }));
+
+        let out = composite_annotations(&checker, &scene, None, 0, None).unwrap();
+        assert_eq!(out.pixel_at(25, 85), Some(RgbaColor::rgb(12, 34, 56)));
+        // Masked AutoMosaic detection is black; unmasked detection untouched!
+        assert_eq!(out.pixel_at(90, 82), Some(RgbaColor::BLACK));
+        assert_eq!(out.pixel_at(130, 82), checker.pixel_at(130, 82));
+        // Pixelated & blurred regions differ from raw high-contrast checker
+        assert!(count_diff_pixels(&checker, &out) > 2000);
+    }
+
+    // Tool #9: Text (multi-line, bold, stroke, background box, callout arrow, rotation)
+    {
+        let mut scene = AnnotationScene::default();
+        scene.push(AnnotationKind::Text(TextAnnotation {
+            position: PointF::new(40.0, 50.0),
+            max_width: Some(150.0),
+            text: "Hello\nSwiftPin 瞬贴".into(),
+            font_family: "Microsoft YaHei UI".into(),
+            font_size: 20.0,
+            bold: true,
+            italic: true,
+            rtl: false,
+            color: RgbaColor::rgb(255, 255, 255),
+            stroke: Some(TextStroke {
+                color: RgbaColor::rgb(10, 10, 10),
+                width: 2.0,
+            }),
+            background: Some(TextBackground {
+                color: RgbaColor::BRAND_BLUE,
+                opacity: 0.9,
+                corner_radius: 8.0,
+                padding: 8.0,
+            }),
+            callout_tip: Some(PointF::new(20.0, 140.0)),
+            rotation_deg: 5.0,
+            scale: 1.1,
+            wrap_mode: TextWrapMode::WordOrAnywhere,
+        }));
+        let out = composite_annotations(&base, &scene, None, 0, None).unwrap();
+        assert!(count_diff_pixels(&base, &out) > 1500);
+    }
+
+    // Tool #10: Eraser — restores base image ONLY, preserving base pattern!
+    {
+        let grad = make_gradient_frame(120, 100);
+        let mut scene = AnnotationScene::default();
+        scene.push(AnnotationKind::Geometry(GeometryAnnotation {
+            bounds: RectF::new(10.0, 10.0, 100.0, 80.0),
+            shape: GeometryShape::Rectangle { corner_radius: 0.0 },
+            filled: true,
+            stroke_width: 2.0,
+            dash: LineDashStyle::Solid,
+            color: RgbaColor::rgb(255, 0, 0),
+            opacity: 1.0,
+            rotation_deg: 0.0,
+        }));
+        // Erase the right half of the red box
+        scene.push(AnnotationKind::Eraser(EraserAnnotation {
+            region: EraserRegion::Rect(RectF::new(60.0, 5.0, 60.0, 90.0)),
+            secondary_editable: true,
+        }));
+        let out = composite_annotations(&grad, &scene, None, 0, None).unwrap();
+        // Left half still solid red
+        assert_eq!(out.pixel_at(30, 50), Some(RgbaColor::rgb(255, 0, 0)));
+        // Right half restored pixel-for-pixel to original gradient base!
+        assert_eq!(out.pixel_at(85, 50), grad.pixel_at(85, 50));
+    }
+
+    // Tool #11: Spotlight — multi-region union without double-darkening overlap!
+    {
+        let mut scene = AnnotationScene::default();
+        scene.push(AnnotationKind::Spotlight(SpotlightAnnotation {
+            bounds: RectF::new(20.0, 20.0, 80.0, 80.0),
+            shape: SpotlightShape::Rectangle,
+            corner_radius: 8.0,
+            mask_opacity: 0.70,
+            border: Some((2.0, RgbaColor::BRAND_BLUE)),
+        }));
+        scene.push(AnnotationKind::Spotlight(SpotlightAnnotation {
+            bounds: RectF::new(70.0, 40.0, 90.0, 90.0),
+            shape: SpotlightShape::Ellipse,
+            corner_radius: 0.0,
+            mask_opacity: 0.70,
+            border: Some((2.0, RgbaColor::BRAND_BLUE)),
+        }));
+        let out = composite_annotations(&base, &scene, None, 0, None).unwrap();
+        // Inside spotlight 1, inside spotlight 2, and inside overlap -> all remain pure white (255)!
+        assert_eq!(out.pixel_at(45, 55), Some(RgbaColor::WHITE));
+        assert_eq!(out.pixel_at(125, 85), Some(RgbaColor::WHITE));
+        assert_eq!(out.pixel_at(85, 75), Some(RgbaColor::WHITE));
+        // Outside union -> darkened to ~30% of 255 (~76)
+        let outside = out.pixel_at(220, 220).unwrap();
+        assert!((outside.r as i32 - 76).abs() <= 2);
+    }
+
+    // Tool #12: Magnifier Callout — zoom + filter_annotations true/false + all 4 connectors
+    {
+        let mut scene = AnnotationScene::default();
+        // Paint bright green square at (40,40)
+        scene.push(AnnotationKind::Geometry(GeometryAnnotation {
+            bounds: RectF::new(25.0, 25.0, 30.0, 30.0),
+            shape: GeometryShape::Rectangle { corner_radius: 0.0 },
+            filled: true,
+            stroke_width: 1.0,
+            dash: LineDashStyle::Solid,
+            color: RgbaColor::rgb(0, 220, 0),
+            opacity: 1.0,
+            rotation_deg: 0.0,
+        }));
+        // Magnifier with filter_annotations = true samples white base instead of green box!
+        scene.push(AnnotationKind::MagnifierCallout(MagnifierCalloutAnnotation {
+            source_center: PointF::new(40.0, 40.0),
+            display_bounds: RectF::new(120.0, 20.0, 80.0, 80.0),
+            shape: MagnifierCalloutShape::Ellipse,
+            corner_radius: 0.0,
+            zoom: 2.5,
+            connector: MagnifierConnector::ShapeFrame,
+            filter_annotations: true,
+            anti_alias: true,
+            shadow: true,
+            border_color: RgbaColor::BRAND_BLUE,
+            border_width: 3.0,
+        }));
+        // Magnifier with filter_annotations = false captures the green annotation!
+        scene.push(AnnotationKind::MagnifierCallout(MagnifierCalloutAnnotation {
+            source_center: PointF::new(40.0, 40.0),
+            display_bounds: RectF::new(120.0, 120.0, 80.0, 80.0),
+            shape: MagnifierCalloutShape::Rectangle,
+            corner_radius: 8.0,
+            zoom: 2.0,
+            connector: MagnifierConnector::DotLine,
+            filter_annotations: false,
+            anti_alias: false,
+            shadow: false,
+            border_color: RgbaColor::rgb(30, 30, 30),
+            border_width: 2.0,
+        }));
+        let out = composite_annotations(&base, &scene, None, 0, None).unwrap();
+        assert_eq!(out.pixel_at(160, 60), Some(RgbaColor::WHITE));
+        assert_eq!(out.pixel_at(160, 160), Some(RgbaColor::rgb(0, 220, 0)));
+    }
+
+    // Tool #13: Watermark — DiagonalTile + dynamic time tokens + Fixed Anchor
+    {
+        let mut scene = AnnotationScene::default();
+        scene.push(AnnotationKind::Watermark(WatermarkAnnotation {
+            text_template: "CONFIDENTIAL $yyyy-MM-dd$".into(),
+            layout: WatermarkLayout::DiagonalTile,
+            opacity_percent: 45,
+            font_size: 16.0,
+            tile_spacing: 15,
+            color: RgbaColor::rgb(200, 30, 30),
+            auto_contrast_stroke: true,
+            font_family: "Microsoft YaHei UI".into(),
+        }));
+        let out = composite_annotations(&base, &scene, None, 0, None).unwrap();
+        assert!(count_diff_pixels(&base, &out) > 1000);
+    }
+}
+
+#[test]
+fn non_rectangular_region_clip_corner_radius_and_frame_effects() {
+    let base = RgbaFrame::new_solid(120, 100, RgbaColor::rgb(50, 120, 220));
+    let empty = AnnotationScene::default();
+
+    // 1. Non-rectangular region: outer rect with subtracted interior hole
+    let mut region = CaptureRegion {
+        mode: CaptureShapeMode::MultiWindow,
+        ops: vec![
+            (
+                RegionBoolOp::Add,
+                RegionShape::Window {
+                    hwnd: 1,
+                    bounds: PhysicalRect::new(0, 0, 120, 100),
+                },
+            ),
+            (
+                RegionBoolOp::Subtract,
+                RegionShape::Rect(PhysicalRect::new(40, 30, 40, 40)),
+            ),
+        ],
+        corner_radius: 0,
+    };
+    let clipped = composite_annotations(&base, &empty, Some(&region), 20, None).unwrap();
+    // Rounded corner (0,0) is transparent
+    assert_eq!(clipped.pixel_at(0, 0).unwrap().a, 0);
+    // Subtracted interior hole (60,50) is transparent
+    assert_eq!(clipped.pixel_at(60, 50).unwrap().a, 0);
+    // Solid interior (20,50) is opaque
+    assert_eq!(clipped.pixel_at(20, 50).unwrap().a, 255);
+
+    // 2. Border effect expands dimensions cleanly
+    region.ops.pop();
+    let bordered = composite_annotations(
+        &base,
+        &empty,
+        None,
+        12,
+        Some(CaptureFrameEffect::Border {
+            width: 6,
+            color: RgbaColor::rgb(255, 0, 0),
+        }),
+    )
+    .unwrap();
+    assert_eq!((bordered.width, bordered.height), (132, 112));
+    assert_eq!(bordered.pixel_at(66, 2), Some(RgbaColor::rgb(255, 0, 0)));
+
+    // 3. Drop Shadow effect expands dimensions with blurred shadow alpha outside original frame
+    let shadowed = composite_annotations(
+        &base,
+        &empty,
+        None,
+        12,
+        Some(CaptureFrameEffect::Shadow {
+            strength: 50,
+            color: RgbaColor::rgba(0, 0, 0, 220),
+        }),
+    )
+    .unwrap();
+    assert!(shadowed.width > base.width && shadowed.height > base.height);
+    // Below bottom edge should have non-zero soft shadow alpha (< 255)
+    let shadow_px = shadowed.pixel_at(shadowed.width / 2, shadowed.height - 6).unwrap();
+    assert!(shadow_px.a > 0 && shadow_px.a < 220);
+}
+
+// ============================================================================
+// 2. `[PRO/PAID]` Smart Erase Local Offline Inpainting
+// ============================================================================
+
+#[test]
+fn smart_erase_inpaint_smoothly_reconstructs_gradient_and_preserves_exterior() {
+    let w = 96u32;
+    let h = 96u32;
+    let truth = make_gradient_frame(w, h);
+    let mut corrupted = truth.data.to_vec();
+    let mut mask = vec![false; (w * h) as usize];
+
+    // Paint an intrusive bright magenta square over [38..56, 38..56]
+    for y in 38..56 {
+        for x in 38..56 {
+            let idx = (y * w + x) as usize;
+            mask[idx] = true;
+            corrupted[idx * 4] = 255;
+            corrupted[idx * 4 + 1] = 0;
+            corrupted[idx * 4 + 2] = 255;
+            corrupted[idx * 4 + 3] = 255;
+        }
+    }
+
+    apply_smart_erase_inpaint(&mut corrupted, w, h, &mask);
+
+    // 1. Unmasked pixels must remain 100% untouched
+    for i in 0..(w * h) as usize {
+        if !mask[i] {
+            assert_eq!(
+                &corrupted[i * 4..i * 4 + 4],
+                &truth.data[i * 4..i * 4 + 4],
+                "Unmasked pixel {i} was modified!"
+            );
+        }
+    }
+
+    // 2. Masked patch must closely reconstruct the smooth linear gradient (tiny MAE)
+    let mut err_sum = 0.0f64;
+    let mut cnt = 0usize;
+    for y in 38..56 {
+        for x in 38..56 {
+            let p4 = ((y * w + x) * 4) as usize;
+            for c in 0..3 {
+                err_sum += (corrupted[p4 + c] as f64 - truth.data[p4 + c] as f64).abs();
+            }
+            cnt += 3;
+        }
+    }
+    let mae = err_sum / cnt as f64;
+    assert!(
+        mae < 5.0,
+        "Smart Erase MAE over smooth gradient was too high: {mae:.2}"
+    );
+}
+
+// ============================================================================
+// 3. Multi-Format Export (PNG, JPEG, BMP, WebP, TIFF, AVIF, SVG, [PRO] Multi-Page PDF)
+// ============================================================================
+
+#[test]
+fn export_all_formats_headers_roundtrip_resize_and_multipage_pdf() {
+    let frame = make_gradient_frame(160, 120);
+    let mut scene = AnnotationScene::default();
+    scene.push(AnnotationKind::Geometry(GeometryAnnotation {
+        bounds: RectF::new(20.0, 20.0, 50.0, 40.0),
+        shape: GeometryShape::Rectangle { corner_radius: 6.0 },
+        filled: false,
+        stroke_width: 3.0,
+        dash: LineDashStyle::Dash,
+        color: RgbaColor::rgb(255, 50, 50),
+        opacity: 1.0,
+        rotation_deg: 0.0,
+    }));
+    scene.push(AnnotationKind::Text(TextAnnotation {
+        position: PointF::new(30.0, 75.0),
+        max_width: None,
+        text: "Export Test".into(),
+        font_family: "Microsoft YaHei UI".into(),
+        font_size: 16.0,
+        bold: true,
+        italic: false,
+        rtl: false,
+        color: RgbaColor::WHITE,
+        stroke: None,
+        background: None,
+        callout_tip: None,
+        rotation_deg: 0.0,
+        scale: 1.0,
+        wrap_mode: TextWrapMode::NoWrap,
+    }));
+
+    // 1. PNG + EXIF + Resize 50% round-trip
+    let png_opts = ExportOptions {
+        format: ExportFormat::Png,
+        write_exif: true,
+        resize: ExportResize::Percent(50.0),
+        ..Default::default()
+    };
+    let png_bytes = export_image_bytes(&frame, Some(&scene), &png_opts).unwrap();
+    assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+    assert!(png_bytes.windows(4).any(|w| w == b"eXIf"));
+    let dec = png::Decoder::new(Cursor::new(&png_bytes));
+    let reader = dec.read_info().unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (80, 60));
+
+    // 2. JPEG + quality comparison (Modern Save Dialog live size preview) + EXIF
+    let jpg_hi = export_image_bytes(
+        &frame,
+        Some(&scene),
+        &ExportOptions {
+            format: ExportFormat::Jpg,
+            quality: 98,
+            write_exif: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let jpg_lo = export_image_bytes(
+        &frame,
+        Some(&scene),
+        &ExportOptions {
+            format: ExportFormat::Jpg,
+            quality: 20,
+            write_exif: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(&jpg_hi[0..2], &[0xFF, 0xD8]);
+    assert_eq!(&jpg_hi[2..4], &[0xFF, 0xE1]);
+    assert!(jpg_hi.windows(6).any(|w| w == b"Exif\0\0"));
+    assert_eq!(&jpg_hi[jpg_hi.len() - 2..], &[0xFF, 0xD9]);
+    assert!(
+        jpg_lo.len() < jpg_hi.len(),
+        "Low quality JPEG ({}) should be smaller than high quality ({})",
+        jpg_lo.len(),
+        jpg_hi.len()
+    );
+
+    // 3. BMP
+    let bmp_bytes = export_image_bytes(
+        &frame,
+        None,
+        &ExportOptions {
+            format: ExportFormat::Bmp,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(&bmp_bytes[0..2], b"BM");
+    assert_eq!(bmp_bytes.len(), 14 + 40 + (160 * 120 * 4));
+
+    // 4. WebP (plain + EXIF round-trip)
+    let webp_plain = export_image_bytes(
+        &frame,
+        None,
+        &ExportOptions {
+            format: ExportFormat::Webp,
+            write_exif: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(&webp_plain[0..4], b"RIFF");
+    assert_eq!(&webp_plain[8..12], b"WEBP");
+    let webp_dec = image_webp::WebPDecoder::new(Cursor::new(&webp_plain)).unwrap();
+    assert_eq!(webp_dec.dimensions(), (160, 120));
+
+    let webp_exif = export_image_bytes(
+        &frame,
+        None,
+        &ExportOptions {
+            format: ExportFormat::Webp,
+            write_exif: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(&webp_exif[12..16], b"VP8X");
+    assert!(webp_exif.windows(4).any(|w| w == b"EXIF"));
+
+    // 5. TIFF (WIC 300 DPI lossless with alpha)
+    let tiff_bytes = export_image_bytes(
+        &frame,
+        Some(&scene),
+        &ExportOptions {
+            format: ExportFormat::Tiff,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        &tiff_bytes[0..4] == b"II*\0" || &tiff_bytes[0..4] == b"MM\0*",
+        "Invalid TIFF magic header"
+    );
+
+    // 6. AVIF (either valid ftyp box if system AV1 extension installed, or clean Export error)
+    let avif_res = export_image_bytes(
+        &frame,
+        None,
+        &ExportOptions {
+            format: ExportFormat::Avif,
+            quality: 80,
+            ..Default::default()
+        },
+    );
+    if let Ok(avif_bytes) = avif_res {
+        assert!(avif_bytes.len() > 16 && &avif_bytes[4..8] == b"ftyp");
+    }
+
+    // 7. SVG (vector annotations + embedded base PNG + corner clipPath)
+    let svg_bytes = export_image_bytes(
+        &frame,
+        Some(&scene),
+        &ExportOptions {
+            format: ExportFormat::Svg,
+            corner_radius: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let svg_str = String::from_utf8(svg_bytes).unwrap();
+    assert!(svg_str.contains("<svg "));
+    assert!(svg_str.contains("data:image/png;base64,"));
+    assert!(svg_str.contains("clipPath"));
+    assert!(svg_str.contains("<rect "));
+    assert!(svg_str.contains("Export Test"));
+
+    // 8. `[PRO/PAID]` Multi-page PDF pagination for long screenshot (300 x 1800 onto A4)
+    let long_img = make_gradient_frame(300, 1800);
+    let pdf_bytes = export_image_bytes(
+        &long_img,
+        None,
+        &ExportOptions {
+            format: ExportFormat::Pdf,
+            quality: 100,
+            pdf: PdfExportConfig {
+                margin_mm: 10.0,
+                paginate_long_image: true,
+                page_width_mm: 210.0,
+                page_height_mm: 297.0,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
+    let pdf_ascii = String::from_utf8_lossy(&pdf_bytes);
+    assert!(pdf_ascii.contains("/Count 4") || pdf_ascii.contains("/Count 5"));
+    assert!(pdf_ascii.contains("xref\n"));
+    assert!(pdf_ascii.contains("%%EOF"));
+
+    // 9. `export_image_to_file` round-trip (clean up temp file)
+    let tmp_path = std::env::temp_dir().join("swiftpin_render_canvas_export_test.png");
+    let written = export_image_to_file(&tmp_path, &frame, Some(&scene), &png_opts).unwrap();
+    assert_eq!(written, png_bytes.len());
+    assert!(tmp_path.exists());
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+// ============================================================================
+// 4. Multi-Image Stitch Canvas (Vertical, Horizontal, Free, AutoEdgeSample)
+// ============================================================================
+
+#[test]
+fn stitch_canvas_vertical_horizontal_free_and_auto_edge_color() {
+    let f1 = RgbaFrame::new_solid(80, 40, RgbaColor::rgb(240, 230, 200));
+    let f2 = RgbaFrame::new_solid(120, 60, RgbaColor::rgb(240, 230, 200));
+    let item1 = StitchItem {
+        id: 1,
+        source_path: None,
+        width: 80,
+        height: 40,
+        position: PointF::new(0.0, 0.0),
+        scale: 1.0,
+        z_order: 1,
+    };
+    let item2 = StitchItem {
+        id: 2,
+        source_path: None,
+        width: 120,
+        height: 60,
+        position: PointF::new(50.0, 20.0),
+        scale: 0.5,
+        z_order: 2,
+    };
+
+    // Vertical Center with individual gap + margins + AutoEdgeSample
+    let v_cfg = StitchCanvasConfig {
+        layout: StitchLayoutMode::Vertical(StitchAlign::Center),
+        uniform_gap: 4,
+        individual_gaps: vec![12],
+        margins: StitchMargins {
+            top: 10,
+            right: 8,
+            bottom: 10,
+            left: 8,
+        },
+        background: StitchBackground::AutoEdgeSample,
+        ..Default::default()
+    };
+    let v_out = render_stitch_canvas(&[(item1.clone(), f1.clone()), (item2.clone(), f2.clone())], &v_cfg)
+        .unwrap();
+    // item1: 80x40, item2 scaled 0.5: 60x30 => content_w=80, content_h=40+12+30=82 => 96 x 102
+    assert_eq!((v_out.width, v_out.height), (96, 102));
+    // Margin pixel (2,2) must match auto-detected edge color (240, 230, 200)!
+    assert_eq!(v_out.pixel_at(2, 2), Some(RgbaColor::rgb(240, 230, 200)));
+
+    // Horizontal End alignment with fixed_height
+    let h_cfg = StitchCanvasConfig {
+        layout: StitchLayoutMode::Horizontal(StitchAlign::End),
+        fixed_height: Some(80),
+        uniform_gap: 10,
+        background: StitchBackground::Black,
+        ..Default::default()
+    };
+    let h_out = render_stitch_canvas(&[(item1.clone(), f1.clone()), (item2.clone(), f2.clone())], &h_cfg)
+        .unwrap();
+    assert_eq!(h_out.height, 80);
+    // f1 (80x40 -> 160x80) + gap 10 + f2 (120x60 -> 160x80) = 330
+    assert_eq!(h_out.width, 330);
+    // Gap column at x=165 is black
+    assert_eq!(h_out.pixel_at(165, 40), Some(RgbaColor::BLACK));
+
+    // Free layout honoring z_order & position
+    let red_f = RgbaFrame::new_solid(40, 40, RgbaColor::rgb(255, 0, 0));
+    let blue_f = RgbaFrame::new_solid(40, 40, RgbaColor::rgb(0, 0, 255));
+    let free_a = StitchItem {
+        id: 1,
+        source_path: None,
+        width: 40,
+        height: 40,
+        position: PointF::new(0.0, 0.0),
+        scale: 1.0,
+        z_order: 10, // on top!
+    };
+    let free_b = StitchItem {
+        id: 2,
+        source_path: None,
+        width: 40,
+        height: 40,
+        position: PointF::new(20.0, 0.0),
+        scale: 1.0,
+        z_order: 1, // underneath
+    };
+    let free_out = render_stitch_canvas(
+        &[(free_a, red_f), (free_b, blue_f)],
+        &StitchCanvasConfig {
+            layout: StitchLayoutMode::Free,
+            background: StitchBackground::Transparent,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((free_out.width, free_out.height), (60, 40));
+    // Overlap pixel (25, 20) must be red (higher z_order=10)
+    assert_eq!(free_out.pixel_at(25, 20), Some(RgbaColor::rgb(255, 0, 0)));
+    // Non-overlap right pixel (50, 20) is blue
+    assert_eq!(free_out.pixel_at(50, 20), Some(RgbaColor::rgb(0, 0, 255)));
+}
+
+// ============================================================================
+// 5. `GpuContext` Lazy-Init -> Initialize -> Release -> Re-init Lifecycle
+// ============================================================================
+
+#[test]
+fn gpu_context_lazy_init_and_release_lifecycle() {
+    let mut gpu = GpuContext::new_lazy();
+    assert!(!gpu.is_initialized());
+    assert!(gpu.d3d11_device().is_none());
+    assert!(gpu.d2d1_context().is_none());
+    assert!(gpu.dwrite_factory().is_none());
+    assert!(gpu.dcomp_device().is_none());
+    assert!(gpu.wic_factory().is_none());
+
+    gpu.ensure_initialized().expect("GpuContext init failed on host");
+    assert!(gpu.is_initialized());
+    assert!(gpu.d3d11_device().is_some());
+    assert!(gpu.d3d11_context().is_some());
+    assert!(gpu.dxgi_device().is_some());
+    assert!(gpu.d2d1_factory().is_some());
+    assert!(gpu.d2d1_device().is_some());
+    assert!(gpu.d2d1_context().is_some());
+    assert!(gpu.dwrite_factory().is_some());
+    assert!(gpu.dcomp_device().is_some());
+    assert!(gpu.wic_factory().is_some());
+
+    // Idempotent second call
+    gpu.ensure_initialized().unwrap();
+
+    // Release drops every COM handle cleanly
+    gpu.release_resources();
+    assert!(!gpu.is_initialized());
+    assert!(gpu.d3d11_device().is_none());
+    assert!(gpu.wic_factory().is_none());
+
+    // Can re-initialize cleanly after idle drop
+    gpu.ensure_initialized().unwrap();
+    assert!(gpu.is_initialized());
+    gpu.release_resources();
+}
+
+// ============================================================================
+// 6. `OverlayState` & `ToolbarLayout` Multi-Monitor Negative-Coord & Shortcuts
+// ============================================================================
+
+#[test]
+fn overlay_state_handles_negative_multi_monitor_and_all_pixpin_shortcuts() {
+    let mon1 = MonitorInfo {
+        id: 1,
+        device_name: r"\\.\DISPLAY1".into(),
+        adapter_index: 0,
+        output_index: 0,
+        bounds: PhysicalRect::new(0, 0, 3840, 2160),
+        work_area: PhysicalRect::new(0, 0, 3840, 2088),
+        dpi_x: 144,
+        dpi_y: 144,
+        is_primary: true,
+        is_hdr: false,
+        refresh_hz: 60,
+    };
+    let mon_neg = MonitorInfo {
+        id: 3,
+        device_name: r"\\.\DISPLAY3".into(),
+        adapter_index: 0,
+        output_index: 2,
+        bounds: PhysicalRect::new(-1920, 1080, 1920, 1080),
+        work_area: PhysicalRect::new(-1920, 1080, 1920, 1040),
+        dpi_x: 96,
+        dpi_y: 96,
+        is_primary: false,
+        is_hdr: false,
+        refresh_hz: 60,
+    };
+    let desktop = VirtualDesktop::from_monitors(vec![mon1.clone(), mon_neg.clone()]);
+    let frames = vec![
+        (mon1, BgraFrame::new_solid(3840, 2160, RgbaColor::rgb(10, 20, 30))),
+        (mon_neg.clone(), BgraFrame::new_solid(1920, 1080, RgbaColor::rgb(4, 133, 247))),
+    ];
+
+    let cfg = AppConfig::default();
+    let mut state = OverlayState::new(cfg, desktop.clone(), None, None);
+
+    // Move cursor onto negative-coordinate monitor DISPLAY3
+    state.cursor_pos = PhysicalPoint::new(-500, 1500);
+
+    // Ctrl+A x1 selects negative-coordinate monitor; Ctrl+A x2 selects ALL monitors!
+    let ctrl = KeyMods { ctrl: true, shift: false, alt: false };
+    state.handle_key_down(b'A' as u16, ctrl, &frames, false);
+    assert_eq!(state.selection_rect(), mon_neg.bounds);
+    state.handle_key_down(b'A' as u16, ctrl, &frames, false);
+    assert_eq!(state.selection_rect(), desktop.bounds);
+
+    // Start fresh overlay state, drag selection on negative monitor & verify toolbar stays clamped inside negative monitor
+    state = OverlayState::new(AppConfig::default(), desktop.clone(), None, None);
+    state.handle_mouse_down(PhysicalPoint::new(-1200, 1200), KeyMods::default());
+    state.handle_mouse_move(PhysicalPoint::new(-800, 1500), KeyMods::default());
+    state.handle_mouse_up(PhysicalPoint::new(-800, 1500), KeyMods::default());
+    assert_eq!(state.selection_rect(), PhysicalRect::new(-1200, 1200, 400, 300));
+    assert!(state.toolbar_layout.visible);
+    assert!(state.toolbar_layout.primary_bar.left() >= mon_neg.bounds.left());
+    assert!(state.toolbar_layout.primary_bar.right() <= mon_neg.bounds.right());
+
+    // Arrow move 1px, Shift+Arrow shrink 1px, Ctrl+Arrow expand 1px
+    let before = state.selection_rect();
+    state.handle_key_down(0x27, KeyMods::default(), &frames, false); // VK_RIGHT
+    assert_eq!(state.selection_rect().x, before.x + 1);
+    state.handle_key_down(0x27, KeyMods { shift: true, ..Default::default() }, &frames, false);
+    assert_eq!(state.selection_rect().width, before.width - 1);
+    state.handle_key_down(0x27, ctrl, &frames, false);
+    assert_eq!(state.selection_rect().width, before.width);
+
+    // WASD moves cursor 1px
+    let c0 = state.cursor_pos;
+    state.handle_key_down(b'D' as u16, KeyMods::default(), &frames, false);
+    state.handle_key_down(b'W' as u16, KeyMods::default(), &frames, false);
+    assert_eq!(state.cursor_pos, c0.offset(1, -1));
+
+    // Ctrl+Tab cycles all 4 capture modes
+    state.handle_key_down(0x09, ctrl, &frames, false);
+    assert_eq!(state.region.mode, CaptureShapeMode::Freehand);
+    state.handle_key_down(0x09, ctrl, &frames, false);
+    assert!(matches!(state.region.mode, CaptureShapeMode::Polyline { .. }));
+    state.handle_key_down(0x09, ctrl, &frames, false);
+    assert_eq!(state.region.mode, CaptureShapeMode::MultiWindow);
+    state.handle_key_down(0x09, ctrl, &frames, false);
+    assert_eq!(state.region.mode, CaptureShapeMode::Rectangle);
+
+    // Shift+1..7 selects tools; C in active tool acts as eyedropper!
+    let shift = KeyMods { shift: true, ..Default::default() };
+    state.handle_key_down(b'3' as u16, shift, &frames, false);
+    assert_eq!(state.tool_style.active_tool, Some(AnnotationToolKind::Arrow));
+    state.cursor_pos = PhysicalPoint::new(-900, 1300);
+    state.handle_key_down(b'C' as u16, KeyMods::default(), &frames, false);
+    assert_eq!(state.tool_style.shared_color, RgbaColor::rgb(4, 133, 247));
+    assert!(!state.is_done());
+
+    // Deselect tool, cycle color format with standalone Shift (down+up), toggle P abs/rel coords, then C picks color & closes!
+    state.execute_toolbar_command(ToolbarCommand::SelectTool(AnnotationToolKind::Arrow));
+    assert_eq!(state.tool_style.active_tool, None);
+    state.handle_key_down(b'P' as u16, KeyMods::default(), &frames, false);
+    assert!(state.relative_coords);
+    assert!(state.format_cursor_coords().starts_with("相对("));
+    state.handle_key_down(0x10, KeyMods::default(), &frames, false); // VK_SHIFT down alone does NOT cycle yet
+    assert_eq!(state.color_format_idx, 0);
+    state.handle_key_up(0x10); // standalone Shift key-up cycles RGB -> #HEX
+    assert_eq!(state.color_format_idx, 1);
+    state.handle_key_down(b'C' as u16, KeyMods::default(), &frames, false);
+    let outcome = state.outcome.expect("Color pick should produce OverlayOutcome");
+    assert_eq!(outcome.action, ShotAction::Close);
+    assert_eq!(outcome.picked_color.as_deref(), Some("#0485f7"));
+
+    // Verify all major PixPin post-capture action shortcuts
+    let action_cases: &[(u16, KeyMods, ShotAction)] = &[
+        (0x0D, KeyMods::default(), ShotAction::Copy),                   // Enter
+        (b'T' as u16, ctrl, ShotAction::Pin),                           // Ctrl+T
+        (b'S' as u16, ctrl, ShotAction::Save),                          // Ctrl+S
+        (b'S' as u16, KeyMods { ctrl: true, shift: true, alt: false }, ShotAction::QuickSave),
+        (b'P' as u16, ctrl, ShotAction::Print),                         // Ctrl+P
+        (b'L' as u16, KeyMods::default(), ShotAction::LongShot),        // L
+        (b'G' as u16, KeyMods::default(), ShotAction::GifShot),         // G
+        (b'C' as u16, shift, ShotAction::CopyOcrText),                  // Shift+C
+        (b'E' as u16, shift, ShotAction::OcrDocument),                  // Shift+E
+        (b'Q' as u16, shift, ShotAction::OcrTable),                     // Shift+Q
+        (b'F' as u16, shift, ShotAction::LatexRecognition),             // Shift+F
+        (b'Q' as u16, ctrl, ShotAction::Translate),                     // Ctrl+Q
+        (b'W' as u16, KeyMods { alt: true, ..Default::default() }, ShotAction::WinRoi),
+        (b'D' as u16, KeyMods { alt: true, ..Default::default() }, ShotAction::Stitch),
+    ];
+    for &(vk, mods, expected) in action_cases {
+        let mut st = OverlayState::new(AppConfig::default(), desktop.clone(), None, None);
+        st.cursor_pos = PhysicalPoint::new(-500, 1500);
+        st.handle_key_down(vk, mods, &frames, false);
+        assert_eq!(
+            st.outcome.as_ref().map(|o| o.action),
+            Some(expected),
+            "Shortcut vk=0x{vk:X} mods={mods:?} did not emit {expected:?}"
+        );
+    }
+
+    // Verify all 13 tool hotkeys Shift+1..0/-/=/[
+    let mut tool_state = OverlayState::new(AppConfig::default(), desktop.clone(), None, None);
+    let tool_keys: &[(u16, AnnotationToolKind)] = &[
+        (0x31, AnnotationToolKind::Geometry),
+        (0x32, AnnotationToolKind::Polyline),
+        (0x33, AnnotationToolKind::Arrow),
+        (0x34, AnnotationToolKind::SerialNumber),
+        (0x35, AnnotationToolKind::Pencil),
+        (0x36, AnnotationToolKind::Highlighter),
+        (0x37, AnnotationToolKind::Mosaic),
+        (0xDB, AnnotationToolKind::AutoMosaic),        // VK_OEM_4 '['
+        (0x38, AnnotationToolKind::Text),
+        (0x39, AnnotationToolKind::Eraser),
+        (0x30, AnnotationToolKind::Spotlight),
+        (0xBB, AnnotationToolKind::MagnifierCallout),  // VK_OEM_PLUS '='
+        (0xBD, AnnotationToolKind::Watermark),         // VK_OEM_MINUS '-'
+    ];
+    for &(vk, expected_tool) in tool_keys {
+        tool_state.handle_key_down(vk, shift, &frames, false);
+        assert_eq!(tool_state.tool_style.active_tool, Some(expected_tool));
+    }
+
+    // Verify Undo/Redo, Space toggle toolbar, F1 hints, F5 refresh, wheel param adjust, and Esc cancel
+    let mut ed = OverlayState::new(
+        AppConfig::default(),
+        desktop,
+        Some(CaptureRegion::from_rect(PhysicalRect::new(-1200, 1200, 400, 300))),
+        None,
+    );
+    ed.select_tool(AnnotationToolKind::Geometry);
+    let w0 = ed.tool_style.stroke_width;
+    ed.handle_mouse_wheel(2, KeyMods::default());
+    assert!(ed.tool_style.stroke_width > w0);
+    ed.handle_mouse_down(PhysicalPoint::new(-1150, 1250), KeyMods::default());
+    ed.handle_mouse_move(PhysicalPoint::new(-1050, 1350), KeyMods::default());
+    ed.handle_mouse_up(PhysicalPoint::new(-1050, 1350), KeyMods::default());
+    assert_eq!(ed.scene.items.len(), 1);
+    ed.handle_key_down(b'Z' as u16, ctrl, &frames, false);
+    assert_eq!(ed.scene.items.len(), 0);
+    ed.handle_key_down(b'Y' as u16, ctrl, &frames, false);
+    assert_eq!(ed.scene.items.len(), 1);
+    ed.handle_key_down(0x20, KeyMods::default(), &frames, false); // Space hides toolbar
+    assert!(!ed.show_toolbar);
+    ed.handle_key_down(0x70, KeyMods::default(), &frames, false); // F1 hints
+    assert!(ed.show_shortcut_hints);
+    ed.handle_key_down(0x74, KeyMods::default(), &frames, false); // F5 refresh
+    assert_eq!(ed.refresh_requested, 1);
+    // With confirm_key_close=true and 1 annotation present, 1st Esc prompts confirm, 2nd Esc cancels!
+    ed.handle_key_down(0x1B, KeyMods::default(), &frames, false);
+    assert!(ed.pending_close_confirm);
+    assert!(!ed.cancelled);
+    ed.handle_key_down(0x1B, KeyMods::default(), &frames, false);
+    assert!(ed.cancelled);
+}
+
+#[test]
+fn smart_erase_via_mosaic_tool_and_pdf_variants_and_narrow_monitor_toolbar() {
+    // 1. SmartErase invoked directly through composite_annotations MosaicAnnotation
+    let truth = make_gradient_frame(80, 80);
+    let mut dirty = truth.data.to_vec();
+    for y in 30..46 {
+        for x in 30..46 {
+            let p4 = ((y * 80 + x) * 4) as usize;
+            dirty[p4..p4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    let dirty_frame = RgbaFrame::from_vec(80, 80, 320, dirty).unwrap();
+    let mut scene = AnnotationScene::default();
+    scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+        region: MosaicRegion::Rect {
+            bounds: RectF::new(29.0, 29.0, 18.0, 18.0),
+            corner_radius: 0.0,
+            rotation_deg: 0.0,
+        },
+        effect: MosaicEffect::SmartErase,
+        strength: 50,
+    }));
+    let cleaned = composite_annotations(&dirty_frame, &scene, None, 0, None).unwrap();
+    let center_px = cleaned.pixel_at(38, 38).unwrap();
+    let truth_px = truth.pixel_at(38, 38).unwrap();
+    assert!((center_px.r as i32 - truth_px.r as i32).abs() < 8);
+    assert!((center_px.g as i32 - truth_px.g as i32).abs() < 8);
+
+    // 2. Fit-mode PDF + lossy DCTDecode PDF + aspect-preserving Pixel resize
+    let fit_pdf = export_image_bytes(
+        &truth,
+        None,
+        &ExportOptions {
+            format: ExportFormat::Pdf,
+            quality: 80,
+            resize: ExportResize::Pixels { width: 64, height: 0 },
+            pdf: PdfExportConfig {
+                margin_mm: 5.0,
+                paginate_long_image: false,
+                page_width_mm: 0.0,
+                page_height_mm: 0.0,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fit_pdf.starts_with(b"%PDF-1.4\n"));
+    let fit_s = String::from_utf8_lossy(&fit_pdf);
+    assert!(fit_s.contains("/Count 1"));
+    assert!(fit_s.contains("/Filter /DCTDecode"));
+    assert!(fit_s.contains("/Width 64 /Height 64"));
+
+    // 3. Narrow negative-coordinate monitor at 200% DPI must never panic when clamping toolbar
+    let tiny_mon = MonitorInfo {
+        id: 9,
+        device_name: r"\\.\DISPLAY9".into(),
+        adapter_index: 1,
+        output_index: 0,
+        bounds: PhysicalRect::new(-400, -300, 400, 300),
+        work_area: PhysicalRect::new(-400, -300, 400, 300),
+        dpi_x: 192,
+        dpi_y: 192,
+        is_primary: false,
+        is_hdr: false,
+        refresh_hz: 60,
+    };
+    let vd = VirtualDesktop::from_monitors(vec![tiny_mon]);
+    let st = OverlayState::new(
+        AppConfig::default(),
+        vd,
+        Some(CaptureRegion::from_rect(PhysicalRect::new(-350, -250, 200, 150))),
+        None,
+    );
+    assert!(st.toolbar_layout.visible);
+}
+
+#[test]
+fn svg_watermark_layouts_and_live_text_typing_and_commit() {
+    let base = RgbaFrame::new_solid(300, 200, RgbaColor::WHITE);
+
+    // 1. SVG Watermark: Center must NOT rotate, must use text-anchor="middle";
+    //    BottomRight must use text-anchor="end"; DiagonalTile must emit rotated tiled stamps with non-(0,0) pivot.
+    {
+        let mut sc_center = AnnotationScene::default();
+        sc_center.push(AnnotationKind::Watermark(WatermarkAnnotation {
+            text_template: "CENTER_MARK".into(),
+            layout: WatermarkLayout::Center,
+            opacity_percent: 40,
+            font_size: 20.0,
+            tile_spacing: 20,
+            color: RgbaColor::rgb(20, 20, 20),
+            auto_contrast_stroke: false,
+            font_family: "Microsoft YaHei UI".into(),
+        }));
+        let svg_c = String::from_utf8(
+            export_image_bytes(
+                &base,
+                Some(&sc_center),
+                &ExportOptions {
+                    format: ExportFormat::Svg,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(svg_c.contains("CENTER_MARK"));
+        assert!(svg_c.contains("text-anchor=\"middle\""));
+        assert!(!svg_c.contains("rotate(-30"), "Center watermark must not be rotated");
+
+        let mut sc_br = AnnotationScene::default();
+        sc_br.push(AnnotationKind::Watermark(WatermarkAnnotation {
+            text_template: "RIGHT_MARK".into(),
+            layout: WatermarkLayout::BottomRight,
+            opacity_percent: 40,
+            font_size: 18.0,
+            tile_spacing: 20,
+            color: RgbaColor::rgb(20, 20, 20),
+            auto_contrast_stroke: false,
+            font_family: "Microsoft YaHei UI".into(),
+        }));
+        let svg_br = String::from_utf8(
+            export_image_bytes(
+                &base,
+                Some(&sc_br),
+                &ExportOptions {
+                    format: ExportFormat::Svg,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(svg_br.contains("RIGHT_MARK"));
+        assert!(svg_br.contains("text-anchor=\"end\""));
+
+        let mut sc_tile = AnnotationScene::default();
+        sc_tile.push(AnnotationKind::Watermark(WatermarkAnnotation {
+            text_template: "TILE".into(),
+            layout: WatermarkLayout::DiagonalTile,
+            opacity_percent: 30,
+            font_size: 16.0,
+            tile_spacing: 15,
+            color: RgbaColor::rgb(80, 80, 80),
+            auto_contrast_stroke: false,
+            font_family: "Microsoft YaHei UI".into(),
+        }));
+        let svg_t = String::from_utf8(
+            export_image_bytes(
+                &base,
+                Some(&sc_tile),
+                &ExportOptions {
+                    format: ExportFormat::Svg,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(svg_t.matches("rotate(-30 ").count() >= 4);
+        assert!(!svg_t.contains("rotate(-30)"));
+    }
+
+    // 2. Interactive Text tool (Shift+8): live WM_CHAR typing, suppressing capture shortcuts, commit & prune empty
+    let mon = MonitorInfo {
+        id: 1,
+        device_name: r"\\.\DISPLAY1".into(),
+        adapter_index: 0,
+        output_index: 0,
+        bounds: PhysicalRect::new(0, 0, 1920, 1080),
+        work_area: PhysicalRect::new(0, 0, 1920, 1040),
+        dpi_x: 96,
+        dpi_y: 96,
+        is_primary: true,
+        is_hdr: false,
+        refresh_hz: 60,
+    };
+    let desktop = VirtualDesktop::from_monitors(vec![mon.clone()]);
+    let frames = vec![(mon, BgraFrame::new_solid(1920, 1080, RgbaColor::WHITE))];
+    let mut st = OverlayState::new(
+        AppConfig::default(),
+        desktop,
+        Some(CaptureRegion::from_rect(PhysicalRect::new(100, 100, 500, 400))),
+        None,
+    );
+
+    // Select Text tool & click inside selection -> enters live typing mode with empty text
+    st.select_tool(AnnotationToolKind::Text);
+    st.handle_mouse_down(PhysicalPoint::new(160, 180), KeyMods::default());
+    let edit_id = st.editing_text_id.expect("Clicking Text tool should enter editing mode");
+    assert_eq!(st.scene.items.len(), 1);
+
+    // Pressing single-letter capture shortcuts (L, G, Q, C) while typing must NOT exit overlay!
+    for vk in [b'L' as u16, b'G' as u16, b'Q' as u16, b'C' as u16, 0x0D] {
+        st.handle_key_down(vk, KeyMods::default(), &frames, false);
+        assert!(!st.is_done(), "Capture shortcut 0x{vk:X} fired while typing text!");
+    }
+
+    // Type custom multi-line UTF-16 text including emoji surrogate pair, CJK, and Backspace
+    for ch in "Hello LGQCx".chars() {
+        assert!(st.handle_char(ch));
+    }
+    assert!(st.handle_char('\u{0008}')); // Backspace removes trailing 'x'
+    assert!(st.handle_char('\r'));       // Enter inserts newline
+    let mut utf16_buf = [0u16; 2];
+    for ch in "瞬贴🚀".chars() {
+        for u in ch.encode_utf16(&mut utf16_buf).iter().copied() {
+            st.handle_utf16_code_unit(u);
+        }
+    }
+
+    // Alt+Arrow nudges active text position 1px while still editing
+    st.handle_key_down(0x27, KeyMods { alt: true, ..Default::default() }, &frames, false);
+
+    // Esc commits text WITHOUT cancelling the overlay!
+    st.handle_key_down(0x1B, KeyMods::default(), &frames, false);
+    assert_eq!(st.editing_text_id, None);
+    assert!(!st.cancelled);
+
+    let item = st.scene.items.iter().find(|it| it.id == edit_id).unwrap();
+    match &item.kind {
+        AnnotationKind::Text(t) => {
+            assert_eq!(t.text, "Hello LGQC\n瞬贴🚀");
+            assert_eq!(t.position.x, 61.0); // 60 + 1px Alt+Right nudge
+        }
+        other => panic!("Expected Text annotation, got {other:?}"),
+    }
+
+    // Clicking Text tool and immediately pressing Esc with empty text prunes the empty item cleanly
+    st.handle_mouse_down(PhysicalPoint::new(300, 300), KeyMods::default());
+    assert!(st.editing_text_id.is_some());
+    assert_eq!(st.scene.items.len(), 2);
+    st.handle_key_down(0x1B, KeyMods::default(), &frames, false);
+    assert_eq!(st.editing_text_id, None);
+    assert_eq!(st.scene.items.len(), 1);
+    assert!(!st.cancelled);
+
+    // With 1 text annotation present and confirm_key_close=true, next Esc prompts confirm, then confirms cancel
+    st.handle_key_down(0x1B, KeyMods::default(), &frames, false);
+    assert!(st.pending_close_confirm);
+    assert!(!st.cancelled);
+    st.handle_key_down(0x1B, KeyMods::default(), &frames, false);
+    assert!(st.cancelled);
+}
+
+// ============================================================================
+// 7. Full OverlayHost Live Wiring, 4 Capture Modes, Secondary Editing & Guard Tests
+// ============================================================================
+
+struct MockOverlayHost {
+    ui_calls: Vec<(PhysicalPoint, UiDetectionMode)>,
+    ui_hierarchy: Vec<PhysicalRect>,
+    multi_windows: Vec<PhysicalRect>,
+    refresh_calls: Vec<bool>,
+    refresh_color: RgbaColor,
+    auto_mosaic_detections: Vec<PrivacyDetection>,
+    barcodes: Vec<BarcodeResult>,
+    shot_history: Vec<(RgbaFrame, AnnotationScene)>,
+    region_history: Vec<PhysicalRect>,
+}
+
+impl MockOverlayHost {
+    fn new() -> Self {
+        Self {
+            ui_calls: Vec::new(),
+            ui_hierarchy: vec![
+                PhysicalRect::new(220, 220, 120, 40), // deepest button
+                PhysicalRect::new(200, 180, 400, 300), // panel
+                PhysicalRect::new(100, 100, 800, 600), // top-level window
+            ],
+            multi_windows: vec![
+                PhysicalRect::new(100, 100, 400, 300),
+                PhysicalRect::new(250, 200, 350, 250),
+            ],
+            refresh_calls: Vec::new(),
+            refresh_color: RgbaColor::rgb(12, 200, 88),
+            auto_mosaic_detections: vec![
+                PrivacyDetection {
+                    id: 1,
+                    kind: PrivacyKind::Nickname,
+                    bounds: RectF::new(20.0, 20.0, 80.0, 24.0),
+                    group_key: Some("nick:alice".into()),
+                    masked: true,
+                },
+                PrivacyDetection {
+                    id: 2,
+                    kind: PrivacyKind::Nickname,
+                    bounds: RectF::new(20.0, 80.0, 80.0, 24.0),
+                    group_key: Some("nick:alice".into()),
+                    masked: true,
+                },
+                PrivacyDetection {
+                    id: 3,
+                    kind: PrivacyKind::Phone,
+                    bounds: RectF::new(140.0, 20.0, 100.0, 24.0),
+                    group_key: None,
+                    masked: true,
+                },
+            ],
+            barcodes: vec![BarcodeResult {
+                format: BarcodeFormat::QrCode,
+                payload: "https://swiftpin.example.com/demo".into(),
+                bounds: RectF::new(10.0, 10.0, 80.0, 80.0),
+                is_url: true,
+            }],
+            shot_history: Vec::new(),
+            region_history: vec![
+                PhysicalRect::new(50, 60, 320, 240),
+                PhysicalRect::new(300, 200, 640, 480),
+            ],
+        }
+    }
+}
+
+impl OverlayHost for MockOverlayHost {
+    fn detect_ui_element(
+        &mut self,
+        pt: PhysicalPoint,
+        mode: UiDetectionMode,
+    ) -> Option<Vec<PhysicalRect>> {
+        self.ui_calls.push((pt, mode));
+        match mode {
+            UiDetectionMode::Disabled => None,
+            UiDetectionMode::WindowsOnly => {
+                for &w in &self.multi_windows {
+                    if w.contains(pt) {
+                        return Some(vec![w]);
+                    }
+                }
+                self.ui_hierarchy.last().copied().map(|r| vec![r])
+            }
+            UiDetectionMode::DetectElements => Some(self.ui_hierarchy.clone()),
+        }
+    }
+
+    fn refresh_monitors(&mut self, include_cursor: bool) -> Option<Vec<(MonitorInfo, BgraFrame)>> {
+        self.refresh_calls.push(include_cursor);
+        let mon = MonitorInfo {
+            id: 1,
+            device_name: r"\\.\DISPLAY1".into(),
+            adapter_index: 0,
+            output_index: 0,
+            bounds: PhysicalRect::new(0, 0, 1920, 1080),
+            work_area: PhysicalRect::new(0, 0, 1920, 1040),
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+            is_hdr: false,
+            refresh_hz: 60,
+        };
+        Some(vec![(
+            mon,
+            BgraFrame::new_solid(1920, 1080, self.refresh_color),
+        )])
+    }
+
+    fn detect_auto_mosaic(&mut self, _crop: &RgbaFrame) -> Vec<PrivacyDetection> {
+        self.auto_mosaic_detections.clone()
+    }
+
+    fn detect_barcodes(&mut self, _crop: &RgbaFrame) -> Vec<BarcodeResult> {
+        self.barcodes.clone()
+    }
+
+    fn load_screenshot_history(&mut self, index: usize) -> Option<(RgbaFrame, AnnotationScene)> {
+        self.shot_history.get(index).cloned()
+    }
+
+    fn load_region_history(&mut self, index: usize) -> Option<PhysicalRect> {
+        self.region_history.get(index).copied()
+    }
+}
+
+fn make_single_hd_desktop() -> (MonitorInfo, VirtualDesktop, Vec<(MonitorInfo, BgraFrame)>) {
+    let mon = MonitorInfo {
+        id: 1,
+        device_name: r"\\.\DISPLAY1".into(),
+        adapter_index: 0,
+        output_index: 0,
+        bounds: PhysicalRect::new(0, 0, 1920, 1080),
+        work_area: PhysicalRect::new(0, 0, 1920, 1040),
+        dpi_x: 96,
+        dpi_y: 96,
+        is_primary: true,
+        is_hdr: false,
+        refresh_hz: 60,
+    };
+    let desktop = VirtualDesktop::from_monitors(vec![mon.clone()]);
+    let frames = vec![(
+        mon.clone(),
+        BgraFrame::new_solid(1920, 1080, RgbaColor::rgb(240, 240, 240)),
+    )];
+    (mon, desktop, frames)
+}
+
+#[test]
+fn overlay_host_uia_f5_automosaic_qr_and_history_work_end_to_end() {
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let mut host = MockOverlayHost::new();
+
+    // Seed screenshot history with 1 editable annotation
+    let mut hist_scene = AnnotationScene::default();
+    hist_scene.push(AnnotationKind::Geometry(GeometryAnnotation {
+        bounds: RectF::new(10.0, 10.0, 50.0, 30.0),
+        shape: GeometryShape::Rectangle { corner_radius: 4.0 },
+        filled: false,
+        stroke_width: 2.0,
+        dash: LineDashStyle::Solid,
+        color: RgbaColor::rgb(255, 0, 0),
+        opacity: 1.0,
+        rotation_deg: 0.0,
+    }));
+    let hist_frame = RgbaFrame::new_solid(400, 300, RgbaColor::rgb(80, 90, 200));
+    host.shot_history.push((hist_frame.clone(), hist_scene));
+
+    let mut cfg = AppConfig::default();
+    cfg.screenshot.wheel_action = CaptureWheelAction::SwitchElementHierarchy;
+    cfg.screenshot.qr_detect_mode = QrDetectMode::Auto;
+    let mut state = OverlayState::new(cfg, desktop, None, None);
+
+    // 1. Live UIA hover -> deepest element, wheel traverses hierarchy, Tab toggles WindowsOnly
+    state.handle_mouse_move_with_host(
+        PhysicalPoint::new(260, 235),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    assert_eq!(state.hover_rect, Some(PhysicalRect::new(220, 220, 120, 40)));
+    // Wheel up traverses to parent panel (index 1)
+    state.handle_mouse_wheel_with_host(1, KeyMods::default(), &mut host);
+    assert_eq!(state.hover_rect, Some(PhysicalRect::new(200, 180, 400, 300)));
+    // Tab toggles DetectElements -> WindowsOnly and re-queries!
+    state.handle_key_down_with_host(0x09, KeyMods::default(), false, &mut frames, false, &mut host);
+    assert_eq!(state.ui_detect_mode, UiDetectionMode::WindowsOnly);
+    assert_eq!(state.hover_rect, Some(PhysicalRect::new(100, 100, 400, 300)));
+
+    // Clicking hover rect selects it AND auto-scans QR banner (`QrDetectMode::Auto`)!
+    state.handle_mouse_down_with_host(
+        PhysicalPoint::new(260, 235),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    state.handle_mouse_up_with_host(
+        PhysicalPoint::new(260, 235),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert_eq!(state.selection_rect(), PhysicalRect::new(100, 100, 400, 300));
+    assert!(state.qr_banner_visible);
+    assert_eq!(state.detected_barcodes.len(), 1);
+
+    // 2. Right-click quick-annotate detected UI element while Geometry tool is active!
+    state.select_tool_with_host(AnnotationToolKind::Geometry, &mut host, &frames);
+    state.ui_detect_mode = UiDetectionMode::DetectElements;
+    assert_eq!(state.scene.items.len(), 0);
+    state.handle_right_click_with_host(PhysicalPoint::new(260, 235), &mut host);
+    assert_eq!(state.scene.items.len(), 1);
+    // Selection is (100,100) so detected (220,220,120,40) becomes local (120,120,120,40)
+    match &state.scene.items[0].kind {
+        AnnotationKind::Geometry(g) => assert_eq!(g.bounds, RectF::new(120.0, 120.0, 120.0, 40.0)),
+        other => panic!("Expected quick-annotated Geometry, got {other:?}"),
+    }
+
+    // 3. Live F5 Refresh & Backtick Cursor Toggle preserve selection & annotations!
+    state.handle_key_down_with_host(0x74, KeyMods::default(), false, &mut frames, false, &mut host); // F5
+    assert_eq!(host.refresh_calls, vec![false]);
+    assert!(state.frames_refreshed);
+    assert_eq!(state.selection_rect(), PhysicalRect::new(100, 100, 400, 300));
+    assert_eq!(state.scene.items.len(), 1);
+    assert_eq!(frames[0].1.pixel_at(10, 10), Some(RgbaColor::rgb(12, 200, 88)));
+
+    state.handle_key_down_with_host(0xC0, KeyMods::default(), false, &mut frames, false, &mut host); // `
+    assert!(state.include_cursor);
+    assert_eq!(host.refresh_calls, vec![false, true]);
+
+    // 4. Live Auto-Mosaic (`Shift+[`): calls detect_auto_mosaic, synced group_key click toggle, Ctrl+Drag manual box
+    state.handle_key_down_with_host(
+        0xDB,
+        KeyMods { shift: true, ..Default::default() },
+        false,
+        &mut frames,
+        false,
+        &mut host,
+    );
+    assert_eq!(state.tool_style.active_tool, Some(AnnotationToolKind::AutoMosaic));
+    let am_idx = state
+        .scene
+        .items
+        .iter()
+        .position(|it| matches!(it.kind, AnnotationKind::AutoMosaic(_)))
+        .expect("AutoMosaic item should be created by host.detect_auto_mosaic");
+    // Clicking first nick:alice box at local (40,30) -> world (140,130) unmasks BOTH nick:alice detections!
+    state.handle_mouse_down_with_host(
+        PhysicalPoint::new(140, 130),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    if let AnnotationKind::AutoMosaic(ref am) = state.scene.items[am_idx].kind {
+        assert!(!am.detections[0].masked);
+        assert!(!am.detections[1].masked, "Synced group_key must toggle together");
+        assert!(am.detections[2].masked, "Unrelated phone detection stays masked");
+    }
+    // Ctrl+Drag adds a manual privacy box!
+    let ctrl = KeyMods { ctrl: true, ..Default::default() };
+    state.handle_mouse_down_with_host(
+        PhysicalPoint::new(260, 260),
+        ctrl,
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    state.handle_mouse_move_with_host(PhysicalPoint::new(320, 300), ctrl, &mut host, false);
+    state.handle_mouse_up_with_host(PhysicalPoint::new(320, 300), ctrl, &mut host, &frames);
+    if let AnnotationKind::AutoMosaic(ref am) = state.scene.items[am_idx].kind {
+        assert_eq!(am.detections.len(), 4);
+        assert_eq!(am.detections[3].kind, PrivacyKind::Manual);
+    }
+
+    // 5. Region History (`R` / `Shift+R`) & Screenshot History (`,` / `.`)
+    state.handle_key_down_with_host(b'R' as u16, KeyMods::default(), false, &mut frames, false, &mut host);
+    assert_eq!(state.selection_rect(), PhysicalRect::new(50, 60, 320, 240));
+    state.handle_key_down_with_host(b'R' as u16, KeyMods::default(), false, &mut frames, false, &mut host);
+    assert_eq!(state.selection_rect(), PhysicalRect::new(300, 200, 640, 480));
+    state.handle_key_down_with_host(
+        b'R' as u16,
+        KeyMods { shift: true, ..Default::default() },
+        false,
+        &mut frames,
+        false,
+        &mut host,
+    );
+    assert_eq!(state.selection_rect(), PhysicalRect::new(50, 60, 320, 240));
+
+    // `,` loads historical screenshot + editable annotations
+    state.handle_key_down_with_host(0xBC, KeyMods::default(), false, &mut frames, false, &mut host); // VK_OEM_COMMA
+    assert_eq!(state.shot_history_idx, Some(0));
+    assert!(state.history_base_override.is_some());
+    assert_eq!(state.scene.items.len(), 1);
+    // `.` steps back to live screen
+    state.handle_key_down_with_host(0xBE, KeyMods::default(), false, &mut frames, false, &mut host); // VK_OEM_PERIOD
+    assert_eq!(state.shot_history_idx, None);
+    assert!(state.history_base_override.is_none());
+
+    // Recall history again and click live QR "复制二维码内容" -> populates qr_text & base_override!
+    state.handle_key_down_with_host(0xBC, KeyMods::default(), false, &mut frames, false, &mut host);
+    state.handle_key_down_with_host(b'Q' as u16, KeyMods::default(), false, &mut frames, false, &mut host);
+    if !state.qr_banner_visible {
+        state.handle_key_down_with_host(b'Q' as u16, KeyMods::default(), false, &mut frames, false, &mut host);
+    }
+    assert!(state.qr_banner_visible);
+    let copy_center = state.qr_copy_btn.center();
+    state.handle_mouse_down_with_host(
+        copy_center,
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    let out = state.outcome.expect("Clicking QR Copy button should produce OverlayOutcome");
+    assert_eq!(out.action, ShotAction::CopyQrCodeText);
+    assert_eq!(
+        out.qr_text.as_deref(),
+        Some("https://swiftpin.example.com/demo")
+    );
+    assert_eq!(
+        out.base_override.as_ref().map(|f| (f.width, f.height)),
+        Some((400, 300))
+    );
+}
+
+#[test]
+fn polyline_click_vertices_and_multiwindow_boolean_add_subtract() {
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let mut host = MockOverlayHost::new();
+
+    // 1. Polyline capture mode: true click-to-place vertices, double-click closes with ZERO duplicate vertex!
+    let mut cfg = AppConfig::default();
+    cfg.screenshot.polyline_corner_radius = 6;
+    let mut poly = OverlayState::new(cfg, desktop.clone(), None, None);
+    poly.region.mode = CaptureShapeMode::Polyline { corner_radius: 6 };
+    let clicks = [
+        PhysicalPoint::new(100, 100),
+        PhysicalPoint::new(300, 100),
+        PhysicalPoint::new(300, 260),
+        PhysicalPoint::new(100, 260),
+    ];
+    for pt in clicks {
+        poly.handle_mouse_down_with_host(pt, KeyMods::default(), &mut host, &mut frames, true, false);
+        poly.handle_mouse_up_with_host(pt, KeyMods::default(), &mut host, &frames);
+    }
+    // Simulate Win32 LBUTTONDOWN right before LBUTTONDBLCLK at the final vertex (100,260)!
+    poly.handle_mouse_down_with_host(
+        PhysicalPoint::new(100, 260),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    poly.handle_mouse_dblclick_with_host(PhysicalPoint::new(100, 260), &mut host, &frames);
+    assert!(poly.active_polyline_verts.is_empty());
+    assert_eq!(poly.region.ops.len(), 1);
+    match &poly.region.ops[0] {
+        (RegionBoolOp::Add, RegionShape::Polygon { points, corner_radius }) => {
+            assert_eq!(points.len(), 4, "Closing double-click must NOT duplicate final vertex");
+            assert_eq!(*corner_radius, 6.0);
+        }
+        other => panic!("Expected Add Polygon, got {other:?}"),
+    }
+    // Verify compositor respects polyline polygon corner_radius (sharp corner pixel (0,0) clipped transparent!)
+    let base = RgbaFrame::new_solid(200, 160, RgbaColor::rgb(20, 120, 220));
+    let clipped = composite_annotations(&base, &AnnotationScene::default(), Some(&poly.region), 0, None).unwrap();
+    assert_eq!(clipped.pixel_at(0, 0).unwrap().a, 0);
+    assert_eq!(clipped.pixel_at(100, 80).unwrap().a, 255);
+
+    // 2. Multi-Window capture mode with InfoBar [+ 增加区域] / [- 减去区域] boolean ops!
+    let mut mw = OverlayState::new(AppConfig::default(), desktop, None, None);
+    mw.region.mode = CaptureShapeMode::MultiWindow;
+    // Click Window 1 (100,100,400,300) -> Add
+    mw.handle_mouse_down_with_host(
+        PhysicalPoint::new(150, 150),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    assert_eq!(mw.region.ops.len(), 1);
+    assert_eq!(mw.region.ops[0].0, RegionBoolOp::Add);
+    // Verify InfoBar has clickable [- 减去区域] button and click it!
+    let sub_btn = mw
+        .toolbar_layout
+        .info_buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::SetBoolOp(RegionBoolOp::Subtract))
+        .expect("InfoBar must expose [- 减去区域] toggle in MultiWindow mode")
+        .bounds
+        .center();
+    mw.handle_mouse_down_with_host(sub_btn, KeyMods::default(), &mut host, &mut frames, true, false);
+    assert_eq!(mw.region_bool_op, RegionBoolOp::Subtract);
+    // Click Window 2 (250,200,350,250) at (550,260) (outside Window 1 & toolbar) -> Subtract!
+    mw.handle_mouse_down_with_host(
+        PhysicalPoint::new(550, 260),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    assert_eq!(mw.region.ops.len(), 2);
+    assert_eq!(mw.region.ops[1].0, RegionBoolOp::Subtract);
+    assert!(mw.region.contains_point(PointF::new(120.0, 120.0)));
+    assert!(!mw.region.contains_point(PointF::new(300.0, 250.0)));
+}
+
+#[test]
+fn standalone_shift_guard_builtin_shortcuts_stitch_and_outcome_effects() {
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let mut host = MockOverlayHost::new();
+
+    // 1. Standalone Shift guard: Shift+1, Shift+C, Shift+Arrow NEVER cycle color_format_idx!
+    let mut st = OverlayState::new(
+        AppConfig::default(),
+        desktop.clone(),
+        Some(CaptureRegion::from_rect(PhysicalRect::new(100, 100, 400, 300))),
+        None,
+    );
+    let shift_mod = KeyMods { shift: true, ..Default::default() };
+    // Press Shift down, then '1' (Shift+1 Geometry tool), then release Shift -> MUST NOT cycle color format!
+    st.handle_key_down_with_host(0x10, KeyMods::default(), false, &mut frames, false, &mut host);
+    st.handle_key_down_with_host(b'1' as u16, shift_mod, false, &mut frames, false, &mut host);
+    st.handle_key_up(0x10);
+    assert_eq!(st.tool_style.active_tool, Some(AnnotationToolKind::Geometry));
+    assert_eq!(st.color_format_idx, 0, "Shift+1 must NOT cycle color format!");
+
+    // Press Shift down, then VK_RIGHT (Shift+Arrow shrink), then release Shift -> MUST NOT cycle!
+    st.handle_key_down_with_host(0x10, KeyMods::default(), false, &mut frames, false, &mut host);
+    st.handle_key_down_with_host(0x27, shift_mod, false, &mut frames, false, &mut host);
+    st.handle_key_up(0x10);
+    assert_eq!(st.color_format_idx, 0, "Shift+Arrow must NOT cycle color format!");
+
+    // Standalone Shift down + up with NO intervening key DOES cycle!
+    st.handle_key_down_with_host(0x10, KeyMods::default(), false, &mut frames, false, &mut host);
+    assert_eq!(st.color_format_idx, 0, "Must only cycle on key-up");
+    st.handle_key_up(0x10);
+    assert_eq!(st.color_format_idx, 1, "Standalone Shift key-up must cycle color format");
+
+    // 2. Simulated wheel via `=` (`0xBB`) and `-` (`0xBD`) adjusts active tool stroke width!
+    let w0 = st.tool_style.stroke_width;
+    st.handle_key_down_with_host(0xBB, KeyMods::default(), false, &mut frames, false, &mut host);
+    assert!(st.tool_style.stroke_width > w0);
+    st.handle_key_down_with_host(0xBD, KeyMods::default(), false, &mut frames, false, &mut host);
+    assert_eq!(st.tool_style.stroke_width, w0);
+
+    // 3. Customized BuiltInShortcutsConfig (`screenshot.pin` rebound to `F9`) + Numpad merge (`Shift+Num2`)
+    let mut custom_cfg = AppConfig::default();
+    custom_cfg
+        .builtin_shortcuts
+        .screenshot
+        .insert("pin".into(), "F9".into());
+    let mut cst = OverlayState::new(
+        custom_cfg,
+        desktop.clone(),
+        Some(CaptureRegion::from_rect(PhysicalRect::new(100, 100, 400, 300))),
+        None,
+    );
+    // Shift+Numpad2 (`0x62`) selects Polyline when `merge_numpad_with_main == true`!
+    cst.handle_key_down_with_host(0x62, shift_mod, true, &mut frames, false, &mut host);
+    assert_eq!(cst.tool_style.active_tool, Some(AnnotationToolKind::Polyline));
+    // Rebound `F9` (`0x78`) triggers Pin!
+    cst.handle_key_down_with_host(0x78, KeyMods::default(), false, &mut frames, false, &mut host);
+    assert_eq!(cst.outcome.as_ref().map(|o| o.action), Some(ShotAction::Pin));
+
+    // 4. InfoBar Corner Radius, Shadow/Border, W×H numeric edit & Toolbar "拼图" -> ShotAction::Stitch!
+    let mut fx_st = OverlayState::new(
+        AppConfig::default(),
+        desktop.clone(),
+        Some(CaptureRegion::from_rect(PhysicalRect::new(100, 100, 400, 300))),
+        None,
+    );
+    // Click W×H in InfoBar, type "640x480\r"
+    let dim_btn = fx_st
+        .toolbar_layout
+        .info_buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::EditDimensions)
+        .unwrap()
+        .bounds
+        .center();
+    fx_st.handle_mouse_down(dim_btn, KeyMods::default());
+    assert!(fx_st.editing_dims_buf.is_some());
+    fx_st.editing_dims_buf = Some(String::new());
+    for ch in "640x480\r".chars() {
+        fx_st.handle_char(ch);
+    }
+    assert_eq!(fx_st.selection_rect().width, 640);
+    assert_eq!(fx_st.selection_rect().height, 480);
+
+    // Click 圆角 & 阴影/边框 in InfoBar
+    let corner_btn = fx_st
+        .toolbar_layout
+        .info_buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::CycleCornerRadius)
+        .unwrap()
+        .bounds
+        .center();
+    fx_st.handle_mouse_down(corner_btn, KeyMods::default());
+    fx_st.handle_mouse_down(corner_btn, KeyMods::default()); // 0 -> 8 -> 16
+    assert_eq!(fx_st.corner_radius, 16);
+
+    let effect_btn = fx_st
+        .toolbar_layout
+        .info_buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::CycleFrameEffect)
+        .unwrap()
+        .bounds
+        .center();
+    fx_st.handle_mouse_down(effect_btn, KeyMods::default()); // None -> Shadow
+    assert!(matches!(fx_st.frame_effect, Some(CaptureFrameEffect::Shadow { .. })));
+
+    // Click toolbar "拼图" button -> ShotAction::Stitch + corner_radius + frame_effect in OverlayOutcome!
+    let stitch_btn = fx_st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::OpenStitch)
+        .unwrap()
+        .bounds
+        .center();
+    fx_st.handle_mouse_down(stitch_btn, KeyMods::default());
+    let outcome = fx_st.outcome.expect("OpenStitch must produce OverlayOutcome");
+    assert_eq!(outcome.action, ShotAction::Stitch);
+    assert_eq!(outcome.corner_radius, 16);
+    assert!(matches!(
+        outcome.frame_effect,
+        Some(CaptureFrameEffect::Shadow { .. })
+    ));
+
+    // 5. Toolbar flip-above non-overlap (`P2-01`) & full 1..=100x Magnifier metrics (`P1-06`)
+    let bottom_sel = PhysicalRect::new(200, 760, 800, 300);
+    let mut flip_st = OverlayState::new(
+        AppConfig::default(),
+        desktop,
+        Some(CaptureRegion::from_rect(bottom_sel)),
+        None,
+    );
+    flip_st.select_tool(AnnotationToolKind::Geometry);
+    assert!(
+        flip_st.toolbar_layout.primary_bar.bottom() <= bottom_sel.top(),
+        "Primary bar should flip above bottom selection"
+    );
+    if let Some(sec) = flip_st.toolbar_layout.secondary_bar {
+        assert!(
+            sec.bottom() <= flip_st.toolbar_layout.primary_bar.top(),
+            "Flipped secondary bar must stack ABOVE primary bar, never overlapping selection!"
+        );
+    }
+    if let Some(pop) = flip_st.toolbar_layout.style_popover {
+        assert!(
+            pop.bottom() <= bottom_sel.top(),
+            "Flipped style popover must NOT overlap selection!"
+        );
+    }
+
+    let (_, c1, v1) = compute_magnifier_metrics(1, 1.0);
+    let (_, c11, v11) = compute_magnifier_metrics(11, 1.0);
+    let (_, c100, v100) = compute_magnifier_metrics(100, 1.0);
+    assert!(c1 < c11 && c11 < c100, "Magnifier zoom must span full 1..=100x range");
+    assert!(v1 > v11 && v11 > v100);
+}
+
+#[test]
+fn secondary_editing_watermark_shift_constraints_and_no_double_composite() {
+    let (_, desktop, _frames) = make_single_hd_desktop();
+    let sel = PhysicalRect::new(100, 100, 600, 400);
+    let mut st = OverlayState::new(
+        AppConfig::default(),
+        desktop,
+        Some(CaptureRegion::from_rect(sel)),
+        None,
+    );
+
+    // 1. Shift square constraint on Geometry + handle resize + outer rotation (15° Shift snap)
+    st.select_tool(AnnotationToolKind::Geometry);
+    let shift = KeyMods { shift: true, ..Default::default() };
+    st.handle_mouse_down(PhysicalPoint::new(150, 150), shift);
+    st.handle_mouse_move(PhysicalPoint::new(250, 190), shift); // dx=100, dy=40 -> snapped to 100x100 square!
+    st.handle_mouse_up(PhysicalPoint::new(250, 190), shift);
+    let geo_id = st.scene.selected_id.unwrap();
+    match &st.scene.items[0].kind {
+        AnnotationKind::Geometry(g) => {
+            assert_eq!(g.bounds.width, g.bounds.height);
+            assert_eq!(g.bounds.width, 100.0);
+        }
+        other => panic!("Expected Geometry, got {other:?}"),
+    }
+    // Drag bottom-right resize handle at local (150,150) -> world (250,250) by (+30, +20)
+    st.handle_mouse_down(PhysicalPoint::new(250, 250), KeyMods::default());
+    st.handle_mouse_move(PhysicalPoint::new(280, 270), KeyMods::default());
+    st.handle_mouse_up(PhysicalPoint::new(280, 270), KeyMods::default());
+    match &st.scene.items.iter().find(|i| i.id == geo_id).unwrap().kind {
+        AnnotationKind::Geometry(g) => {
+            assert_eq!(g.bounds.width, 130.0);
+            assert_eq!(g.bounds.height, 120.0);
+        }
+        _ => unreachable!(),
+    }
+    // Drag outer rotation handle above top-center (local x=115, y=50-22=28 -> world (215,128))
+    st.handle_mouse_down(PhysicalPoint::new(215, 128), KeyMods::default());
+    st.handle_mouse_move(PhysicalPoint::new(280, 210), shift);
+    st.handle_mouse_up(PhysicalPoint::new(280, 210), shift);
+    match &st.scene.items.iter().find(|i| i.id == geo_id).unwrap().kind {
+        AnnotationKind::Geometry(g) => {
+            assert!(g.rotation_deg.abs() > 1.0, "Rotation handle must rotate Geometry");
+            assert!((g.rotation_deg % 15.0).abs() < 1e-3, "Shift rotation must snap to 15°");
+        }
+        _ => unreachable!(),
+    }
+
+    // 2. Arrow: Bezier midpoint bend handle + double-click inline comment!
+    st.select_tool(AnnotationToolKind::Arrow);
+    st.handle_mouse_down(PhysicalPoint::new(200, 300), KeyMods::default());
+    st.handle_mouse_move(PhysicalPoint::new(400, 300), KeyMods::default());
+    st.handle_mouse_up(PhysicalPoint::new(400, 300), KeyMods::default());
+    let arr_id = st.scene.selected_id.unwrap();
+    // Bend handle sits at midpoint world (300,300); drag up to (300,250)
+    st.handle_mouse_down(PhysicalPoint::new(300, 300), KeyMods::default());
+    st.handle_mouse_move(PhysicalPoint::new(300, 250), KeyMods::default());
+    st.handle_mouse_up(PhysicalPoint::new(300, 250), KeyMods::default());
+    match &st.scene.items.iter().find(|i| i.id == arr_id).unwrap().kind {
+        AnnotationKind::Arrow(a) => assert!(a.bend_control.is_some()),
+        _ => unreachable!(),
+    }
+    // Double-click Arrow -> inline comment typing
+    st.handle_mouse_dblclick(PhysicalPoint::new(300, 250));
+    assert_eq!(st.editing_arrow_comment_id, Some(arr_id));
+    for ch in "步骤A\r".chars() {
+        st.handle_char(ch);
+    }
+    assert_eq!(st.editing_arrow_comment_id, None);
+    match &st.scene.items.iter().find(|i| i.id == arr_id).unwrap().kind {
+        AnnotationKind::Arrow(a) => {
+            assert_eq!(a.comment.as_ref().map(|c| c.text.as_str()), Some("步骤A"));
+        }
+        _ => unreachable!(),
+    }
+
+    // 3. SerialNumber: 4-corner buttons (toggle arrow, style cycle, note edit, delete)
+    st.select_tool(AnnotationToolKind::SerialNumber);
+    st.handle_mouse_down(PhysicalPoint::new(500, 250), KeyMods::default());
+    st.handle_mouse_up(PhysicalPoint::new(500, 250), KeyMods::default());
+    let sn_id = st.scene.selected_id.unwrap();
+    // Position is local (400,150), radius=14, off=25:
+    // bottom-right toggle_arrow = local (425,175) -> world (525,275)
+    st.handle_mouse_down(PhysicalPoint::new(525, 275), KeyMods::default());
+    st.handle_mouse_up(PhysicalPoint::new(525, 275), KeyMods::default());
+    // bottom-left cycle_style = local (375,175) -> world (475,275)
+    st.handle_mouse_down(PhysicalPoint::new(475, 275), KeyMods::default());
+    st.handle_mouse_up(PhysicalPoint::new(475, 275), KeyMods::default());
+    // top-left edit_note = local (375,125) -> world (475,225)
+    st.handle_mouse_down(PhysicalPoint::new(475, 225), KeyMods::default());
+    assert_eq!(st.editing_serial_note_id, Some(sn_id));
+    for ch in "注释\r".chars() {
+        st.handle_char(ch);
+    }
+    match &st.scene.items.iter().find(|i| i.id == sn_id).unwrap().kind {
+        AnnotationKind::SerialNumber(sn) => {
+            assert!(sn.arrow_tip.is_some());
+            assert_ne!(sn.style, SerialBadgeStyle::FilledCircle);
+            assert_eq!(sn.note.as_ref().map(|n| n.text.as_str()), Some("注释"));
+        }
+        _ => unreachable!(),
+    }
+    // top-right delete = local (425,125) -> world (525,225)
+    st.handle_mouse_down(PhysicalPoint::new(525, 225), KeyMods::default());
+    assert!(st.scene.items.iter().all(|i| i.id != sn_id));
+
+    // 4. Watermark inline text edit + layout cycling
+    st.select_tool(AnnotationToolKind::Watermark);
+    assert!(st.editing_watermark);
+    st.tool_style.watermark_text.clear();
+    for ch in "内部资料 $yyyy$\r".chars() {
+        st.handle_char(ch);
+    }
+    assert!(!st.editing_watermark);
+    st.execute_toolbar_command(ToolbarCommand::CycleVariant);
+    let wm = st
+        .scene
+        .items
+        .iter()
+        .find_map(|it| match &it.kind {
+            AnnotationKind::Watermark(w) => Some(w),
+            _ => None,
+        })
+        .expect("Watermark item should exist");
+    assert_eq!(wm.text_template, "内部资料 $yyyy$");
+    assert_eq!(wm.layout, WatermarkLayout::TopLeft);
+
+    // 4b. MagnifierCallout: independent drag of sampling box (`source_center`) vs lens (`display_bounds`)
+    st.select_tool(AnnotationToolKind::MagnifierCallout);
+    st.handle_mouse_down(PhysicalPoint::new(200, 200), KeyMods::default());
+    st.handle_mouse_move(PhysicalPoint::new(320, 200), KeyMods::default());
+    st.handle_mouse_up(PhysicalPoint::new(320, 200), KeyMods::default());
+    let mc_id = st.scene.selected_id.unwrap();
+    let (src0, disp0) = match &st.scene.items.iter().find(|i| i.id == mc_id).unwrap().kind {
+        AnnotationKind::MagnifierCallout(mc) => (mc.source_center, mc.display_bounds),
+        _ => unreachable!(),
+    };
+    // Drag sampling box at local (100,100) -> world (200,200) by (+20, +10)
+    st.handle_mouse_down(PhysicalPoint::new(200, 200), KeyMods::default());
+    st.handle_mouse_move(PhysicalPoint::new(220, 210), KeyMods::default());
+    st.handle_mouse_up(PhysicalPoint::new(220, 210), KeyMods::default());
+    match &st.scene.items.iter().find(|i| i.id == mc_id).unwrap().kind {
+        AnnotationKind::MagnifierCallout(mc) => {
+            assert_eq!(mc.source_center, PointF::new(src0.x + 20.0, src0.y + 10.0));
+            assert_eq!(mc.display_bounds, disp0, "Dragging source box must not move lens");
+        }
+        _ => unreachable!(),
+    }
+    // Drag lens interior at world (320,200) by (0, +25)
+    st.handle_mouse_down(PhysicalPoint::new(320, 200), KeyMods::default());
+    st.handle_mouse_move(PhysicalPoint::new(320, 225), KeyMods::default());
+    st.handle_mouse_up(PhysicalPoint::new(320, 225), KeyMods::default());
+    match &st.scene.items.iter().find(|i| i.id == mc_id).unwrap().kind {
+        AnnotationKind::MagnifierCallout(mc) => {
+            assert_eq!(mc.source_center, PointF::new(src0.x + 20.0, src0.y + 10.0), "Dragging lens must not move source");
+            assert_eq!(mc.display_bounds.y, disp0.y + 25.0);
+        }
+        _ => unreachable!(),
+    }
+
+    // 5. SecondaryEditMode::TextOnly honors text-only restriction
+    st.config.annotation.secondary_edit_mode = SecondaryEditMode::TextOnly;
+    st.select_tool(AnnotationToolKind::Geometry);
+    assert_eq!(st.scene.items.iter().filter(|i| i.id == geo_id).count(), 1);
+
+    // 6. export_image_bytes with `scene: None` does NOT double-composite (`P0-06`)
+    let base = RgbaFrame::new_solid(64, 64, RgbaColor::WHITE);
+    let mut hl_scene = AnnotationScene::default();
+    hl_scene.push(AnnotationKind::Highlighter(HighlighterAnnotation {
+        geometry: HighlighterGeometry::Rect(RectF::new(0.0, 0.0, 64.0, 64.0)),
+        blend: HighlighterBlend::SemiTransparent,
+        stroke_width: 10.0,
+        color: RgbaColor::rgb(255, 0, 0),
+        opacity: 0.5,
+    }));
+    let once = composite_annotations(&base, &hl_scene, None, 0, None).unwrap();
+    let exported_png = export_image_bytes(
+        &once,
+        None,
+        &ExportOptions {
+            format: ExportFormat::Png,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut dec = png::Decoder::new(Cursor::new(&exported_png)).read_info().unwrap();
+    let mut decoded = vec![0u8; dec.output_buffer_size().unwrap()];
+    dec.next_frame(&mut decoded).unwrap();
+    assert_eq!(
+        &decoded[0..4],
+        &once.data[0..4],
+        "Passing already-composited frame with scene=None must preserve exact pixel alpha/color without double-compositing"
+    );
+}

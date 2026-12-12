@@ -1,0 +1,11442 @@
+//! 懒加载原生 Direct2D 1.1 + DirectWrite + Windows 11 DWM「液态玻璃 (Liquid Glass)」13 标签页设置窗口（`SwiftPin 瞬贴`）。
+//!
+//! 视觉与架构完全对标 WinDeck (`docs/WINDECK_UI_STYLE_GUIDE.md`)：
+//! - 无边框 Win11 原生圆角 (`DWMWCP_ROUND`) + 亚克力系统背景 (`DWMSBT_TRANSIENTWINDOW`)，
+//!   在 Win10 / 离线预览模式优雅降级为四象限径向环境光网格 (`--shell-bg-opaque`)。
+//! - 双面板悬浮玻璃布局：`10 DIP` 外壳环境光晕 + `224 DIP` 左侧高透侧边栏 (`rx = 15`) + 右侧主内容玻璃面板 (`rx = 15`)。
+//! - 100% Direct2D 1.1 + DirectWrite (`Segoe UI Variable Text` / `Microsoft YaHei UI` + `Cascadia Mono`, 灰度抗锯齿, 等宽数字) 自绘控件：
+//!   macOS 渐变图标圆角块、悬浮毛玻璃导航胶囊、分组液态玻璃卡片 (顶部高光棱 + 垂直光泽 + 1px 发丝线)、
+//!   Apple 药丸开关、分段胶囊、可选视觉卡片、触感滑块、悬浮玻璃下拉菜单、内联文本/路径输入框、
+//!   色块取色器、`<kbd>` 键帽快捷键录制器、KPI 遥测卡片与原生 Toast 提示。
+//! - 完整覆盖全部 13 个 PixPin / SwiftPin 设置页，零传统 Win32 灰色经典控件。
+//! - 严格零空闲内存占用原则：所有 Direct3D11 / DXGI / Direct2D / DirectWrite / DComp / WIC COM 对象
+//!   仅在 `open_settings_window_modal` 或 `render_settings_preview_png` 期间按需创建，并在退出前彻底释放。
+
+use crate::ui_contract::{SettingsHost, SettingsTabId, SettingsTabInfo, SettingsUiError};
+use core_types::annotation::{LineCapStyle, LineJoinStyle, PencilSnapAngle, SizeTier, TextWrapMode};
+use core_types::command::{ExportFormat, ShotAction};
+use core_types::config::{
+    ActionShortcutEntry, AnnotationSettings, AppearanceSettings, BuiltInShortcutsConfig,
+    CaptureEngineMode, CaptureWheelAction, ClipboardImageFileMode, CloudSyncBackend, DialogStyle,
+    DuplicatePinPolicy, ExplorerContextMenuMode, FloatingBarMode, GlobalMouseSettings,
+    GuideDisplayTrigger, HandleDisplayPolicy, HighlighterAngleMode, KeyChord, ModifierKeys,
+    MouseChord, MouseTrigger, NameConflictPolicy, OcrDoubleClickScope, PencilCursorStyle,
+    PerformanceSettings, PinMouseBindings, PinPlacement, PinRestoreOrder, PinSettings,
+    PinTitlePosition, ProxyConfig, QrDetectMode, RecToolbarVisibility, ReleaseChannel,
+    ReplacePinPolicy, ResidencyProfile, SaveNotifyClickAction, SaveSettings, ScreenshotSettings,
+    SecondaryEditMode, ShortcutsAndActionsSettings, SyncSettings, SystemSettings, ThemeMode,
+    TrayClickAction, TrayIconStyle, UiDetectionMode, UpdatePolicy,
+};
+use core_types::frame::HdrFilterMode;
+use core_types::geometry::{AnchorDisplayMode, ZoomAnchor};
+use core_types::ocr::{
+    OcrLayoutMode, PunctuationMode, SUPPORTED_TRANSLATION_LANGUAGES, TranslateBackend,
+    TranslationMode, TranslationProviderKind, TranslationRequest,
+};
+use core_types::pin::{ThumbnailScaleMode, TransparencyHitMode};
+use core_types::stitch::LongShotStartAction;
+use core_types::template::{TemplateContext, expand_filename_template};
+use core_types::{AppConfig, RgbaColor};
+use ocr_barcode::ConfigurableTranslateBackend;
+use serde_json::Value as JsonValue;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM,
+};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+    D2D1_DEBUG_LEVEL_NONE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_STROKE_TRANSFORM_TYPE_NORMAL, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTypography,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+    DWMWCP_ROUND, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapCacheOnLoad, WICBitmapLockRead, WICRect,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::Controls::Dialogs::{
+    ChooseColorW, GetOpenFileNameW, GetSaveFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
+    OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LCONTROL,
+    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW,
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, IsWindow, IsZoomed, KillTimer, LoadCursorW,
+    PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETCLIENTAREAANIMATION, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
+};
+
+macro_rules! d2d_pt {
+    ($x:expr, $y:expr) => {{
+        let mut _p = D2D1_ELLIPSE::default().point;
+        _p.X = $x;
+        _p.Y = $y;
+        _p
+    }};
+}
+
+// ============================================================================
+// 1. Metadata, Dirty-Field Detection & Pure Helpers (100% Backward Compatible)
+// ============================================================================
+
+/// Complete descriptor list for all 13 SwiftPin / PixPin Settings tabs (Simplified Chinese).
+pub const SETTINGS_TABS: [SettingsTabInfo; 13] = [
+    SettingsTabInfo {
+        id: SettingsTabId::System,
+        key: "system",
+        title: "系统",
+        title_zh: "系统",
+        section_count: 8,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::Appearance,
+        key: "appearance",
+        title: "外观",
+        title_zh: "外观",
+        section_count: 2,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::Screenshot,
+        key: "screenshot",
+        title: "截图",
+        title_zh: "截图",
+        section_count: 4,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::Pin,
+        key: "pin",
+        title: "贴图",
+        title_zh: "贴图",
+        section_count: 4,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::Annotation,
+        key: "annotation",
+        title: "标注",
+        title_zh: "标注",
+        section_count: 11,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::Save,
+        key: "save",
+        title: "保存",
+        title_zh: "保存",
+        section_count: 5,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::PinMouse,
+        key: "pin_mouse",
+        title: "鼠标",
+        title_zh: "鼠标",
+        section_count: 4,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::GlobalMouse,
+        key: "global_mouse",
+        title: "全局鼠标",
+        title_zh: "全局鼠标",
+        section_count: 3,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::ShortcutsActions,
+        key: "shortcuts_actions",
+        title: "快捷键 / 动作",
+        title_zh: "快捷键 / 动作",
+        section_count: 3,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::BuiltInShortcuts,
+        key: "builtin_shortcuts",
+        title: "内置快捷键",
+        title_zh: "内置快捷键",
+        section_count: 8,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::ScriptReference,
+        key: "script_reference",
+        title: "脚本",
+        title_zh: "脚本",
+        section_count: 6,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::ExportImportSync,
+        key: "export_import_sync",
+        title: "导出 / 导入与同步",
+        title_zh: "导出 / 导入与同步",
+        section_count: 3,
+    },
+    SettingsTabInfo {
+        id: SettingsTabId::Performance,
+        key: "performance",
+        title: "性能与关于",
+        title_zh: "性能与关于",
+        section_count: 3,
+    },
+];
+
+/// Returns metadata for all 13 Settings pages.
+pub fn settings_tabs() -> &'static [SettingsTabInfo] {
+    &SETTINGS_TABS
+}
+
+/// Returns a sorted list of dot-path keys in `config` whose values differ from `AppConfig::default()`.
+/// Volatile sync timestamps (`sync.last_sync_ms`, `sync.key_updated_at_ms`) are excluded.
+pub fn modified_config_keys(config: &AppConfig) -> Vec<String> {
+    let Ok(cur) = serde_json::to_value(config) else {
+        return Vec::new();
+    };
+    let Ok(def) = serde_json::to_value(AppConfig::default()) else {
+        return Vec::new();
+    };
+    let mut dirty = BTreeSet::new();
+    collect_dirty_paths("", &cur, &def, &mut dirty);
+    dirty.into_iter().collect()
+}
+
+fn collect_dirty_paths(
+    prefix: &str,
+    cur: &JsonValue,
+    def: &JsonValue,
+    out: &mut BTreeSet<String>,
+) {
+    if prefix == "sync.last_sync_ms" || prefix == "sync.key_updated_at_ms" {
+        return;
+    }
+    if cur == def {
+        return;
+    }
+    match (cur, def) {
+        (JsonValue::Object(cm), JsonValue::Object(dm)) => {
+            for (k, cv) in cm {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                if let Some(dv) = dm.get(k) {
+                    collect_dirty_paths(&next, cv, dv, out);
+                } else {
+                    out.insert(next);
+                }
+            }
+            for k in dm.keys() {
+                if !cm.contains_key(k) {
+                    let next = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    out.insert(next);
+                }
+            }
+        }
+        _ => {
+            if !prefix.is_empty() {
+                out.insert(prefix.to_string());
+            }
+        }
+    }
+}
+
+/// Returns `true` when `key_path` (or any child setting under it) differs from `AppConfig::default()`
+/// AND the user has NOT disabled bolding modified settings (`config.sync.bold_non_default_items`).
+pub fn should_bold_setting_key(config: &AppConfig, key_path: &str) -> bool {
+    if !config.sync.bold_non_default_items {
+        return false;
+    }
+    let dirty = modified_config_keys(config);
+    let prefix_dot = format!("{key_path}.");
+    dirty
+        .iter()
+        .any(|k| k == key_path || k.starts_with(&prefix_dot))
+}
+
+fn is_dirty_key_in_set(dirty: &[String], bold_enabled: bool, key_path: &str) -> bool {
+    if !bold_enabled || key_path.is_empty() {
+        return false;
+    }
+    let prefix_dot = format!("{key_path}.");
+    dirty
+        .iter()
+        .any(|k| k == key_path || k.starts_with(&prefix_dot))
+}
+
+fn tab_has_dirty_keys(dirty: &[String], tab: SettingsTabId) -> bool {
+    let prefix = match tab {
+        SettingsTabId::System => "system.",
+        SettingsTabId::Appearance => "appearance.",
+        SettingsTabId::Screenshot => "screenshot.",
+        SettingsTabId::Pin => "pin.",
+        SettingsTabId::Annotation => "annotation.",
+        SettingsTabId::Save => "save.",
+        SettingsTabId::PinMouse => "pin_mouse.",
+        SettingsTabId::GlobalMouse => "global_mouse.",
+        SettingsTabId::ShortcutsActions => "shortcuts.",
+        SettingsTabId::BuiltInShortcuts => "builtin_shortcuts.",
+        SettingsTabId::ScriptReference => return false,
+        SettingsTabId::ExportImportSync => "sync.",
+        SettingsTabId::Performance => "performance.",
+    };
+    dirty.iter().any(|k| k.starts_with(prefix))
+}
+
+/// Restore only the specified Settings tab to factory defaults.
+pub fn restore_page_defaults(config: &mut AppConfig, tab: SettingsTabId) {
+    match tab {
+        SettingsTabId::System => config.system = SystemSettings::default(),
+        SettingsTabId::Appearance => config.appearance = AppearanceSettings::default(),
+        SettingsTabId::Screenshot => config.screenshot = ScreenshotSettings::default(),
+        SettingsTabId::Pin => config.pin = PinSettings::default(),
+        SettingsTabId::Annotation => config.annotation = AnnotationSettings::default(),
+        SettingsTabId::Save => config.save = SaveSettings::default(),
+        SettingsTabId::PinMouse => config.pin_mouse = PinMouseBindings::default(),
+        SettingsTabId::GlobalMouse => config.global_mouse = GlobalMouseSettings::default(),
+        SettingsTabId::ShortcutsActions => config.shortcuts = ShortcutsAndActionsSettings::default(),
+        SettingsTabId::BuiltInShortcuts => {
+            config.builtin_shortcuts = BuiltInShortcutsConfig::default()
+        }
+        SettingsTabId::ScriptReference => {}
+        SettingsTabId::ExportImportSync => config.sync = SyncSettings::default(),
+        SettingsTabId::Performance => config.performance = PerformanceSettings::default(),
+    }
+}
+
+/// Restore ALL 13 Settings pages to factory defaults.
+pub fn restore_all_defaults(config: &mut AppConfig) {
+    *config = AppConfig::default();
+}
+
+/// Format a [`MouseChord`] into canonical ASCII text (e.g. `"Ctrl+Wheel"`, `"Win+LeftDrag"`, `"None"`).
+pub fn format_mouse_chord(chord: MouseChord) -> String {
+    if chord.trigger == MouseTrigger::None {
+        return "None".into();
+    }
+    let mut parts = Vec::new();
+    if chord.modifiers.ctrl {
+        parts.push("Ctrl");
+    }
+    if chord.modifiers.shift {
+        parts.push("Shift");
+    }
+    if chord.modifiers.alt {
+        parts.push("Alt");
+    }
+    if chord.modifiers.win {
+        parts.push("Win");
+    }
+    let trig = match chord.trigger {
+        MouseTrigger::None => "None",
+        MouseTrigger::Wheel => "Wheel",
+        MouseTrigger::LeftClick => "LeftClick",
+        MouseTrigger::LeftDoubleClick => "LeftDoubleClick",
+        MouseTrigger::LeftDrag => "LeftDrag",
+        MouseTrigger::RightClick => "RightClick",
+        MouseTrigger::RightDoubleClick => "RightDoubleClick",
+        MouseTrigger::RightDrag => "RightDrag",
+        MouseTrigger::MiddleClick => "MiddleClick",
+        MouseTrigger::MiddleDoubleClick => "MiddleDoubleClick",
+        MouseTrigger::MiddleDrag => "MiddleDrag",
+        MouseTrigger::X1Click => "X1Click",
+        MouseTrigger::X1Drag => "X1Drag",
+        MouseTrigger::X2Click => "X2Click",
+        MouseTrigger::X2Drag => "X2Drag",
+    };
+    parts.push(trig);
+    parts.join("+")
+}
+
+/// Format a [`MouseChord`] into idiomatic Simplified Chinese UI text (e.g. `"Win+左键拖动"`, `"无"`).
+pub fn format_mouse_chord_zh(chord: MouseChord) -> String {
+    if chord.trigger == MouseTrigger::None {
+        return "无".into();
+    }
+    let mut parts = Vec::new();
+    if chord.modifiers.ctrl {
+        parts.push("Ctrl");
+    }
+    if chord.modifiers.shift {
+        parts.push("Shift");
+    }
+    if chord.modifiers.alt {
+        parts.push("Alt");
+    }
+    if chord.modifiers.win {
+        parts.push("Win");
+    }
+    let trig = match chord.trigger {
+        MouseTrigger::None => "无",
+        MouseTrigger::Wheel => "滚轮",
+        MouseTrigger::LeftClick => "左键单击",
+        MouseTrigger::LeftDoubleClick => "左键双击",
+        MouseTrigger::LeftDrag => "左键拖动",
+        MouseTrigger::RightClick => "右键单击",
+        MouseTrigger::RightDoubleClick => "右键双击",
+        MouseTrigger::RightDrag => "右键拖动",
+        MouseTrigger::MiddleClick => "中键单击",
+        MouseTrigger::MiddleDoubleClick => "中键双击",
+        MouseTrigger::MiddleDrag => "中键拖动",
+        MouseTrigger::X1Click => "侧键1单击",
+        MouseTrigger::X1Drag => "侧键1拖动",
+        MouseTrigger::X2Click => "侧键2单击",
+        MouseTrigger::X2Drag => "侧键2拖动",
+    };
+    parts.push(trig);
+    parts.join("+")
+}
+
+/// Parse a mouse chord string (supports both Chinese e.g. `"Win+左键拖动"`, `"无"` and English `"Win+LeftDrag"`, `"None"`).
+pub fn parse_mouse_chord(text: &str) -> MouseChord {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "无" {
+        return MouseChord::NONE;
+    }
+    let mut mods = ModifierKeys::default();
+    let mut trigger = MouseTrigger::None;
+    for part in trimmed.split('+').map(str::trim) {
+        if part.eq_ignore_ascii_case("ctrl") {
+            mods.ctrl = true;
+        } else if part.eq_ignore_ascii_case("shift") {
+            mods.shift = true;
+        } else if part.eq_ignore_ascii_case("alt") {
+            mods.alt = true;
+        } else if part.eq_ignore_ascii_case("win") {
+            mods.win = true;
+        } else {
+            trigger = match part.to_ascii_lowercase().as_str() {
+                "wheel" | "滚轮" => MouseTrigger::Wheel,
+                "leftclick" | "左键单击" => MouseTrigger::LeftClick,
+                "leftdoubleclick" | "leftdblclick" | "左键双击" => MouseTrigger::LeftDoubleClick,
+                "leftdrag" | "左键拖动" => MouseTrigger::LeftDrag,
+                "rightclick" | "右键单击" => MouseTrigger::RightClick,
+                "rightdoubleclick" | "rightdblclick" | "右键双击" => {
+                    MouseTrigger::RightDoubleClick
+                }
+                "rightdrag" | "右键拖动" => MouseTrigger::RightDrag,
+                "middleclick" | "中键单击" => MouseTrigger::MiddleClick,
+                "middledoubleclick" | "中键双击" => MouseTrigger::MiddleDoubleClick,
+                "middledrag" | "中键拖动" => MouseTrigger::MiddleDrag,
+                "x1click" | "侧键1单击" => MouseTrigger::X1Click,
+                "x1drag" | "侧键1拖动" => MouseTrigger::X1Drag,
+                "x2click" | "侧键2单击" => MouseTrigger::X2Click,
+                "x2drag" | "侧键2拖动" => MouseTrigger::X2Drag,
+                _ => MouseTrigger::None,
+            };
+        }
+    }
+    MouseChord {
+        modifiers: mods,
+        trigger,
+    }
+}
+
+/// All 18 Pin Mouse bindings for Settings Tab 7 (`settings/mouse`).
+pub fn pin_mouse_binding_rows(b: &PinMouseBindings) -> Vec<(&'static str, &'static str, MouseChord)> {
+    vec![
+        ("pin_mouse.zoom", "缩放", b.zoom),
+        ("pin_mouse.fine_zoom", "精细缩放", b.fine_zoom),
+        ("pin_mouse.adjust_opacity", "调整透明度", b.adjust_opacity),
+        ("pin_mouse.reset_zoom_opacity", "重置缩放与透明度", b.reset_zoom_opacity),
+        ("pin_mouse.close_pin", "关闭贴图", b.close_pin),
+        ("pin_mouse.copy_and_close", "复制内容并关闭", b.copy_and_close),
+        ("pin_mouse.destroy_pin", "销毁贴图", b.destroy_pin),
+        ("pin_mouse.copy_content", "复制内容", b.copy_content),
+        ("pin_mouse.copy_text", "复制识别文本", b.copy_text),
+        ("pin_mouse.select_thumbnail_roi", "选择缩略图区域", b.select_thumbnail_roi),
+        ("pin_mouse.toggle_thumbnail", "切换缩略图模式", b.toggle_thumbnail),
+        ("pin_mouse.pan_thumbnail", "移动缩略图内容", b.pan_thumbnail),
+        ("pin_mouse.open_context_menu", "打开右键菜单", b.open_context_menu),
+        ("pin_mouse.toggle_annotation_toolbar", "切换标注工具栏", b.toggle_annotation_toolbar),
+        ("pin_mouse.move_or_resize", "移动 / 调整贴图大小", b.move_or_resize),
+        ("pin_mouse.move_ignoring_text", "忽略文本移动贴图", b.move_ignoring_text),
+        ("pin_mouse.drag_out_content", "拖出贴图内容", b.drag_out_content),
+        ("pin_mouse.multi_select", "多选贴图", b.multi_select),
+    ]
+}
+
+/// Detects duplicate non-`None` chords across the 18 Pin Mouse bindings.
+pub fn detect_pin_mouse_conflicts(b: &PinMouseBindings) -> Vec<(String, String)> {
+    let rows = pin_mouse_binding_rows(b);
+    let mut conflicts = Vec::new();
+    for i in 0..rows.len() {
+        if rows[i].2.trigger == MouseTrigger::None {
+            continue;
+        }
+        for j in (i + 1)..rows.len() {
+            if rows[i].2 == rows[j].2 {
+                conflicts.push((rows[i].1.to_string(), rows[j].1.to_string()));
+            }
+        }
+    }
+    conflicts
+}
+
+/// All 10 `[Pro 免费解锁]` Global Mouse Drag Gestures for Settings Tab 8 (`settings/global-mouse`).
+pub fn global_mouse_gesture_rows(
+    g: &GlobalMouseSettings,
+) -> Vec<(&'static str, &'static str, MouseChord)> {
+    vec![
+        ("global_mouse.capture_and_pin", "截图并贴图", g.capture_and_pin),
+        ("global_mouse.capture_and_copy", "截图并复制", g.capture_and_copy),
+        ("global_mouse.capture_and_copy_text", "截图并复制文本", g.capture_and_copy_text),
+        ("global_mouse.capture_and_quick_save", "截图并快速保存", g.capture_and_quick_save),
+        ("global_mouse.capture_and_translate", "截图并翻译", g.capture_and_translate),
+        ("global_mouse.capture_and_edit", "截图并编辑", g.capture_and_edit),
+        ("global_mouse.capture_and_save", "截图并保存", g.capture_and_save),
+        ("global_mouse.capture_long_shot", "长截图", g.capture_long_shot),
+        ("global_mouse.capture_gif", "录屏 / GIF 截图", g.capture_gif),
+        ("global_mouse.capture_formula", "公式识别", g.capture_formula),
+    ]
+}
+
+/// All 8 Built-in Shortcut groups for Settings Tab 10 (`settings/built-in-shortcuts`).
+pub fn builtin_shortcut_pages(
+    cfg: &BuiltInShortcutsConfig,
+) -> Vec<(&'static str, &BTreeMap<String, String>)> {
+    vec![
+        ("1. 截图与贴图共用", &cfg.shared),
+        ("2. 截图", &cfg.screenshot),
+        ("3. 长截图", &cfg.long_shot),
+        ("4. 贴图窗口", &cfg.pin_window),
+        ("5. 图像贴图", &cfg.image_pin),
+        ("6. 动态贴图 (GIF/WebP)", &cfg.dynamic_pin),
+        ("7. 文本贴图", &cfg.text_pin),
+        ("8. 窗口贴图", &cfg.live_window_pin),
+    ]
+}
+
+/// Complete Script API Reference displayed in Tab 11 (`docs/PIXPIN_FEATURE_SPEC.md` §7.5).
+pub fn script_api_reference_text() -> &'static str {
+    concat!(
+        "SwiftPin 瞬贴 / PixPin 内置 JavaScript 自动化脚本 API 速查\n",
+        "命令行入口：swiftpin.exe -r \"<JS 代码>\"  或  swiftpin.exe -f \"<脚本路径.js>\"\n",
+        "========================================================================\n",
+        "全局对象：`pixpin.*` 与 `swiftpin.*`（接口完全一致）、`PixConst.*`、`ShotAction.*`\n",
+        "语法支持：var/let/const、闭包、箭头函数、模板字符串、try/catch、??、?:、\n",
+        "          for..of、for..in、Math、Date、JSON.parse/stringify、数组与字符串常用方法。\n",
+        "建议用立即执行函数 (() => { ... })(); 隔离变量作用域，避免跨调用污染。\n\n",
+        "【特殊区域常量 PixConst（共 5 项）】\n",
+        "  PixConst.SpRectScreenUnderMouse  鼠标所在显示器区域\n",
+        "  PixConst.SpRectAllScreen         全部显示器联合桌面区域\n",
+        "  PixConst.SpRectWindowUnderMouse  鼠标指针下方窗口区域\n",
+        "  PixConst.SpRectActiveWindow      当前前台活动窗口区域\n",
+        "  PixConst.SpRectLastShotRect      上次截图选区\n\n",
+        "【截图后动作常量 ShotAction（共 18 项）】\n",
+        "  Edit（编辑）, Copy（复制）, Pin（贴图）, Save（保存）, QuickSave（快速保存）,\n",
+        "  CopyOcrText（复制识别文字）, Translate（翻译）, OcrTable（表格识别）,\n",
+        "  OcrDocument（文档识别）, LatexRecognition（公式识别）, LongShot（长截图）,\n",
+        "  GifShot（录屏）, WinRoi（窗口贴图）, Print（打印）, CopyQRCodeText（二维码）,\n",
+        "  AirDrop, ImageEdit（图像编辑）, Close（关闭）\n\n",
+        "【区域构造与截图接口】\n",
+        "  pixpin.genRect(x, y, w, h)              构造物理像素矩形\n",
+        "  pixpin.genRectUnderCursor(w, h)         以鼠标为中心构造矩形\n",
+        "  pixpin.getSpRect(PixConst.*)            获取特殊区域矩形\n",
+        "  pixpin.screenShot(action)               启动交互截图并执行后续动作\n",
+        "  pixpin.screenShotAndEdit() / screenShotAndCopy() / screenShotAndPin()\n",
+        "  pixpin.screenShotAndCopyOcr() / openCustomScreenShot()\n",
+        "  pixpin.setScreenShotRect(x,y,w,h)       预设截图选区\n",
+        "  pixpin.setScreenShotRectRadius(ratio)   设置选区宽高比\n",
+        "  pixpin.switchScreenshotMode()           切换截图模式\n",
+        "  pixpin.directScreenShot(rect, action)   免交互直接截取指定矩形\n",
+        "  pixpin.directScreenShotSpRect(sp, act)  免交互直接截取特殊区域\n",
+        "  pixpin.directScreenShotAndSaveTo(rect, filePath) 直接截图保存至路径\n\n",
+        "【延时截图 / 长截图 / 录屏】\n",
+        "  pixpin.delayScreenShot(sec, hasPos, x, y, hasSize, w, h, radius, ratio)\n",
+        "  pixpin.delayScreenShotWithTips(sec[, rect])\n",
+        "  pixpin.longScreenShot(rect) | openLongScreenShot(x,y,w,h) | hasLongShotWidget()\n",
+        "  pixpin.gifScreenShot(rect)  | openGifScreenShot(x,y,w,h)  | gifShotPause()\n\n",
+        "【贴图管理】\n",
+        "  pixpin.pinFromClipBoard() | pinFromFiles(files) | pinSelectedFile()\n",
+        "  pixpin.restoreLastClosedPin() | closeAllPin() | destoryAllPin() | destroyAllPin()\n",
+        "  pixpin.hideOrShowAllPin() | isAllPinHide() | hideOrShowPinsExceptSelected()\n",
+        "  pixpin.switchPinGroup() | trigMousePenetration()\n",
+        "  pixpin.setAllPinToRoiMode() | unsetAllPinToRoiMode()\n",
+        "  pixpin.saveAllPinImageTo(folder) | saveAllPinImageWithDialog()\n\n",
+        "【系统与窗口控制】\n",
+        "  pixpin.translateClipboard() | disableShortcuts(bool) | isDisableShortcuts()\n",
+        "  pixpin.moveCursorBy(dx, dy) | toggleWindowTopmostUnderMouse()\n",
+        "  pixpin.openConfigurationWindow() | openDoc()\n",
+        "  pixpin.runSystem(cmd) | runSystemSync(cmd) -> { code, output, error } | quit()\n\n",
+        "【常用示例】\n",
+        "  // 示例 1：一键截取当前活动窗口并自动快速保存\n",
+        "  pixpin.directScreenShotSpRect(PixConst.SpRectActiveWindow, ShotAction.QuickSave);\n\n",
+        "  // 示例 2：延时 3 秒截取上次选区并贴图\n",
+        "  pixpin.delayScreenShotWithTips(3, pixpin.getSpRect(PixConst.SpRectLastShotRect));\n\n",
+        "  // 示例 3：将鼠标下方任意第三方窗口切换置顶\n",
+        "  pixpin.toggleWindowTopmostUnderMouse();\n"
+    )
+}
+
+/// Maps translation language codes from `SUPPORTED_TRANSLATION_LANGUAGES` to official PixPin Chinese names.
+pub fn translation_lang_label_zh(code: &str) -> &'static str {
+    match code {
+        "auto" => "跟随软件语言",
+        "zh-Hans" => "简体中文",
+        "zh-Hant" => "繁体中文",
+        "en" => "英语",
+        "ja" => "日语",
+        "ko" => "韩语",
+        "fr" => "法语",
+        "de" => "德语",
+        "es" => "西班牙语",
+        "pt" => "葡萄牙语",
+        "id" => "印度尼西亚语",
+        "ms" => "马来语",
+        "it" => "意大利语",
+        "ru" => "俄语",
+        "th" => "泰语",
+        "vi" => "越南语",
+        "ar" => "阿拉伯语",
+        "tr" => "土耳其语",
+        _ => "跟随软件语言",
+    }
+}
+
+fn localize_action_display_name<'a>(action: &'a ActionShortcutEntry) -> &'a str {
+    if !action.builtin || (!action.name.is_empty() && !action.name.is_ascii()) {
+        return &action.name;
+    }
+    match action.id.as_str() {
+        "screenshot" => "截图",
+        "capture_prtsc" => "快速截图 (PrtSc)",
+        "custom_delay_shot" => "自定义 / 延时截图",
+        "shot_and_copy" => "截图并复制",
+        "toggle_record" => "开始 / 停止录屏",
+        "pause_record" => "暂停 / 继续录屏",
+        "pin_clipboard" => "贴图",
+        "restore_pin" => "恢复上次关闭的贴图",
+        "switch_pin_group" => "切换贴图分组",
+        "close_all_pins" => "关闭所有贴图",
+        "toggle_hide_all_pins" => "隐藏 / 显示所有贴图",
+        "toggle_hide_other_pins" => "隐藏 / 显示选中以外贴图",
+        "pin_selected_file" => "贴图当前选中文件",
+        "toggle_click_through" => "开启 / 关闭鼠标穿透",
+        "disable_hotkeys" => "禁用其他快捷键",
+        _ => &action.name,
+    }
+}
+
+/// Formats a captured physical key press (including `VK_SNAPSHOT` / `PrtSc` and `Win+Shift+S`)
+/// into SwiftPin's canonical shortcut string. Returns `None` for pure modifier presses.
+pub fn format_recorded_hotkey(
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    win: bool,
+    is_numpad: bool,
+) -> Option<String> {
+    if matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5
+    ) {
+        return None;
+    }
+    let formatted = BuiltInShortcutsConfig::format_chord(KeyChord {
+        vk,
+        ctrl,
+        shift,
+        alt,
+        win,
+        is_numpad,
+    });
+    if BuiltInShortcutsConfig::parse_chord(&formatted).is_some() {
+        Some(formatted)
+    } else {
+        None
+    }
+}
+
+/// Checks whether `candidate` conflicts with any OTHER global action in `actions`.
+pub fn find_action_hotkey_conflict(
+    actions: &[ActionShortcutEntry],
+    active_idx: usize,
+    candidate: &str,
+) -> Option<String> {
+    let target = BuiltInShortcutsConfig::parse_chord(candidate)?;
+    for (idx, action) in actions.iter().enumerate() {
+        if idx == active_idx {
+            continue;
+        }
+        if let Some(ref existing) = action.hotkey
+            && BuiltInShortcutsConfig::parse_chord(existing) == Some(target)
+        {
+            return Some(localize_action_display_name(action).to_string());
+        }
+    }
+    None
+}
+
+/// Checks whether `candidate` conflicts with any OTHER entry in a built-in shortcut group map.
+pub fn find_builtin_shortcut_conflict(
+    map: &BTreeMap<String, String>,
+    active_key: &str,
+    candidate: &str,
+) -> Option<String> {
+    let target = BuiltInShortcutsConfig::parse_chord(candidate)?;
+    for (k, v) in map {
+        if k == active_key {
+            continue;
+        }
+        if BuiltInShortcutsConfig::parse_chord(v) == Some(target) {
+            return Some(builtin_shortcut_label_zh(k).to_string());
+        }
+    }
+    None
+}
+
+/// Replaces the directory prefix of a save path template while keeping its filename pattern intact.
+pub fn replace_template_directory(template: &str, new_dir: &Path) -> String {
+    let trimmed = template.trim();
+    let filename = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty() && (s.contains('.') || s.contains('$')))
+        .unwrap_or("SwiftPin_$yyyy-MM-dd_HH-mm-ss$.png");
+    new_dir.join(filename).to_string_lossy().into_owned()
+}
+
+/// Resolves a template or directory path into a concrete folder path suitable for opening in Explorer.
+pub fn resolve_template_folder_for_open(template: &str) -> PathBuf {
+    let ctx = TemplateContext::default();
+    let expanded = expand_filename_template(template.trim(), &ctx);
+    let path = PathBuf::from(expanded.trim());
+    if path.is_dir() {
+        return path;
+    }
+    if let Some(ext) = path.extension()
+        && !ext.is_empty()
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.to_path_buf();
+    }
+    if path.as_os_str().is_empty() {
+        if !ctx.my_documents.is_empty() {
+            PathBuf::from(ctx.my_documents)
+        } else {
+            PathBuf::from(".")
+        }
+    } else {
+        path
+    }
+}
+
+/// Builds live status text for Tab 7 (18 Pin Mouse bindings), checking duplicates & bare LeftClick.
+pub fn validate_pin_mouse_status(b: &PinMouseBindings) -> String {
+    let conflicts = detect_pin_mouse_conflicts(b);
+    let bare_left_click: Vec<&str> = pin_mouse_binding_rows(b)
+        .into_iter()
+        .filter(|(_, _, ch)| {
+            ch.trigger == MouseTrigger::LeftClick
+                && !ch.modifiers.ctrl
+                && !ch.modifiers.shift
+                && !ch.modifiers.alt
+                && !ch.modifiers.win
+        })
+        .map(|(_, title, _)| title)
+        .collect();
+
+    let mut msgs = Vec::new();
+    if !conflicts.is_empty() {
+        msgs.push(format!(
+            "检测到冲突：{}",
+            conflicts
+                .iter()
+                .map(|(a, b)| format!("{a} 与 {b}"))
+                .collect::<Vec<_>>()
+                .join("，")
+        ));
+    }
+    if !bare_left_click.is_empty() {
+        msgs.push(format!(
+            "不支持无修饰左键单击（请加修饰键或更换触发方式）：{}",
+            bare_left_click.join("、")
+        ));
+    }
+    if msgs.is_empty() {
+        "无鼠标绑定冲突 ✓  格式示例：滚轮 / Alt+滚轮 / Ctrl+左键拖动 / Shift+右键单击 / 无".into()
+    } else {
+        msgs.join("  |  ")
+    }
+}
+
+/// Builds live status text for Tab 8 (10 Global Mouse drag gestures), validating modifier keys & conflicts.
+pub fn validate_global_mouse_status(g: &GlobalMouseSettings) -> String {
+    let rows = global_mouse_gesture_rows(g);
+    let mut missing_mod = Vec::new();
+    let mut conflicts = Vec::new();
+    for i in 0..rows.len() {
+        let ch = rows[i].2;
+        if ch.trigger == MouseTrigger::None {
+            continue;
+        }
+        if !ch.modifiers.ctrl && !ch.modifiers.shift && !ch.modifiers.alt && !ch.modifiers.win {
+            missing_mod.push(rows[i].1);
+        }
+        for j in (i + 1)..rows.len() {
+            if rows[j].2 == ch {
+                conflicts.push(format!("{} 与 {}", rows[i].1, rows[j].1));
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    if !conflicts.is_empty() {
+        parts.push(format!("检测到重复手势：{}", conflicts.join("，")));
+    }
+    if !missing_mod.is_empty() {
+        parts.push(format!(
+            "全局手势必须包含修饰键 (Win/Ctrl/Alt/Shift)，否则不生效：{}",
+            missing_mod.join("、")
+        ));
+    }
+    if parts.is_empty() {
+        "全局鼠标手势配置正常 ✓（默认 Win+左/中/右键拖动：贴图 / 复制 / 识别文字）".into()
+    } else {
+        parts.join("  |  ")
+    }
+}
+
+fn builtin_shortcut_label_zh(key: &str) -> &str {
+    match key {
+        "close" => "关闭",
+        "copy" => "复制",
+        "save" => "保存",
+        "quick_save" => "快速保存",
+        "print" => "打印",
+        "ocr" => "文字识别 (OCR)",
+        "translate" => "AI 翻译",
+        "doc_ocr" => "文档识别",
+        "table_ocr" => "表格识别",
+        "formula_ocr" => "公式识别",
+        "undo" => "撤销",
+        "redo" => "重做",
+        "clear_annotations" => "清空全部标注",
+        "toggle_secondary_edit" => "开关二次编辑",
+        "tool_geometry" => "标注：几何图形",
+        "tool_polyline" => "标注：折线",
+        "tool_arrow" => "标注：箭头",
+        "tool_serial" => "标注：序号",
+        "tool_pencil" => "标注：铅笔",
+        "tool_highlighter" => "标注：荧光笔",
+        "tool_mosaic" => "标注：马赛克",
+        "tool_auto_mosaic" => "标注：自动马赛克",
+        "tool_text" => "标注：文本",
+        "tool_eraser" => "标注：橡皮擦",
+        "tool_spotlight" => "标注：聚光灯",
+        "tool_magnifier" => "标注：放大镜",
+        "tool_watermark" => "标注：水印",
+        "pick_color" => "取色",
+        "copy_coords" => "复制坐标",
+        "cycle_color_format" => "切换取色格式",
+        "wheel_up" => "模拟鼠标滚轮向上",
+        "wheel_down" => "模拟鼠标滚轮向下",
+        "select_screen_or_all" => "选中当前屏 / 全部屏幕",
+        "toggle_ui_detect" => "切换仅窗口 / 检测元素",
+        "cycle_capture_mode" => "切换截图模式",
+        "prev_region" => "上一个历史选区",
+        "next_region" => "下一个历史选区",
+        "prev_history" => "上一条历史截图",
+        "next_history" => "下一条历史截图",
+        "pin" => "贴图",
+        "copy_enter" => "确认并复制",
+        "toggle_cursor" => "显示 / 隐藏鼠标光标",
+        "toggle_qr" => "开关二维码识别",
+        "toggle_toolbar" => "临时隐藏 / 显示工具栏",
+        "toggle_hints" => "显示 / 隐藏快捷键提示",
+        "toggle_coord_mode" => "切换绝对 / 相对坐标",
+        "refresh_frame" => "刷新截图画面",
+        "long_shot" => "长截图",
+        "record" => "录屏 / GIF",
+        "pause_record" => "暂停 / 继续录屏",
+        "live_window_pin" => "窗口实时贴图",
+        "open_stitch" => "打开拼图窗口",
+        "toggle_auto_scroll" => "开启 / 关闭自动滚动",
+        "trim_before" => "裁剪当前画面之前内容",
+        "trim_after" => "裁剪当前画面之后内容",
+        "start_stop" => "开始 / 停止拼接",
+        "edit" => "进入编辑界面",
+        "destroy" => "销毁贴图",
+        "toggle_lock" => "锁定 / 解锁贴图",
+        "paste_replace" => "粘贴替换贴图内容",
+        "toggle_topmost" => "始终置顶开关",
+        "toggle_annotate" => "打开 / 关闭标注工具栏",
+        "toggle_shadow" => "切换窗口阴影",
+        "open_settings" => "打开设置窗口",
+        "copy_plain_text" => "复制纯文本",
+        "copy_html" => "复制 HTML 富文本",
+        "toggle_thumbnail" => "切换缩略图模式",
+        "set_title" => "设置贴图标题",
+        "toggle_hide_annotations" => "临时隐藏标注",
+        "move_to_group" => "移至贴图分组",
+        "hide_others" => "隐藏 / 显示其他贴图",
+        "hide_selected" => "隐藏选中贴图",
+        "cycle_focus" => "循环切换焦点贴图",
+        "select_all_ocr" => "全选识别文本",
+        "rotate_cw" => "顺时针旋转 90°",
+        "rotate_ccw" => "逆时针旋转 90°",
+        "flip_h" => "水平翻转",
+        "flip_v" => "垂直翻转",
+        "grayscale" => "灰度化",
+        "invert" => "反色",
+        "brightness_up" => "增加亮度 (+10%)",
+        "brightness_down" => "降低亮度 (-10%)",
+        "opacity_up" => "提高不透明度 (+10%)",
+        "opacity_down" => "降低不透明度 (-10%)",
+        "reset_transform" => "重置图像处理",
+        "toggle_ocr_select" => "开关图片选字模式",
+        "scan_qr" => "识别图片二维码",
+        "play_pause" => "播放 / 暂停",
+        "next_frame" => "下一帧",
+        "prev_frame" => "上一帧",
+        "speed_up" => "加快播放倍速",
+        "speed_down" => "减慢播放倍速",
+        "reset_speed" => "重置 1.0x 倍速",
+        "toggle_text_select" => "开关文本选择模式",
+        "toggle_ignore_html" => "忽略格式切换纯文本",
+        "select_all" => "全选文本",
+        "freeze_to_image" => "转换为静态图片贴图",
+        other => other,
+    }
+}
+
+fn resolve_ui_font_family(font_family: &str) -> &str {
+    let trimmed = font_family.trim();
+    if trimmed.is_empty() {
+        "Microsoft YaHei UI"
+    } else {
+        trimmed
+    }
+}
+
+fn resolve_dwrite_ui_font(font_family: &str) -> &str {
+    let resolved = resolve_ui_font_family(font_family);
+    if resolved.eq_ignore_ascii_case("Microsoft YaHei UI") {
+        "Segoe UI Variable Text"
+    } else {
+        resolved
+    }
+}
+
+fn builtin_map_mut(
+    cfg: &mut BuiltInShortcutsConfig,
+    tab_idx: usize,
+) -> Option<&mut BTreeMap<String, String>> {
+    match tab_idx {
+        0 => Some(&mut cfg.shared),
+        1 => Some(&mut cfg.screenshot),
+        2 => Some(&mut cfg.long_shot),
+        3 => Some(&mut cfg.pin_window),
+        4 => Some(&mut cfg.image_pin),
+        5 => Some(&mut cfg.dynamic_pin),
+        6 => Some(&mut cfg.text_pin),
+        7 => Some(&mut cfg.live_window_pin),
+        _ => None,
+    }
+}
+
+fn format_rgba_hex(c: RgbaColor, include_alpha: bool) -> String {
+    if include_alpha {
+        format!("#{:02X}{:02X}{:02X}{:02X}", c.r, c.g, c.b, c.a)
+    } else {
+        format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
+    }
+}
+
+#[cfg(test)]
+fn parse_rgba_hex(s: &str, default_alpha: u8) -> Option<RgbaColor> {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() == 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some(RgbaColor::rgba(r, g, b, default_alpha))
+    } else if hex.len() == 8 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+        Some(RgbaColor::rgba(r, g, b, a))
+    } else {
+        None
+    }
+}
+
+fn tray_action_to_idx(a: TrayClickAction) -> usize {
+    match a {
+        TrayClickAction::Screenshot => 0,
+        TrayClickAction::Pin => 1,
+        TrayClickAction::ScreenshotAndPin => 2,
+        TrayClickAction::OpenSettings => 3,
+        TrayClickAction::ToggleDisableHotkeys => 4,
+        TrayClickAction::ToggleHideAllPins => 5,
+        TrayClickAction::None => 6,
+    }
+}
+
+fn idx_to_tray_action(i: usize) -> TrayClickAction {
+    match i {
+        0 => TrayClickAction::Screenshot,
+        1 => TrayClickAction::Pin,
+        2 => TrayClickAction::ScreenshotAndPin,
+        3 => TrayClickAction::OpenSettings,
+        4 => TrayClickAction::ToggleDisableHotkeys,
+        5 => TrayClickAction::ToggleHideAllPins,
+        _ => TrayClickAction::None,
+    }
+}
+
+fn shot_action_to_idx(a: ShotAction) -> usize {
+    match a {
+        ShotAction::Copy => 0,
+        ShotAction::Pin => 1,
+        ShotAction::Save => 2,
+        ShotAction::QuickSave => 3,
+        ShotAction::CopyOcrText => 4,
+        ShotAction::Translate => 5,
+        _ => 6,
+    }
+}
+
+fn idx_to_shot_action(i: usize) -> ShotAction {
+    match i {
+        0 => ShotAction::Copy,
+        1 => ShotAction::Pin,
+        2 => ShotAction::Save,
+        3 => ShotAction::QuickSave,
+        4 => ShotAction::CopyOcrText,
+        5 => ShotAction::Translate,
+        _ => ShotAction::Close,
+    }
+}
+
+fn size_tier_to_idx(s: SizeTier) -> usize {
+    match s {
+        SizeTier::Small => 0,
+        SizeTier::Medium => 1,
+        SizeTier::Large => 2,
+    }
+}
+
+fn idx_to_size_tier(i: usize) -> SizeTier {
+    match i {
+        0 => SizeTier::Small,
+        2 => SizeTier::Large,
+        _ => SizeTier::Medium,
+    }
+}
+
+fn export_fmt_to_idx(f: ExportFormat) -> usize {
+    match f {
+        ExportFormat::Png => 0,
+        ExportFormat::Jpg => 1,
+        ExportFormat::Bmp => 2,
+        ExportFormat::Webp => 3,
+        ExportFormat::Avif => 4,
+        ExportFormat::Tiff => 5,
+        ExportFormat::Svg => 6,
+        ExportFormat::Pdf => 7,
+    }
+}
+
+fn idx_to_export_fmt(i: usize) -> ExportFormat {
+    match i {
+        1 => ExportFormat::Jpg,
+        2 => ExportFormat::Bmp,
+        3 => ExportFormat::Webp,
+        4 => ExportFormat::Avif,
+        5 => ExportFormat::Tiff,
+        6 => ExportFormat::Svg,
+        7 => ExportFormat::Pdf,
+        _ => ExportFormat::Png,
+    }
+}
+
+fn apply_sync_backend_fields(
+    backend: &mut CloudSyncBackend,
+    endpoint: &str,
+    user: &str,
+    pass: &str,
+    bucket: &str,
+    region: &str,
+) {
+    match backend {
+        CloudSyncBackend::SyncFolder { folder_path } => {
+            *folder_path = endpoint.trim().to_string();
+        }
+        CloudSyncBackend::WebDav {
+            url,
+            username,
+            password,
+        } => {
+            *url = endpoint.trim().to_string();
+            *username = user.trim().to_string();
+            *password = pass.to_string();
+        }
+        CloudSyncBackend::CustomHttp {
+            endpoint: ep,
+            bearer_token,
+        } => {
+            *ep = endpoint.trim().to_string();
+            *bearer_token = pass.trim().to_string();
+        }
+        CloudSyncBackend::S3 {
+            endpoint: ep,
+            bucket: bk,
+            region: rg,
+            access_key,
+            secret_key,
+            ..
+        } => {
+            *ep = endpoint.trim().to_string();
+            *bk = bucket.trim().to_string();
+            let r = region.trim();
+            if !r.is_empty() {
+                *rg = r.to_string();
+            }
+            *access_key = user.trim().to_string();
+            *secret_key = pass.trim().to_string();
+        }
+        CloudSyncBackend::Disabled => {}
+    }
+}
+
+// ============================================================================
+// 2. WinDeck "Liquid Glass" Color Token System & Category Badges
+// ============================================================================
+
+const DEFAULT_WIN_W: f32 = 1020.0;
+const DEFAULT_WIN_H: f32 = 700.0;
+const MIN_WIN_W: f32 = 820.0;
+const MIN_WIN_H: f32 = 560.0;
+
+const SHELL_PAD: f32 = 10.0;
+const PANE_GAP: f32 = 10.0;
+const PANE_RX: f32 = 15.0;
+const SIDEBAR_W: f32 = 224.0;
+const TOPBAR_H: f32 = 48.0;
+const FOOTER_H: f32 = 40.0;
+const BOTTOM_BAR_H: f32 = 56.0;
+const CARD_RX: f32 = 16.0;
+const CARD_PAD_X: f32 = 20.0;
+const CANVAS_PAD_X: f32 = 24.0;
+const CANVAS_PAD_Y: f32 = 20.0;
+const CONTENT_MAX_W: f32 = 896.0;
+
+static SESSION_DARK_TINT: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DarkGlassTint {
+    Dusk = 0,
+    Titanium = 1,
+    Warm = 2,
+}
+
+impl DarkGlassTint {
+    fn load_session() -> Self {
+        match SESSION_DARK_TINT.load(Ordering::Relaxed) {
+            1 => Self::Titanium,
+            2 => Self::Warm,
+            _ => Self::Dusk,
+        }
+    }
+
+    fn save_session(self) {
+        SESSION_DARK_TINT.store(self as u8, Ordering::Relaxed);
+    }
+
+    fn from_idx(i: usize) -> Self {
+        match i {
+            1 => Self::Titanium,
+            2 => Self::Warm,
+            _ => Self::Dusk,
+        }
+    }
+
+    fn to_idx(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GlassColor {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+impl GlassColor {
+    const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a,
+        }
+    }
+
+    const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self::rgba(r, g, b, 1.0)
+    }
+
+    fn from_rgba(c: RgbaColor) -> Self {
+        Self {
+            r: c.r as f32 / 255.0,
+            g: c.g as f32 / 255.0,
+            b: c.b as f32 / 255.0,
+            a: c.a as f32 / 255.0,
+        }
+    }
+
+    const fn with_alpha(self, a: f32) -> Self {
+        Self { a, ..self }
+    }
+
+    fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        Self {
+            r: self.r + (other.r - self.r) * t,
+            g: self.g + (other.g - self.g) * t,
+            b: self.b + (other.b - self.b) * t,
+            a: self.a + (other.a - self.a) * t,
+        }
+    }
+
+    const fn to_d2d(self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: self.a,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RadialGlowSpec {
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    color: GlassColor,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GlassTheme {
+    is_dark: bool,
+    shell_base: [GlassColor; 3],
+    shell_angle_155: bool,
+    shell_glows: [RadialGlowSpec; 4],
+    shell_acrylic_base: GlassColor,
+    shell_acrylic_glow1: RadialGlowSpec,
+    shell_acrylic_glow2: RadialGlowSpec,
+    shell_rim_border: GlassColor,
+    shell_rim_top: GlassColor,
+    shell_rim_left: GlassColor,
+
+    bg_solid: GlassColor,
+    bg_surface: GlassColor,
+    main_glass_bg: GlassColor,
+    main_glass_border: GlassColor,
+    main_glass_top_hl: GlassColor,
+
+    sidebar_glass_top: GlassColor,
+    sidebar_glass_bot: GlassColor,
+    sidebar_glass_border: GlassColor,
+    sidebar_top_hl: GlassColor,
+    sidebar_left_hl: GlassColor,
+    sidebar_hover_bg: GlassColor,
+    sidebar_active_top: GlassColor,
+    sidebar_active_bot: GlassColor,
+    sidebar_active_border: GlassColor,
+    sidebar_active_top_hl: GlassColor,
+    sidebar_active_shadow: GlassColor,
+
+    card_bg: GlassColor,
+    card_sheen_top: GlassColor,
+    card_border: GlassColor,
+    card_section_border: GlassColor,
+    card_border_strong: GlassColor,
+    card_top_hl: GlassColor,
+    card_shadow: GlassColor,
+    panel_alt: GlassColor,
+    row_hover: GlassColor,
+    sub_tile: GlassColor,
+    track: GlassColor,
+
+    text_ink: GlassColor,
+    text_muted: GlassColor,
+    text_subtle: GlassColor,
+
+    accent: GlassColor,
+    accent_soft: GlassColor,
+    accent_glow: GlassColor,
+    btn_pri_top: GlassColor,
+    btn_pri_bot: GlassColor,
+
+    status_ok: GlassColor,
+    status_warn: GlassColor,
+    status_danger: GlassColor,
+
+    toggle_off: GlassColor,
+    toggle_on_green: GlassColor,
+    toggle_on_blue: GlassColor,
+
+    seg_bg: GlassColor,
+    seg_active_bg: GlassColor,
+    seg_active_top_hl: GlassColor,
+    seg_active_shadow: GlassColor,
+
+    logo_top: GlassColor,
+    logo_bot: GlassColor,
+    logo_ink: GlassColor,
+    logo_ring: GlassColor,
+
+    scroll_thumb: GlassColor,
+    scroll_thumb_hover: GlassColor,
+
+    kbd_bg: GlassColor,
+    kbd_border: GlassColor,
+    kbd_shadow: GlassColor,
+    popover_bg: GlassColor,
+}
+
+impl GlassTheme {
+    fn resolve(is_dark: bool, tint: DarkGlassTint) -> Self {
+        if !is_dark {
+            return Self {
+                is_dark: false,
+                shell_base: [
+                    GlassColor::rgb(0xDC, 0xE6, 0xF2),
+                    GlassColor::rgb(0xE8, 0xEC, 0xF3),
+                    GlassColor::rgb(0xEF, 0xEA, 0xE6),
+                ],
+                shell_angle_155: false,
+                shell_glows: [
+                    RadialGlowSpec { cx: 0.12, cy: 0.14, rx: 0.68, ry: 0.58, color: GlassColor::rgba(168, 206, 245, 0.72) },
+                    RadialGlowSpec { cx: 0.88, cy: 0.18, rx: 0.56, ry: 0.52, color: GlassColor::rgba(212, 224, 248, 0.68) },
+                    RadialGlowSpec { cx: 0.80, cy: 0.88, rx: 0.62, ry: 0.54, color: GlassColor::rgba(246, 214, 198, 0.58) },
+                    RadialGlowSpec { cx: 0.16, cy: 0.86, rx: 0.58, ry: 0.58, color: GlassColor::rgba(188, 228, 222, 0.56) },
+                ],
+                shell_acrylic_base: GlassColor::rgba(236, 241, 248, 0.60),
+                shell_acrylic_glow1: RadialGlowSpec { cx: 0.12, cy: 0.14, rx: 0.65, ry: 0.55, color: GlassColor::rgba(176, 210, 248, 0.28) },
+                shell_acrylic_glow2: RadialGlowSpec { cx: 0.82, cy: 0.88, rx: 0.60, ry: 0.52, color: GlassColor::rgba(244, 216, 200, 0.22) },
+                shell_rim_border: GlassColor::rgba(15, 23, 42, 0.08),
+                shell_rim_top: GlassColor::rgba(255, 255, 255, 0.90),
+                shell_rim_left: GlassColor::rgba(255, 255, 255, 0.55),
+
+                bg_solid: GlassColor::rgb(0xF4, 0xF6, 0xFA),
+                bg_surface: GlassColor::rgb(0xEF, 0xF2, 0xF7),
+                main_glass_bg: GlassColor::rgba(247, 248, 251, 0.88),
+                main_glass_border: GlassColor::rgba(255, 255, 255, 0.86),
+                main_glass_top_hl: GlassColor::rgba(255, 255, 255, 0.94),
+
+                sidebar_glass_top: GlassColor::rgba(255, 255, 255, 0.68),
+                sidebar_glass_bot: GlassColor::rgba(255, 255, 255, 0.50),
+                sidebar_glass_border: GlassColor::rgba(255, 255, 255, 0.86),
+                sidebar_top_hl: GlassColor::rgba(255, 255, 255, 0.96),
+                sidebar_left_hl: GlassColor::rgba(255, 255, 255, 0.60),
+                sidebar_hover_bg: GlassColor::rgba(15, 23, 42, 0.052),
+                sidebar_active_top: GlassColor::rgba(255, 255, 255, 0.96),
+                sidebar_active_bot: GlassColor::rgba(255, 255, 255, 0.94),
+                sidebar_active_border: GlassColor::rgba(15, 23, 42, 0.055),
+                sidebar_active_top_hl: GlassColor::rgba(255, 255, 255, 1.0),
+                sidebar_active_shadow: GlassColor::rgba(15, 23, 42, 0.08),
+
+                card_bg: GlassColor::rgba(255, 255, 255, 0.90),
+                card_sheen_top: GlassColor::rgba(255, 255, 255, 0.55),
+                card_border: GlassColor::rgba(15, 23, 42, 0.075),
+                card_section_border: GlassColor::rgba(255, 255, 255, 0.85),
+                card_border_strong: GlassColor::rgba(15, 23, 42, 0.15),
+                card_top_hl: GlassColor::rgba(255, 255, 255, 0.96),
+                card_shadow: GlassColor::rgba(15, 23, 42, 0.065),
+                panel_alt: GlassColor::rgb(0xF3, 0xF5, 0xF9),
+                row_hover: GlassColor::rgba(243, 245, 249, 0.65),
+                sub_tile: GlassColor::rgb(0xF4, 0xF6, 0xFA),
+                track: GlassColor::rgb(0xE4, 0xE7, 0xEE),
+
+                text_ink: GlassColor::rgb(0x1D, 0x1D, 0x1F),
+                text_muted: GlassColor::rgb(0x55, 0x58, 0x61),
+                text_subtle: GlassColor::rgb(0x7F, 0x83, 0x8E),
+
+                accent: GlassColor::rgb(0x00, 0x71, 0xE3),
+                accent_soft: GlassColor::rgba(0, 113, 227, 0.10),
+                accent_glow: GlassColor::rgba(0, 113, 227, 0.28),
+                btn_pri_top: GlassColor::rgb(0x1B, 0x88, 0xFF),
+                btn_pri_bot: GlassColor::rgb(0x00, 0x71, 0xE3),
+
+                status_ok: GlassColor::rgb(0x24, 0x8A, 0x3D),
+                status_warn: GlassColor::rgb(0xC4, 0x6A, 0x06),
+                status_danger: GlassColor::rgb(0xD1, 0x24, 0x2F),
+
+                toggle_off: GlassColor::rgba(15, 23, 42, 0.16),
+                toggle_on_green: GlassColor::rgb(0x34, 0xC7, 0x59),
+                toggle_on_blue: GlassColor::rgb(0x00, 0x71, 0xE3),
+
+                seg_bg: GlassColor::rgba(118, 118, 128, 0.11),
+                seg_active_bg: GlassColor::rgb(0xFF, 0xFF, 0xFF),
+                seg_active_top_hl: GlassColor::rgba(255, 255, 255, 1.0),
+                seg_active_shadow: GlassColor::rgba(15, 23, 42, 0.10),
+
+                logo_top: GlassColor::rgb(0xFF, 0xFF, 0xFF),
+                logo_bot: GlassColor::rgb(0xEA, 0xEB, 0xE7),
+                logo_ink: GlassColor::rgb(0x15, 0x16, 0x19),
+                logo_ring: GlassColor::rgba(15, 23, 42, 0.10),
+
+                scroll_thumb: GlassColor::rgba(100, 110, 130, 0.25),
+                scroll_thumb_hover: GlassColor::rgba(100, 110, 130, 0.45),
+
+                kbd_bg: GlassColor::rgba(255, 255, 255, 0.85),
+                kbd_border: GlassColor::rgba(15, 23, 42, 0.14),
+                kbd_shadow: GlassColor::rgba(15, 23, 42, 0.08),
+                popover_bg: GlassColor::rgba(248, 250, 253, 0.96),
+            };
+        }
+
+        // Dark — Dusk default base
+        let mut t = Self {
+            is_dark: true,
+            shell_base: [
+                GlassColor::rgb(0x0D, 0x12, 0x1D),
+                GlassColor::rgb(0x0A, 0x0D, 0x15),
+                GlassColor::rgb(0x08, 0x0A, 0x10),
+            ],
+            shell_angle_155: true,
+            shell_glows: [
+                RadialGlowSpec { cx: 0.12, cy: 0.16, rx: 0.62, ry: 0.54, color: GlassColor::rgba(72, 128, 206, 0.36) },
+                RadialGlowSpec { cx: 0.86, cy: 0.18, rx: 0.52, ry: 0.48, color: GlassColor::rgba(108, 118, 192, 0.25) },
+                RadialGlowSpec { cx: 0.16, cy: 0.88, rx: 0.58, ry: 0.52, color: GlassColor::rgba(56, 138, 148, 0.24) },
+                RadialGlowSpec { cx: 0.84, cy: 0.84, rx: 0.52, ry: 0.48, color: GlassColor::rgba(138, 102, 134, 0.16) },
+            ],
+            shell_acrylic_base: GlassColor::rgba(13, 16, 24, 0.60),
+            shell_acrylic_glow1: RadialGlowSpec { cx: 0.12, cy: 0.16, rx: 0.62, ry: 0.54, color: GlassColor::rgba(72, 128, 206, 0.26) },
+            shell_acrylic_glow2: RadialGlowSpec { cx: 0.16, cy: 0.88, rx: 0.58, ry: 0.52, color: GlassColor::rgba(56, 138, 148, 0.18) },
+            shell_rim_border: GlassColor::rgba(255, 255, 255, 0.12),
+            shell_rim_top: GlassColor::rgba(255, 255, 255, 0.22),
+            shell_rim_left: GlassColor::rgba(255, 255, 255, 0.07),
+
+            bg_solid: GlassColor::rgb(0x16, 0x18, 0x1F),
+            bg_surface: GlassColor::rgb(0x12, 0x14, 0x1A),
+            main_glass_bg: GlassColor::rgba(18, 20, 26, 0.78),
+            main_glass_border: GlassColor::rgba(255, 255, 255, 0.11),
+            main_glass_top_hl: GlassColor::rgba(255, 255, 255, 0.13),
+
+            sidebar_glass_top: GlassColor::rgba(255, 255, 255, 0.095),
+            sidebar_glass_bot: GlassColor::rgba(255, 255, 255, 0.042),
+            sidebar_glass_border: GlassColor::rgba(255, 255, 255, 0.15),
+            sidebar_top_hl: GlassColor::rgba(255, 255, 255, 0.24),
+            sidebar_left_hl: GlassColor::rgba(255, 255, 255, 0.08),
+            sidebar_hover_bg: GlassColor::rgba(255, 255, 255, 0.078),
+            sidebar_active_top: GlassColor::rgba(255, 255, 255, 0.17),
+            sidebar_active_bot: GlassColor::rgba(255, 255, 255, 0.11),
+            sidebar_active_border: GlassColor::rgba(255, 255, 255, 0.13),
+            sidebar_active_top_hl: GlassColor::rgba(255, 255, 255, 0.28),
+            sidebar_active_shadow: GlassColor::rgba(0, 0, 0, 0.36),
+
+            card_bg: GlassColor::rgba(30, 33, 42, 0.72),
+            card_sheen_top: GlassColor::rgba(255, 255, 255, 0.055),
+            card_border: GlassColor::rgba(255, 255, 255, 0.09),
+            card_section_border: GlassColor::rgba(255, 255, 255, 0.105),
+            card_border_strong: GlassColor::rgba(255, 255, 255, 0.18),
+            card_top_hl: GlassColor::rgba(255, 255, 255, 0.14),
+            card_shadow: GlassColor::rgba(0, 0, 0, 0.38),
+            panel_alt: GlassColor::rgba(255, 255, 255, 0.048),
+            row_hover: GlassColor::rgba(255, 255, 255, 0.031),
+            sub_tile: GlassColor::rgba(0, 0, 0, 0.28),
+            track: GlassColor::rgba(255, 255, 255, 0.11),
+
+            text_ink: GlassColor::rgb(0xF5, 0xF5, 0xF7),
+            text_muted: GlassColor::rgb(0xB0, 0xB3, 0xBE),
+            text_subtle: GlassColor::rgb(0x78, 0x7C, 0x89),
+
+            accent: GlassColor::rgb(0x38, 0x98, 0xFF),
+            accent_soft: GlassColor::rgba(10, 132, 255, 0.18),
+            accent_glow: GlassColor::rgba(10, 132, 255, 0.40),
+            btn_pri_top: GlassColor::rgb(0x2E, 0x9B, 0xFF),
+            btn_pri_bot: GlassColor::rgb(0x0A, 0x7A, 0xFF),
+
+            status_ok: GlassColor::rgb(0x30, 0xD1, 0x58),
+            status_warn: GlassColor::rgb(0xF5, 0xB9, 0x38),
+            status_danger: GlassColor::rgb(0xFF, 0x56, 0x4E),
+
+            toggle_off: GlassColor::rgba(255, 255, 255, 0.17),
+            toggle_on_green: GlassColor::rgb(0x30, 0xD1, 0x58),
+            toggle_on_blue: GlassColor::rgb(0x38, 0x98, 0xFF),
+
+            seg_bg: GlassColor::rgba(255, 255, 255, 0.075),
+            seg_active_bg: GlassColor::rgba(255, 255, 255, 0.18),
+            seg_active_top_hl: GlassColor::rgba(255, 255, 255, 0.22),
+            seg_active_shadow: GlassColor::rgba(0, 0, 0, 0.30),
+
+            logo_top: GlassColor::rgb(0xFA, 0xFA, 0xF7),
+            logo_bot: GlassColor::rgb(0xE4, 0xE5, 0xE0),
+            logo_ink: GlassColor::rgb(0x14, 0x15, 0x18),
+            logo_ring: GlassColor::rgba(255, 255, 255, 0.22),
+
+            scroll_thumb: GlassColor::rgba(200, 206, 220, 0.20),
+            scroll_thumb_hover: GlassColor::rgba(200, 206, 220, 0.36),
+
+            kbd_bg: GlassColor::rgba(255, 255, 255, 0.068),
+            kbd_border: GlassColor::rgba(255, 255, 255, 0.14),
+            kbd_shadow: GlassColor::rgba(0, 0, 0, 0.32),
+            popover_bg: GlassColor::rgba(22, 24, 31, 0.95),
+        };
+
+        match tint {
+            DarkGlassTint::Dusk => t,
+            DarkGlassTint::Titanium => {
+                t.bg_solid = GlassColor::rgb(0x17, 0x18, 0x1B);
+                t.bg_surface = GlassColor::rgb(0x13, 0x14, 0x17);
+                t.card_bg = GlassColor::rgba(34, 35, 39, 0.74);
+                t.main_glass_bg = GlassColor::rgba(20, 21, 24, 0.80);
+                t.shell_base = [
+                    GlassColor::rgb(0x11, 0x12, 0x15),
+                    GlassColor::rgb(0x0B, 0x0C, 0x0E),
+                    GlassColor::rgb(0x08, 0x08, 0x0A),
+                ];
+                t.shell_glows = [
+                    RadialGlowSpec { cx: 0.12, cy: 0.16, rx: 0.62, ry: 0.54, color: GlassColor::rgba(168, 176, 192, 0.24) },
+                    RadialGlowSpec { cx: 0.86, cy: 0.18, rx: 0.52, ry: 0.48, color: GlassColor::rgba(130, 136, 152, 0.16) },
+                    RadialGlowSpec { cx: 0.16, cy: 0.88, rx: 0.58, ry: 0.52, color: GlassColor::rgba(110, 118, 134, 0.16) },
+                    RadialGlowSpec { cx: 0.84, cy: 0.84, rx: 0.52, ry: 0.48, color: GlassColor::rgba(148, 152, 164, 0.12) },
+                ];
+                t.shell_acrylic_glow1.color = GlassColor::rgba(168, 176, 192, 0.22);
+                t.shell_acrylic_glow2.color = GlassColor::rgba(110, 118, 134, 0.15);
+                t.popover_bg = GlassColor::rgba(23, 24, 27, 0.96);
+                t
+            }
+            DarkGlassTint::Warm => {
+                t.bg_solid = GlassColor::rgb(0x1B, 0x18, 0x17);
+                t.bg_surface = GlassColor::rgb(0x16, 0x14, 0x13);
+                t.card_bg = GlassColor::rgba(41, 36, 34, 0.74);
+                t.main_glass_bg = GlassColor::rgba(23, 20, 19, 0.80);
+                t.sidebar_glass_top = GlassColor::rgba(255, 244, 236, 0.095);
+                t.sidebar_glass_bot = GlassColor::rgba(255, 244, 236, 0.04);
+                t.text_muted = GlassColor::rgb(0xB8, 0xAE, 0xA7);
+                t.text_subtle = GlassColor::rgb(0x82, 0x78, 0x71);
+                t.accent = GlassColor::rgb(0xE8, 0x92, 0x6A);
+                t.accent_soft = GlassColor::rgba(232, 146, 106, 0.20);
+                t.accent_glow = GlassColor::rgba(218, 124, 82, 0.42);
+                t.btn_pri_top = GlassColor::rgb(0xEF, 0x9F, 0x79);
+                t.btn_pri_bot = GlassColor::rgb(0xD4, 0x76, 0x4C);
+                t.toggle_on_blue = GlassColor::rgb(0xE8, 0x92, 0x6A);
+                t.shell_base = [
+                    GlassColor::rgb(0x15, 0x11, 0x10),
+                    GlassColor::rgb(0x0E, 0x0C, 0x0C),
+                    GlassColor::rgb(0x0A, 0x09, 0x09),
+                ];
+                t.shell_glows = [
+                    RadialGlowSpec { cx: 0.12, cy: 0.16, rx: 0.62, ry: 0.54, color: GlassColor::rgba(196, 134, 96, 0.28) },
+                    RadialGlowSpec { cx: 0.86, cy: 0.18, rx: 0.52, ry: 0.48, color: GlassColor::rgba(168, 112, 86, 0.18) },
+                    RadialGlowSpec { cx: 0.16, cy: 0.88, rx: 0.58, ry: 0.52, color: GlassColor::rgba(148, 102, 88, 0.18) },
+                    RadialGlowSpec { cx: 0.84, cy: 0.84, rx: 0.52, ry: 0.48, color: GlassColor::rgba(176, 120, 92, 0.14) },
+                ];
+                t.shell_acrylic_base = GlassColor::rgba(20, 16, 15, 0.60);
+                t.shell_acrylic_glow1.color = GlassColor::rgba(196, 134, 96, 0.24);
+                t.shell_acrylic_glow2.color = GlassColor::rgba(148, 102, 88, 0.16);
+                t.popover_bg = GlassColor::rgba(27, 24, 23, 0.96);
+                t
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabIconKind {
+    System,
+    Appearance,
+    Screenshot,
+    Pin,
+    Annotation,
+    Save,
+    PinMouse,
+    GlobalMouse,
+    ShortcutsActions,
+    BuiltInShortcuts,
+    ScriptReference,
+    ExportImportSync,
+    Performance,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TabVisualMeta {
+    icon: TabIconKind,
+    grad_top: GlassColor,
+    grad_bot: GlassColor,
+    subtitle: &'static str,
+}
+
+fn tab_visual_meta(id: SettingsTabId) -> TabVisualMeta {
+    match id {
+        SettingsTabId::System => TabVisualMeta {
+            icon: TabIconKind::System,
+            grad_top: GlassColor::rgb(0x3B, 0x9E, 0xFF),
+            grad_bot: GlassColor::rgb(0x00, 0x71, 0xE3),
+            subtitle: "语言与集成、桌面悬浮球、OCR 引擎、AI 翻译服务与网络代理",
+        },
+        SettingsTabId::Appearance => TabVisualMeta {
+            icon: TabIconKind::Appearance,
+            grad_top: GlassColor::rgb(0xA7, 0x8B, 0xFA),
+            grad_bot: GlassColor::rgb(0x6D, 0x5D, 0xFC),
+            subtitle: "液态玻璃主题、深空环境光色调、主题配色、托盘图标与选区边框样式",
+        },
+        SettingsTabId::Screenshot => TabVisualMeta {
+            icon: TabIconKind::Screenshot,
+            grad_top: GlassColor::rgb(0x64, 0xD2, 0xFF),
+            grad_bot: GlassColor::rgb(0x25, 0x63, 0xEB),
+            subtitle: "UI 智能检测、像素放大镜、采集引擎与 HDR 滤镜、长截图及录屏参数",
+        },
+        SettingsTabId::Pin => TabVisualMeta {
+            icon: TabIconKind::Pin,
+            grad_top: GlassColor::rgb(0x4C, 0xD9, 0x64),
+            grad_bot: GlassColor::rgb(0x24, 0x9B, 0x41),
+            subtitle: "贴图类型、缩放与透明度步长、锁定限制、图像透明层与文本贴图样式",
+        },
+        SettingsTabId::Annotation => TabVisualMeta {
+            icon: TabIconKind::Annotation,
+            grad_top: GlassColor::rgb(0xFF, 0x9F, 0x40),
+            grad_bot: GlassColor::rgb(0xF5, 0x9E, 0x0B),
+            subtitle: "二次编辑、共用色板以及几何、序号、铅笔、箭头、荧光笔与自动马赛克",
+        },
+        SettingsTabId::Save => TabVisualMeta {
+            icon: TabIconKind::Save,
+            grad_top: GlassColor::rgb(0x2D, 0xD4, 0xBF),
+            grad_bot: GlassColor::rgb(0x02, 0x84, 0xC7),
+            subtitle: "压缩质量、文件名模板实时预览、快速保存、快速录制与自动保存清理",
+        },
+        SettingsTabId::PinMouse => TabVisualMeta {
+            icon: TabIconKind::PinMouse,
+            grad_top: GlassColor::rgb(0x7C, 0x8C, 0xF8),
+            grad_bot: GlassColor::rgb(0x4F, 0x46, 0xE5),
+            subtitle: "自定义贴图窗口全部 18 项鼠标快捷键绑定，支持实时冲突与合法性检测",
+        },
+        SettingsTabId::GlobalMouse => TabVisualMeta {
+            icon: TabIconKind::GlobalMouse,
+            grad_top: GlassColor::rgb(0xFF, 0x6B, 0x8A),
+            grad_bot: GlassColor::rgb(0xE1, 0x1D, 0x48),
+            subtitle: "[Pro 免费解锁] 任意桌面按住修饰键拖动鼠标，一键触发 10 项截图工作流",
+        },
+        SettingsTabId::ShortcutsActions => TabVisualMeta {
+            icon: TabIconKind::ShortcutsActions,
+            grad_top: GlassColor::rgb(0x81, 0x8C, 0xF8),
+            grad_bot: GlassColor::rgb(0x43, 0x38, 0xCA),
+            subtitle: "Win11 PrintScreen 键接管、全局快捷键录制与自定义 JavaScript 自动化动作",
+        },
+        SettingsTabId::BuiltInShortcuts => TabVisualMeta {
+            icon: TabIconKind::BuiltInShortcuts,
+            grad_top: GlassColor::rgb(0x38, 0xBD, 0xF8),
+            grad_bot: GlassColor::rgb(0x02, 0x84, 0xC7),
+            subtitle: "8 个内置操作场景快捷键自定义，支持主键盘与数字小键盘互通",
+        },
+        SettingsTabId::ScriptReference => TabVisualMeta {
+            icon: TabIconKind::ScriptReference,
+            grad_top: GlassColor::rgb(0xFB, 0x92, 0x3C),
+            grad_bot: GlassColor::rgb(0xEA, 0x58, 0x0C),
+            subtitle: "内置 pixpin.* / swiftpin.* JavaScript 脚本接口速查表与命令行自动化示例",
+        },
+        SettingsTabId::ExportImportSync => TabVisualMeta {
+            icon: TabIconKind::ExportImportSync,
+            grad_top: GlassColor::rgb(0x34, 0xD3, 0x99),
+            grad_bot: GlassColor::rgb(0x05, 0x96, 0x69),
+            subtitle: ".swiftconf 便携增量导入导出，以及同步目录 / WebDAV / HTTP / S3 双向云同步",
+        },
+        SettingsTabId::Performance => TabVisualMeta {
+            icon: TabIconKind::Performance,
+            grad_top: GlassColor::rgb(0x9C, 0xA3, 0xAF),
+            grad_bot: GlassColor::rgb(0x4B, 0x55, 0x63),
+            subtitle: "实时内存遥测、超低内存 (< 5 MB) / 极速热待命策略、硬件 H.264 编码器检测与关于",
+        },
+    }
+}
+
+fn detect_system_dark_mode() -> bool {
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = to_wide("AppsUseLightTheme");
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: Reading standard HKCU personalization registry value into aligned stack u32.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    if status.is_ok() {
+        data == 0
+    } else {
+        true
+    }
+}
+
+fn resolve_is_dark(mode: ThemeMode, override_dark: Option<bool>) -> bool {
+    if let Some(d) = override_dark {
+        return d;
+    }
+    match mode {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => detect_system_dark_mode(),
+    }
+}
+
+fn prefers_reduced_motion() -> bool {
+    let mut animations_enabled = BOOL(1);
+    // SAFETY: Querying standard Windows SPI_GETCLIENTAREAANIMATION flag.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut animations_enabled as *mut BOOL as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    ok && !animations_enabled.as_bool()
+}
+
+// ============================================================================
+// 3. Declarative Geometry, UI State & 13-Tab Liquid Glass Layout Engine
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Rect {
+    const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    #[inline]
+    fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    #[inline]
+    fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    #[inline]
+    fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
+    }
+
+    #[inline]
+    fn inset(&self, dx: f32, dy: f32) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            w: (self.w - dx * 2.0).max(0.0),
+            h: (self.h - dy * 2.0).max(0.0),
+        }
+    }
+
+    #[inline]
+    fn offset_y(&self, dy: f32) -> Self {
+        Self {
+            y: self.y + dy,
+            ..*self
+        }
+    }
+
+    #[inline]
+    fn to_d2d(&self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.x,
+            top: self.y,
+            right: self.right(),
+            bottom: self.bottom(),
+        }
+    }
+
+    #[inline]
+    fn to_rounded(&self, r: f32) -> D2D1_ROUNDED_RECT {
+        D2D1_ROUNDED_RECT {
+            rect: self.to_d2d(),
+            radiusX: r,
+            radiusY: r,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyRecordTarget {
+    ActionHotkey,
+    BuiltInShortcut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorPickerTarget {
+    Accent,
+    LockBorder,
+    CaptureMask,
+    ClickThroughShadow,
+    SelectionBorder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderTarget {
+    QuickSave,
+    QuickRecord,
+    AutoSave,
+    SyncFolder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecialAction {
+    ClearAllGlobalMouse,
+    TestSelectedScript,
+    AddCustomScript,
+    DeleteCustomScript,
+    ClearAllActionHotkeys,
+    ToggleWinPrtScSnipping,
+    OpenWinKeyboardSettings,
+    CopyScriptReference,
+    TestTranslation,
+    ExportConf,
+    ImportConf,
+    SyncNow,
+    ProbeHwEncoders,
+    RefreshMemoryTelemetry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum InputId {
+    SearchQuery,
+    // Tab 1
+    FloatingIgnoreApps,
+    TrEndpoint,
+    TrModel,
+    TrApiKey,
+    TrAppId,
+    TrAppSecret,
+    ProxyHost,
+    ProxyPort,
+    // Tab 2
+    ThemeFont,
+    // Tab 3
+    HistoryLimit,
+    RegionHistoryLimit,
+    // Tab 4
+    PinHistoryLimit,
+    PinPlainTextMaxWidth,
+    PinTextFontFamily,
+    // Tab 6
+    SaveManualTemplate,
+    SaveQuickPath,
+    SaveQuickRecordPath,
+    SaveAutoPath,
+    // Tab 7 (18 pin mouse)
+    PinMouse(usize),
+    // Tab 8 (10 global mouse + ignore apps)
+    GlobalMouse(usize),
+    GlobalMouseIgnoreApps,
+    // Tab 9 (Shortcuts & JS)
+    ActionName,
+    ActionIgnoreApps,
+    ActionScriptCode,
+    GlobalShortcutIgnoreApps,
+    // Tab 12 (Sync)
+    SyncIntervalMins,
+    SyncEndpoint,
+    SyncUser,
+    SyncPass,
+    SyncBucket,
+    SyncRegion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListId {
+    ShortcutActions,
+    BuiltInShortcuts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BtnVariant {
+    PrimaryGlass,
+    PrimarySolid,
+    Secondary,
+    AccentSoft,
+    DangerSoft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusTone {
+    Neutral,
+    Accent,
+    Ok,
+    Warn,
+    Danger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HitTarget {
+    CaptionMinimize,
+    CaptionMaximize,
+    CaptionClose,
+    TopbarThemeSeg(usize),
+    TopbarSearch,
+    TopbarSearchClear,
+    SidebarNav(usize),
+    SidebarFooterThemeToggle,
+    BottomRestorePage,
+    BottomRestoreAll,
+    BottomCancel,
+    BottomApply,
+    BottomOk,
+    ContentScrollThumb,
+    ContentScrollTrack,
+    Toggle(usize),
+    Segment(usize, usize),
+    ChoiceCard(usize, usize),
+    Slider(usize),
+    Dropdown(usize),
+    DropdownMenuItem(usize),
+    TextInput(InputId),
+    PathBrowse(FolderTarget),
+    PathOpen(FolderTarget),
+    ColorSwatch(ColorPickerTarget),
+    ColorResetFollowAccent,
+    HotkeyRecord(HotkeyRecordTarget),
+    HotkeyClear(HotkeyRecordTarget),
+    ActionBtn(SpecialAction),
+    ListRow(ListId, usize),
+    ToggleChip(usize, usize),
+}
+
+#[derive(Clone)]
+struct ToastNotice {
+    message: String,
+    tone: StatusTone,
+    expires_at: Instant,
+}
+
+struct OpenDropdown {
+    widget_idx: usize,
+    anchor_screen_rect: Rect,
+    options: Vec<String>,
+    selected: usize,
+    scroll_idx: usize,
+    setter: DropdownSetter,
+}
+
+#[derive(Clone, Copy)]
+enum DropdownSetter {
+    Config(fn(&mut AppConfig, usize), bool),
+    BuiltInGroup,
+}
+
+#[derive(Clone, Copy)]
+enum ChoiceAction {
+    ThemeMode,
+    DarkTint,
+    ResidencyProfile,
+}
+
+#[derive(Clone)]
+struct ChoiceCardSpec {
+    title: &'static str,
+    subtitle: &'static str,
+    badge: Option<&'static str>,
+    swatch: Option<(GlassColor, GlassColor)>,
+}
+
+#[derive(Clone)]
+struct ToggleChipSpec {
+    label: &'static str,
+    checked: bool,
+    config_key: &'static str,
+    setter: fn(&mut AppConfig, bool),
+}
+
+#[derive(Clone)]
+struct ListRowItem {
+    title: String,
+    badge: String,
+    is_custom: bool,
+    is_conflict: bool,
+}
+
+#[derive(Clone)]
+struct KpiTileSpec {
+    label: &'static str,
+    value: String,
+    unit: &'static str,
+    accent_tone: StatusTone,
+}
+
+enum WidgetKind {
+    Toggle {
+        checked: bool,
+        green_style: bool,
+        setter: fn(&mut AppConfig, bool),
+    },
+    Segmented {
+        options: Vec<&'static str>,
+        selected: usize,
+        setter: fn(&mut AppConfig, usize),
+    },
+    ChoiceCards {
+        cards: Vec<ChoiceCardSpec>,
+        selected: usize,
+        action: ChoiceAction,
+    },
+    Slider {
+        value: f32,
+        min: f32,
+        max: f32,
+        step: f32,
+        unit: &'static str,
+        setter: fn(&mut AppConfig, f32),
+    },
+    Dropdown {
+        options: Vec<String>,
+        selected: usize,
+        setter: DropdownSetter,
+    },
+    TextInput {
+        id: InputId,
+        value: String,
+        placeholder: &'static str,
+        mono: bool,
+        masked: bool,
+    },
+    PathInput {
+        id: InputId,
+        value: String,
+        placeholder: &'static str,
+        target: FolderTarget,
+    },
+    ColorSwatch {
+        target: ColorPickerTarget,
+        color: RgbaColor,
+        include_alpha: bool,
+        allow_reset_accent: bool,
+        is_following_accent: bool,
+    },
+    HotkeyRecorder {
+        target: HotkeyRecordTarget,
+        hotkey: String,
+        recording: bool,
+        conflict: Option<String>,
+    },
+    ButtonRow {
+        buttons: Vec<(String, BtnVariant, SpecialAction, f32)>,
+    },
+    StatusBanner {
+        text: String,
+        tone: StatusTone,
+        action_btn: Option<(String, BtnVariant, SpecialAction)>,
+    },
+    SelectableList {
+        list_id: ListId,
+        items: Vec<ListRowItem>,
+        selected: usize,
+        row_h: f32,
+    },
+    CodeBox {
+        id: Option<InputId>,
+        text: String,
+        read_only: bool,
+    },
+    ToggleChips {
+        chips: Vec<ToggleChipSpec>,
+    },
+    KpiGrid {
+        tiles: Vec<KpiTileSpec>,
+    },
+    InfoText {
+        text: String,
+        mono: bool,
+    },
+}
+
+struct LayoutWidget {
+    row_rect: Rect,
+    ctrl_rect: Rect,
+    label: String,
+    desc: String,
+    config_key: &'static str,
+    is_dirty: bool,
+    pill_tag: Option<&'static str>,
+    kind: WidgetKind,
+}
+
+struct CardBox {
+    rect: Rect,
+    title: String,
+    subtitle: String,
+    header_h: f32,
+    dividers_y: Vec<f32>,
+    badge: Option<&'static str>,
+}
+
+struct HeroHeader {
+    rect: Rect,
+    icon: TabIconKind,
+    grad_top: GlassColor,
+    grad_bot: GlassColor,
+    title: String,
+    subtitle: String,
+    badge: Option<&'static str>,
+}
+
+struct PageLayout {
+    win_w: f32,
+    win_h: f32,
+    sidebar_pane: Rect,
+    main_pane: Rect,
+    brand_rect: Rect,
+    sidebar_nav_viewport: Rect,
+    sidebar_footer: Rect,
+    topbar_rect: Rect,
+    content_viewport: Rect,
+    bottom_bar: Rect,
+
+    // Chrome hit rects
+    nav_rects: Vec<Rect>,
+    nav_content_h: f32,
+    footer_theme_btn: Rect,
+    search_rect: Rect,
+    search_clear_rect: Option<Rect>,
+    topbar_theme_track: Rect,
+    topbar_theme_segs: [Rect; 3],
+    caption_min: Rect,
+    caption_max: Rect,
+    caption_close: Rect,
+    btn_restore_page: Rect,
+    btn_restore_all: Rect,
+    btn_cancel: Rect,
+    btn_apply: Rect,
+    btn_ok: Rect,
+
+    // Content (scroll-space coordinates, where 0 is top of canvas)
+    hero: HeroHeader,
+    cards: Vec<CardBox>,
+    widgets: Vec<LayoutWidget>,
+    content_h: f32,
+    scrollbar_track: Option<Rect>,
+    scrollbar_thumb: Option<Rect>,
+}
+
+/// Complete UI interaction & session state (pure data, shared by live modal & offline PNG preview).
+struct SettingsUiState {
+    config: AppConfig,
+    active_tab: SettingsTabId,
+    dark_tint: DarkGlassTint,
+    dark_override: Option<bool>,
+    backdrop_active: bool,
+    is_maximized: bool,
+
+    // Scroll & interaction
+    scroll_y: f32,
+    nav_scroll_y: f32,
+    hover: Option<HitTarget>,
+    pressed: Option<HitTarget>,
+    focused_input: Option<InputId>,
+    active_input_draft: Option<(InputId, String)>,
+    input_select_all: bool,
+    caret_pos: usize,
+    caret_visible: bool,
+    dragging_slider: Option<usize>,
+    dragging_scrollbar: Option<(f32, f32)>, // (start_mouse_y, start_scroll_y)
+    open_dropdown: Option<OpenDropdown>,
+    pending_high_surrogate: Option<u16>,
+
+    // Search & live tab-specific view state
+    search_query: String,
+    recording_hotkey: Option<HotkeyRecordTarget>,
+    selected_action_idx: usize,
+    builtin_subtab_idx: usize,
+    selected_builtin_key: Option<String>,
+    prtsc_win_enabled: bool,
+    prtsc_status_msg: String,
+    translation_status_msg: String,
+    translation_status_tone: StatusTone,
+    script_status_msg: String,
+    script_status_tone: StatusTone,
+    builtin_status_msg: String,
+    builtin_status_tone: StatusTone,
+    sync_status_msg: String,
+    sync_status_tone: StatusTone,
+    mem_ws_kb: usize,
+    mem_priv_kb: usize,
+    hw_encoders: Option<Vec<String>>,
+    toast: Option<ToastNotice>,
+}
+
+impl SettingsUiState {
+    fn new(
+        config: AppConfig,
+        active_tab: SettingsTabId,
+        dark_override: Option<bool>,
+        prtsc_win_enabled: bool,
+        prtsc_status_msg: String,
+        mem_ws_kb: usize,
+        mem_priv_kb: usize,
+    ) -> Self {
+        let sync_status_msg = match config.sync.last_sync_ms {
+            Some(ms) => format!("上次云端同步时间戳：{ms} ms"),
+            None => "尚未执行云同步。便携导出仅包含非默认可迁移项，自动跳过本机路径、代理与 API 密钥。".into(),
+        };
+        let selected_builtin_key = config.builtin_shortcuts.shared.keys().next().cloned();
+        Self {
+            config,
+            active_tab,
+            dark_tint: DarkGlassTint::load_session(),
+            dark_override,
+            backdrop_active: false,
+            is_maximized: false,
+            scroll_y: 0.0,
+            nav_scroll_y: 0.0,
+            hover: None,
+            pressed: None,
+            focused_input: None,
+            active_input_draft: None,
+            input_select_all: false,
+            caret_pos: 0,
+            caret_visible: true,
+            dragging_slider: None,
+            dragging_scrollbar: None,
+            open_dropdown: None,
+            pending_high_surrogate: None,
+            search_query: String::new(),
+            recording_hotkey: None,
+            selected_action_idx: 0,
+            builtin_subtab_idx: 0,
+            selected_builtin_key,
+            prtsc_win_enabled,
+            prtsc_status_msg,
+            translation_status_msg: "支持内置免费翻译、OpenAI / DeepSeek / 本地 Ollama、有道智云及百度翻译。".into(),
+            translation_status_tone: StatusTone::Neutral,
+            script_status_msg: "点击「录制快捷键」按下组合键（含 PrtSc / Win+Shift+S / F1-F12），Esc 取消。".into(),
+            script_status_tone: StatusTone::Neutral,
+            builtin_status_msg: "在列表中选择任意操作后，点击「录制快捷键」即可即时改键并检测同组冲突。".into(),
+            builtin_status_tone: StatusTone::Neutral,
+            sync_status_msg,
+            sync_status_tone: StatusTone::Neutral,
+            mem_ws_kb,
+            mem_priv_kb,
+            hw_encoders: None,
+            toast: None,
+        }
+    }
+
+    fn is_dark(&self) -> bool {
+        resolve_is_dark(self.config.appearance.theme_mode, self.dark_override)
+    }
+
+    fn theme(&self) -> GlassTheme {
+        GlassTheme::resolve(self.is_dark(), self.dark_tint)
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, tone: StatusTone) {
+        self.toast = Some(ToastNotice {
+            message: msg.into(),
+            tone,
+            expires_at: Instant::now() + Duration::from_millis(3400),
+        });
+    }
+
+    fn draft_override(&self, id: InputId) -> Option<&str> {
+        self.active_input_draft
+            .as_ref()
+            .filter(|(did, _)| *did == id)
+            .map(|(_, s)| s.as_str())
+    }
+
+    fn focus_input(&mut self, id: InputId) {
+        if self.focused_input == Some(id) && self.draft_override(id).is_some() {
+            self.caret_visible = true;
+            return;
+        }
+        self.commit_active_input_draft();
+        let initial = self.get_config_input_value(id);
+        self.caret_pos = initial.chars().count();
+        self.focused_input = Some(id);
+        self.active_input_draft = Some((id, initial));
+        self.input_select_all = false;
+        self.caret_visible = true;
+    }
+
+    fn blur_input(&mut self) {
+        self.commit_active_input_draft();
+        self.focused_input = None;
+        self.input_select_all = false;
+    }
+
+    fn commit_active_input_draft(&mut self) {
+        if let Some((id, draft)) = self.active_input_draft.take() {
+            self.apply_input_value(id, &draft, true);
+        }
+        self.input_select_all = false;
+    }
+
+    fn edit_focused_insert_char(&mut self, c: char) -> bool {
+        let Some(input_id) = self.focused_input else {
+            return false;
+        };
+        let cur = self.get_input_value(input_id);
+        let updated = if self.input_select_all {
+            self.input_select_all = false;
+            self.caret_pos = 1;
+            c.to_string()
+        } else {
+            let mut chars: Vec<char> = cur.chars().collect();
+            let pos = self.caret_pos.min(chars.len());
+            chars.insert(pos, c);
+            self.caret_pos = pos + 1;
+            chars.into_iter().collect()
+        };
+        self.caret_visible = true;
+        self.update_active_draft(input_id, updated);
+        true
+    }
+
+    fn edit_focused_paste(&mut self, text: &str) -> bool {
+        let Some(input_id) = self.focused_input else {
+            return false;
+        };
+        let clean = if input_id == InputId::ActionScriptCode {
+            text.replace("\r\n", "\n")
+        } else {
+            text.replace(['\r', '\n'], "")
+        };
+        let mut chars: Vec<char> = if self.input_select_all {
+            self.input_select_all = false;
+            self.caret_pos = 0;
+            Vec::new()
+        } else {
+            self.get_input_value(input_id).chars().collect()
+        };
+        let mut pos = self.caret_pos.min(chars.len());
+        for c in clean.chars() {
+            chars.insert(pos, c);
+            pos += 1;
+        }
+        self.caret_pos = pos;
+        self.caret_visible = true;
+        let updated: String = chars.into_iter().collect();
+        self.update_active_draft(input_id, updated);
+        true
+    }
+
+    fn edit_focused_backspace(&mut self) -> bool {
+        let Some(input_id) = self.focused_input else {
+            return false;
+        };
+        if self.input_select_all {
+            self.input_select_all = false;
+            self.caret_pos = 0;
+            self.caret_visible = true;
+            self.update_active_draft(input_id, String::new());
+            return true;
+        }
+        let mut chars: Vec<char> = self.get_input_value(input_id).chars().collect();
+        let pos = self.caret_pos.min(chars.len());
+        if pos > 0 {
+            chars.remove(pos - 1);
+            self.caret_pos = pos - 1;
+            self.caret_visible = true;
+            let updated: String = chars.into_iter().collect();
+            self.update_active_draft(input_id, updated);
+            return true;
+        }
+        false
+    }
+
+    fn edit_focused_delete(&mut self) -> bool {
+        let Some(input_id) = self.focused_input else {
+            return false;
+        };
+        if self.input_select_all {
+            self.input_select_all = false;
+            self.caret_pos = 0;
+            self.caret_visible = true;
+            self.update_active_draft(input_id, String::new());
+            return true;
+        }
+        let mut chars: Vec<char> = self.get_input_value(input_id).chars().collect();
+        let pos = self.caret_pos.min(chars.len());
+        if pos < chars.len() {
+            chars.remove(pos);
+            self.caret_visible = true;
+            let updated: String = chars.into_iter().collect();
+            self.update_active_draft(input_id, updated);
+            return true;
+        }
+        false
+    }
+
+    fn edit_focused_select_all(&mut self) -> bool {
+        let Some(input_id) = self.focused_input else {
+            return false;
+        };
+        let len = self.get_input_value(input_id).chars().count();
+        self.caret_pos = len;
+        self.input_select_all = len > 0;
+        self.caret_visible = true;
+        true
+    }
+
+    fn update_active_draft(&mut self, id: InputId, draft: String) {
+        self.apply_input_value(id, &draft, false);
+        self.active_input_draft = Some((id, draft));
+    }
+
+    fn get_input_value(&self, id: InputId) -> String {
+        if let Some(d) = self.draft_override(id) {
+            return d.to_string();
+        }
+        self.get_config_input_value(id)
+    }
+
+    fn get_config_input_value(&self, id: InputId) -> String {
+        match id {
+            InputId::SearchQuery => self.search_query.clone(),
+            InputId::FloatingIgnoreApps => self.config.system.floating_bar_ignore_apps.join(", "),
+            InputId::TrEndpoint => self.config.system.translation.api_endpoint().to_string(),
+            InputId::TrModel => self.config.system.translation.model().to_string(),
+            InputId::TrApiKey => self.config.system.translation.api_key().to_string(),
+            InputId::TrAppId => self.config.system.translation.app_id().to_string(),
+            InputId::TrAppSecret => self.config.system.translation.app_secret().to_string(),
+            InputId::ProxyHost => match &self.config.system.proxy {
+                ProxyConfig::Http { host, .. } | ProxyConfig::Socks5 { host, .. } => host.clone(),
+                _ => "127.0.0.1".into(),
+            },
+            InputId::ProxyPort => match &self.config.system.proxy {
+                ProxyConfig::Http { port, .. } | ProxyConfig::Socks5 { port, .. } => {
+                    port.to_string()
+                }
+                _ => "7890".into(),
+            },
+            InputId::ThemeFont => self.config.appearance.theme_font.clone(),
+            InputId::HistoryLimit => self.config.screenshot.history_limit.to_string(),
+            InputId::RegionHistoryLimit => self.config.screenshot.region_history_limit.to_string(),
+            InputId::PinHistoryLimit => self.config.pin.history_limit_per_group.to_string(),
+            InputId::PinPlainTextMaxWidth => self.config.pin.plain_text_max_width.to_string(),
+            InputId::PinTextFontFamily => self.config.pin.text_font_family.clone(),
+            InputId::SaveManualTemplate => {
+                self.config.save.manual_save.filename_template.clone()
+            }
+            InputId::SaveQuickPath => self.config.save.quick_save.path_template.clone(),
+            InputId::SaveQuickRecordPath => self.config.save.quick_record.path_template.clone(),
+            InputId::SaveAutoPath => self.config.save.auto_save.path_template.clone(),
+            InputId::PinMouse(idx) => pin_mouse_binding_rows(&self.config.pin_mouse)
+                .get(idx)
+                .map(|r| format_mouse_chord_zh(r.2))
+                .unwrap_or_default(),
+            InputId::GlobalMouse(idx) => global_mouse_gesture_rows(&self.config.global_mouse)
+                .get(idx)
+                .map(|r| format_mouse_chord_zh(r.2))
+                .unwrap_or_default(),
+            InputId::GlobalMouseIgnoreApps => self.config.global_mouse.ignore_apps.join(", "),
+            InputId::ActionName => self
+                .config
+                .shortcuts
+                .actions
+                .get(self.selected_action_idx)
+                .map(|a| localize_action_display_name(a).to_string())
+                .unwrap_or_default(),
+            InputId::ActionIgnoreApps => self
+                .config
+                .shortcuts
+                .actions
+                .get(self.selected_action_idx)
+                .map(|a| a.ignore_apps.join(", "))
+                .unwrap_or_default(),
+            InputId::ActionScriptCode => self
+                .config
+                .shortcuts
+                .actions
+                .get(self.selected_action_idx)
+                .map(|a| a.script_code.clone())
+                .unwrap_or_default(),
+            InputId::GlobalShortcutIgnoreApps => {
+                self.config.shortcuts.global_ignore_apps.join(", ")
+            }
+            InputId::SyncIntervalMins => self.config.sync.sync_interval_mins.to_string(),
+            InputId::SyncEndpoint => match &self.config.sync.backend {
+                CloudSyncBackend::SyncFolder { folder_path } => folder_path.clone(),
+                CloudSyncBackend::WebDav { url, .. } => url.clone(),
+                CloudSyncBackend::CustomHttp { endpoint, .. } => endpoint.clone(),
+                CloudSyncBackend::S3 { endpoint, .. } => endpoint.clone(),
+                CloudSyncBackend::Disabled => String::new(),
+            },
+            InputId::SyncUser => match &self.config.sync.backend {
+                CloudSyncBackend::WebDav { username, .. } => username.clone(),
+                CloudSyncBackend::S3 { access_key, .. } => access_key.clone(),
+                _ => String::new(),
+            },
+            InputId::SyncPass => match &self.config.sync.backend {
+                CloudSyncBackend::WebDav { password, .. } => password.clone(),
+                CloudSyncBackend::CustomHttp { bearer_token, .. } => bearer_token.clone(),
+                CloudSyncBackend::S3 { secret_key, .. } => secret_key.clone(),
+                _ => String::new(),
+            },
+            InputId::SyncBucket => match &self.config.sync.backend {
+                CloudSyncBackend::S3 { bucket, .. } => bucket.clone(),
+                _ => String::new(),
+            },
+            InputId::SyncRegion => match &self.config.sync.backend {
+                CloudSyncBackend::S3 { region, .. } => region.clone(),
+                _ => String::new(),
+            },
+        }
+    }
+
+    fn apply_input_value(&mut self, id: InputId, val: &str, committing: bool) {
+        let parse_csv = |s: &str| -> Vec<String> {
+            s.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        match id {
+            InputId::SearchQuery => {
+                self.search_query = val.to_string();
+                self.scroll_y = 0.0;
+            }
+            InputId::FloatingIgnoreApps => {
+                self.config.system.floating_bar_ignore_apps = parse_csv(val);
+            }
+            InputId::TrEndpoint
+            | InputId::TrModel
+            | InputId::TrApiKey
+            | InputId::TrAppId
+            | InputId::TrAppSecret => {
+                let kind = self.config.system.translation.provider_kind();
+                let mut ep = self.config.system.translation.api_endpoint().to_string();
+                let mut key = self.config.system.translation.api_key().to_string();
+                let mut app_id = self.config.system.translation.app_id().to_string();
+                let mut app_sec = self.config.system.translation.app_secret().to_string();
+                let mut model = self.config.system.translation.model().to_string();
+                let v = val.to_string();
+                match id {
+                    InputId::TrEndpoint => ep = v,
+                    InputId::TrModel => model = v,
+                    InputId::TrApiKey => key = v,
+                    InputId::TrAppId => app_id = v,
+                    InputId::TrAppSecret => app_sec = v,
+                    _ => {}
+                }
+                self.config
+                    .system
+                    .translation
+                    .set_provider(kind, ep, key, app_id, app_sec, model);
+            }
+            InputId::ProxyHost => match &mut self.config.system.proxy {
+                ProxyConfig::Http { host, .. } | ProxyConfig::Socks5 { host, .. } => {
+                    *host = val.to_string();
+                }
+                _ => {}
+            },
+            InputId::ProxyPort => {
+                if let Ok(p) = val.trim().parse::<u16>()
+                    && p > 0
+                {
+                    match &mut self.config.system.proxy {
+                        ProxyConfig::Http { port, .. } | ProxyConfig::Socks5 { port, .. } => {
+                            *port = p;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            InputId::ThemeFont => self.config.appearance.theme_font = val.to_string(),
+            InputId::HistoryLimit => {
+                if let Ok(v) = val.trim().parse::<u32>() {
+                    self.config.screenshot.history_limit = v.min(99_999);
+                }
+            }
+            InputId::RegionHistoryLimit => {
+                if let Ok(v) = val.trim().parse::<u32>() {
+                    self.config.screenshot.region_history_limit = v.min(99_999);
+                }
+            }
+            InputId::PinHistoryLimit => {
+                if let Ok(v) = val.trim().parse::<u32>() {
+                    self.config.pin.history_limit_per_group = v.min(99_999);
+                }
+            }
+            InputId::PinPlainTextMaxWidth => {
+                if let Ok(v) = val.trim().parse::<u32>() {
+                    if committing || (120..=9999).contains(&v) {
+                        self.config.pin.plain_text_max_width = v.clamp(120, 9999);
+                    }
+                }
+            }
+            InputId::PinTextFontFamily => self.config.pin.text_font_family = val.to_string(),
+            InputId::SaveManualTemplate => {
+                self.config.save.manual_save.filename_template = val.to_string();
+            }
+            InputId::SaveQuickPath => {
+                self.config.save.quick_save.path_template = val.to_string();
+            }
+            InputId::SaveQuickRecordPath => {
+                self.config.save.quick_record.path_template = val.to_string();
+            }
+            InputId::SaveAutoPath => {
+                self.config.save.auto_save.path_template = val.to_string();
+            }
+            InputId::PinMouse(idx) => {
+                let t = val.trim();
+                let ch = parse_mouse_chord(t);
+                let explicit_none = t.is_empty() || t.eq_ignore_ascii_case("none") || t == "无";
+                if explicit_none || ch.trigger != MouseTrigger::None {
+                    let pm = &mut self.config.pin_mouse;
+                    match idx {
+                        0 => pm.zoom = ch,
+                        1 => pm.fine_zoom = ch,
+                        2 => pm.adjust_opacity = ch,
+                        3 => pm.reset_zoom_opacity = ch,
+                        4 => pm.close_pin = ch,
+                        5 => pm.copy_and_close = ch,
+                        6 => pm.destroy_pin = ch,
+                        7 => pm.copy_content = ch,
+                        8 => pm.copy_text = ch,
+                        9 => pm.select_thumbnail_roi = ch,
+                        10 => pm.toggle_thumbnail = ch,
+                        11 => pm.pan_thumbnail = ch,
+                        12 => pm.open_context_menu = ch,
+                        13 => pm.toggle_annotation_toolbar = ch,
+                        14 => pm.move_or_resize = ch,
+                        15 => pm.move_ignoring_text = ch,
+                        16 => pm.drag_out_content = ch,
+                        17 => pm.multi_select = ch,
+                        _ => {}
+                    }
+                }
+            }
+            InputId::GlobalMouse(idx) => {
+                let t = val.trim();
+                let ch = parse_mouse_chord(t);
+                let explicit_none = t.is_empty() || t.eq_ignore_ascii_case("none") || t == "无";
+                if explicit_none || ch.trigger != MouseTrigger::None {
+                    let gm = &mut self.config.global_mouse;
+                    match idx {
+                        0 => gm.capture_and_pin = ch,
+                        1 => gm.capture_and_copy = ch,
+                        2 => gm.capture_and_copy_text = ch,
+                        3 => gm.capture_and_quick_save = ch,
+                        4 => gm.capture_and_translate = ch,
+                        5 => gm.capture_and_edit = ch,
+                        6 => gm.capture_and_save = ch,
+                        7 => gm.capture_long_shot = ch,
+                        8 => gm.capture_gif = ch,
+                        9 => gm.capture_formula = ch,
+                        _ => {}
+                    }
+                }
+            }
+            InputId::GlobalMouseIgnoreApps => {
+                self.config.global_mouse.ignore_apps = parse_csv(val);
+            }
+            InputId::ActionName => {
+                if let Some(entry) = self
+                    .config
+                    .shortcuts
+                    .actions
+                    .get_mut(self.selected_action_idx)
+                {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        entry.name = trimmed.to_string();
+                    }
+                }
+            }
+            InputId::ActionIgnoreApps => {
+                if let Some(entry) = self
+                    .config
+                    .shortcuts
+                    .actions
+                    .get_mut(self.selected_action_idx)
+                {
+                    entry.ignore_apps = parse_csv(val);
+                }
+            }
+            InputId::ActionScriptCode => {
+                if let Some(entry) = self
+                    .config
+                    .shortcuts
+                    .actions
+                    .get_mut(self.selected_action_idx)
+                {
+                    entry.script_code = val.to_string();
+                }
+            }
+            InputId::GlobalShortcutIgnoreApps => {
+                self.config.shortcuts.global_ignore_apps = parse_csv(val);
+            }
+            InputId::SyncIntervalMins => {
+                if let Ok(v) = val.trim().parse::<u32>() {
+                    if committing || v >= 1 {
+                        self.config.sync.sync_interval_mins = v.max(1);
+                    }
+                }
+            }
+            InputId::SyncEndpoint
+            | InputId::SyncUser
+            | InputId::SyncPass
+            | InputId::SyncBucket
+            | InputId::SyncRegion => {
+                let mut ep = self.get_config_input_value(InputId::SyncEndpoint);
+                let mut user = self.get_config_input_value(InputId::SyncUser);
+                let mut pass = self.get_config_input_value(InputId::SyncPass);
+                let mut bucket = self.get_config_input_value(InputId::SyncBucket);
+                let mut region = self.get_config_input_value(InputId::SyncRegion);
+                let v = val.to_string();
+                match id {
+                    InputId::SyncEndpoint => ep = v,
+                    InputId::SyncUser => user = v,
+                    InputId::SyncPass => pass = v,
+                    InputId::SyncBucket => bucket = v,
+                    InputId::SyncRegion => region = v,
+                    _ => {}
+                }
+                apply_sync_backend_fields(
+                    &mut self.config.sync.backend,
+                    &ep,
+                    &user,
+                    &pass,
+                    &bucket,
+                    &region,
+                );
+            }
+        }
+    }
+}
+
+/// Fluent declarative card & row layout builder for the right main canvas.
+struct CanvasBuilder<'a> {
+    x: f32,
+    w: f32,
+    y: f32,
+    dirty_keys: &'a [String],
+    bold_dirty: bool,
+    search_lower: String,
+    cards: Vec<CardBox>,
+    widgets: Vec<LayoutWidget>,
+    // Active card accumulator
+    card_open: bool,
+    card_top: f32,
+    card_title: String,
+    card_subtitle: String,
+    card_badge: Option<&'static str>,
+    card_header_h: f32,
+    card_dividers: Vec<f32>,
+    card_row_count: usize,
+}
+
+impl<'a> CanvasBuilder<'a> {
+    fn new(
+        x: f32,
+        w: f32,
+        start_y: f32,
+        dirty_keys: &'a [String],
+        bold_dirty: bool,
+        search_query: &str,
+    ) -> Self {
+        Self {
+            x,
+            w,
+            y: start_y,
+            dirty_keys,
+            bold_dirty,
+            search_lower: search_query.trim().to_lowercase(),
+            cards: Vec::new(),
+            widgets: Vec::new(),
+            card_open: false,
+            card_top: 0.0,
+            card_title: String::new(),
+            card_subtitle: String::new(),
+            card_badge: None,
+            card_header_h: 0.0,
+            card_dividers: Vec::new(),
+            card_row_count: 0,
+        }
+    }
+
+    fn matches_search(&self, label: &str, desc: &str) -> bool {
+        if self.search_lower.is_empty() {
+            return true;
+        }
+        label.to_lowercase().contains(&self.search_lower)
+            || desc.to_lowercase().contains(&self.search_lower)
+            || self.card_title.to_lowercase().contains(&self.search_lower)
+    }
+
+    fn begin_card(&mut self, title: impl Into<String>, subtitle: impl Into<String>, badge: Option<&'static str>) {
+        if self.card_open {
+            self.end_card();
+        }
+        self.card_open = true;
+        self.card_top = self.y;
+        self.card_title = title.into();
+        self.card_subtitle = subtitle.into();
+        self.card_badge = badge;
+        self.card_header_h = if self.card_title.is_empty() {
+            0.0
+        } else if self.card_subtitle.is_empty() {
+            42.0
+        } else {
+            54.0
+        };
+        self.card_dividers.clear();
+        self.card_row_count = 0;
+        self.y += self.card_header_h;
+    }
+
+    fn end_card(&mut self) {
+        if !self.card_open {
+            return;
+        }
+        self.card_open = false;
+        if self.card_row_count == 0 {
+            // Rewind completely when search filtered out all rows inside this card
+            self.y = self.card_top;
+            return;
+        }
+        let rect = Rect::new(self.x, self.card_top, self.w, self.y - self.card_top);
+        self.cards.push(CardBox {
+            rect,
+            title: std::mem::take(&mut self.card_title),
+            subtitle: std::mem::take(&mut self.card_subtitle),
+            header_h: self.card_header_h,
+            dividers_y: std::mem::take(&mut self.card_dividers),
+            badge: self.card_badge.take(),
+        });
+        self.y += 16.0;
+    }
+
+    fn push_row_divider_if_needed(&mut self) {
+        if self.card_open && (self.card_row_count > 0 || self.card_header_h > 0.0) {
+            self.card_dividers.push(self.y);
+        }
+        self.card_row_count += 1;
+    }
+
+    fn add_toggle(
+        &mut self,
+        label: &str,
+        desc: &str,
+        key: &'static str,
+        checked: bool,
+        green_style: bool,
+        setter: fn(&mut AppConfig, bool),
+    ) {
+        self.add_toggle_ex(label, desc, key, checked, green_style, None, false, setter);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_toggle_ex(
+        &mut self,
+        label: &str,
+        desc: &str,
+        key: &'static str,
+        checked: bool,
+        green_style: bool,
+        pill_tag: Option<&'static str>,
+        _rebuild: bool,
+        setter: fn(&mut AppConfig, bool),
+    ) {
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = if desc.is_empty() { 48.0 } else { 56.0 };
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let sw_w = if green_style { 40.0 } else { 44.0 };
+        let sw_h = if green_style { 22.0 } else { 24.0 };
+        let ctrl_rect = Rect::new(
+            row_rect.right() - CARD_PAD_X - sw_w,
+            self.y + (row_h - sw_h) * 0.5,
+            sw_w,
+            sw_h,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: key,
+            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
+            pill_tag,
+            kind: WidgetKind::Toggle {
+                checked,
+                green_style,
+                setter,
+            },
+        });
+        self.y += row_h;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_segmented(
+        &mut self,
+        label: &str,
+        desc: &str,
+        key: &'static str,
+        options: &[&'static str],
+        selected: usize,
+        _rebuild: bool,
+        setter: fn(&mut AppConfig, usize),
+    ) {
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = if desc.is_empty() { 50.0 } else { 58.0 };
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let est_w: f32 = options
+            .iter()
+            .map(|o| {
+                let units: f32 = o.chars().map(|c| if c.is_ascii() { 7.2 } else { 12.6 }).sum();
+                (units + 28.0).max(60.0)
+            })
+            .sum::<f32>()
+            + 8.0;
+        let seg_w = est_w.min(self.w * 0.60);
+        let seg_h = 30.0;
+        let ctrl_rect = Rect::new(
+            row_rect.right() - CARD_PAD_X - seg_w,
+            self.y + (row_h - seg_h) * 0.5,
+            seg_w,
+            seg_h,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: key,
+            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
+            pill_tag: None,
+            kind: WidgetKind::Segmented {
+                options: options.to_vec(),
+                selected,
+                setter,
+            },
+        });
+        self.y += row_h;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_slider(
+        &mut self,
+        label: &str,
+        desc: &str,
+        key: &'static str,
+        value: f32,
+        min: f32,
+        max: f32,
+        step: f32,
+        unit: &'static str,
+        setter: fn(&mut AppConfig, f32),
+    ) {
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = if desc.is_empty() { 50.0 } else { 58.0 };
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_w = 224.0;
+        let ctrl_h = 28.0;
+        let ctrl_rect = Rect::new(
+            row_rect.right() - CARD_PAD_X - ctrl_w,
+            self.y + (row_h - ctrl_h) * 0.5,
+            ctrl_w,
+            ctrl_h,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: key,
+            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
+            pill_tag: None,
+            kind: WidgetKind::Slider {
+                value,
+                min,
+                max,
+                step,
+                unit,
+                setter,
+            },
+        });
+        self.y += row_h;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_dropdown(
+        &mut self,
+        label: &str,
+        desc: &str,
+        key: &'static str,
+        options: &[&str],
+        selected: usize,
+        width: f32,
+        setter: DropdownSetter,
+    ) {
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = if desc.is_empty() { 50.0 } else { 58.0 };
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let w = width.min(self.w * 0.52);
+        let h = 32.0;
+        let ctrl_rect = Rect::new(
+            row_rect.right() - CARD_PAD_X - w,
+            self.y + (row_h - h) * 0.5,
+            w,
+            h,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: key,
+            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
+            pill_tag: None,
+            kind: WidgetKind::Dropdown {
+                options: options.iter().map(|s| (*s).to_string()).collect(),
+                selected,
+                setter,
+            },
+        });
+        self.y += row_h;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_text_input(
+        &mut self,
+        label: &str,
+        desc: &str,
+        key: &'static str,
+        id: InputId,
+        value: String,
+        placeholder: &'static str,
+        mono: bool,
+        masked: bool,
+        width: f32,
+    ) {
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = if desc.is_empty() { 50.0 } else { 58.0 };
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let w = width.min(self.w * 0.56);
+        let h = 32.0;
+        let ctrl_rect = Rect::new(
+            row_rect.right() - CARD_PAD_X - w,
+            self.y + (row_h - h) * 0.5,
+            w,
+            h,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: key,
+            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
+            pill_tag: None,
+            kind: WidgetKind::TextInput {
+                id,
+                value,
+                placeholder,
+                mono,
+                masked,
+            },
+        });
+        self.y += row_h;
+    }
+
+    fn add_path_input(
+        &mut self,
+        label: &str,
+        desc: &str,
+        key: &'static str,
+        id: InputId,
+        value: String,
+        placeholder: &'static str,
+        target: FolderTarget,
+    ) {
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = 84.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(
+            self.x + CARD_PAD_X,
+            self.y + 40.0,
+            self.w - CARD_PAD_X * 2.0,
+            32.0,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: key,
+            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
+            pill_tag: None,
+            kind: WidgetKind::PathInput {
+                id,
+                value,
+                placeholder,
+                target,
+            },
+        });
+        self.y += row_h;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_color_swatch(
+        &mut self,
+        label: &str,
+        desc: &str,
+        key: &'static str,
+        target: ColorPickerTarget,
+        color: RgbaColor,
+        include_alpha: bool,
+        allow_reset_accent: bool,
+        is_following_accent: bool,
+    ) {
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = if desc.is_empty() { 50.0 } else { 58.0 };
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_w = if allow_reset_accent && !is_following_accent {
+            218.0
+        } else {
+            138.0
+        };
+        let ctrl_h = 32.0;
+        let ctrl_rect = Rect::new(
+            row_rect.right() - CARD_PAD_X - ctrl_w,
+            self.y + (row_h - ctrl_h) * 0.5,
+            ctrl_w,
+            ctrl_h,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: key,
+            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
+            pill_tag: None,
+            kind: WidgetKind::ColorSwatch {
+                target,
+                color,
+                include_alpha,
+                allow_reset_accent,
+                is_following_accent,
+            },
+        });
+        self.y += row_h;
+    }
+
+    fn add_choice_cards(
+        &mut self,
+        label: &str,
+        desc: &str,
+        key: &'static str,
+        cards: Vec<ChoiceCardSpec>,
+        selected: usize,
+        action: ChoiceAction,
+    ) {
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let header_part = if label.is_empty() { 14.0 } else if desc.is_empty() { 38.0 } else { 52.0 };
+        let cards_h = 74.0;
+        let row_h = header_part + cards_h + 16.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(
+            self.x + CARD_PAD_X,
+            self.y + header_part,
+            self.w - CARD_PAD_X * 2.0,
+            cards_h,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: key,
+            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
+            pill_tag: None,
+            kind: WidgetKind::ChoiceCards {
+                cards,
+                selected,
+                action,
+            },
+        });
+        self.y += row_h;
+    }
+
+    fn add_toggle_chips(&mut self, label: &str, desc: &str, chips: Vec<ToggleChipSpec>) {
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let header_h = if desc.is_empty() { 36.0 } else { 50.0 };
+        let inner_w = self.w - CARD_PAD_X * 2.0;
+        // Compute wrapping rows for chip heights
+        let mut cx = 0.0f32;
+        let mut lines = 1usize;
+        for ch in &chips {
+            let cw = chip_width(ch.label);
+            if cx > 0.0 && cx + cw > inner_w {
+                lines += 1;
+                cx = 0.0;
+            }
+            cx += cw + 8.0;
+        }
+        let chips_h = lines as f32 * 30.0 + (lines.saturating_sub(1)) as f32 * 8.0;
+        let row_h = header_h + chips_h + 14.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(self.x + CARD_PAD_X, self.y + header_h, inner_w, chips_h);
+        let any_chip_dirty = chips
+            .iter()
+            .any(|ch| is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, ch.config_key));
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: "",
+            is_dirty: any_chip_dirty,
+            pill_tag: None,
+            kind: WidgetKind::ToggleChips { chips },
+        });
+        self.y += row_h;
+    }
+
+    fn add_hotkey_recorder(
+        &mut self,
+        label: &str,
+        desc: &str,
+        key: &'static str,
+        target: HotkeyRecordTarget,
+        hotkey: String,
+        recording: bool,
+        conflict: Option<String>,
+    ) {
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = if desc.is_empty() { 54.0 } else { 62.0 };
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_w = 340.0f32.min(self.w * 0.62);
+        let ctrl_h = 32.0;
+        let ctrl_rect = Rect::new(
+            row_rect.right() - CARD_PAD_X - ctrl_w,
+            self.y + (row_h - ctrl_h) * 0.5,
+            ctrl_w,
+            ctrl_h,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: key,
+            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
+            pill_tag: None,
+            kind: WidgetKind::HotkeyRecorder {
+                target,
+                hotkey,
+                recording,
+                conflict,
+            },
+        });
+        self.y += row_h;
+    }
+
+    fn add_button_row(&mut self, buttons: Vec<(String, BtnVariant, SpecialAction, f32)>) {
+        if !self.search_lower.is_empty() && self.card_row_count == 0 {
+            let any_match = buttons
+                .iter()
+                .any(|(l, _, _, _)| l.to_lowercase().contains(&self.search_lower));
+            if !any_match && !self.card_title.to_lowercase().contains(&self.search_lower) {
+                return;
+            }
+        }
+        self.push_row_divider_if_needed();
+        let row_h = 54.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(
+            self.x + CARD_PAD_X,
+            self.y + 11.0,
+            self.w - CARD_PAD_X * 2.0,
+            32.0,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: String::new(),
+            desc: String::new(),
+            config_key: "",
+            is_dirty: false,
+            pill_tag: None,
+            kind: WidgetKind::ButtonRow { buttons },
+        });
+        self.y += row_h;
+    }
+
+    fn add_status_banner(
+        &mut self,
+        text: impl Into<String>,
+        tone: StatusTone,
+        action_btn: Option<(String, BtnVariant, SpecialAction)>,
+    ) {
+        let text = text.into();
+        if !self.search_lower.is_empty()
+            && self.card_row_count == 0
+            && !text.to_lowercase().contains(&self.search_lower)
+            && !self.card_title.to_lowercase().contains(&self.search_lower)
+        {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = 54.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(
+            self.x + CARD_PAD_X,
+            self.y + 9.0,
+            self.w - CARD_PAD_X * 2.0,
+            36.0,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: String::new(),
+            desc: String::new(),
+            config_key: "",
+            is_dirty: false,
+            pill_tag: None,
+            kind: WidgetKind::StatusBanner {
+                text,
+                tone,
+                action_btn,
+            },
+        });
+        self.y += row_h;
+    }
+
+    fn add_selectable_list(
+        &mut self,
+        list_id: ListId,
+        items: Vec<ListRowItem>,
+        selected: usize,
+        row_h: f32,
+    ) {
+        self.push_row_divider_if_needed();
+        let list_h = (items.len().max(1) as f32 * row_h) + 8.0;
+        let row_h_total = list_h + 20.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h_total);
+        let ctrl_rect = Rect::new(
+            self.x + CARD_PAD_X,
+            self.y + 10.0,
+            self.w - CARD_PAD_X * 2.0,
+            list_h,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: String::new(),
+            desc: String::new(),
+            config_key: "",
+            is_dirty: false,
+            pill_tag: None,
+            kind: WidgetKind::SelectableList {
+                list_id,
+                items,
+                selected,
+                row_h,
+            },
+        });
+        self.y += row_h_total;
+    }
+
+    fn add_code_box(&mut self, label: &str, id: Option<InputId>, text: String, height: f32, read_only: bool) {
+        if !self.matches_search(label, "") && !self.search_lower.is_empty() && !text.to_lowercase().contains(&self.search_lower) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let header_h = if label.is_empty() { 12.0 } else { 36.0 };
+        let row_h = header_h + height + 14.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(
+            self.x + CARD_PAD_X,
+            self.y + header_h,
+            self.w - CARD_PAD_X * 2.0,
+            height,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: String::new(),
+            config_key: "",
+            is_dirty: false,
+            pill_tag: None,
+            kind: WidgetKind::CodeBox {
+                id,
+                text,
+                read_only,
+            },
+        });
+        self.y += row_h;
+    }
+
+    fn add_kpi_grid(&mut self, tiles: Vec<KpiTileSpec>) {
+        self.push_row_divider_if_needed();
+        let row_h = 104.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(
+            self.x + CARD_PAD_X,
+            self.y + 14.0,
+            self.w - CARD_PAD_X * 2.0,
+            76.0,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: String::new(),
+            desc: String::new(),
+            config_key: "",
+            is_dirty: false,
+            pill_tag: None,
+            kind: WidgetKind::KpiGrid { tiles },
+        });
+        self.y += row_h;
+    }
+
+    fn add_info_text(&mut self, label: &str, text: impl Into<String>, mono: bool, lines: usize) {
+        let text = text.into();
+        if !self.matches_search(label, &text) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let text_h = (lines.max(1) as f32) * 19.0 + 4.0;
+        let header_h = if label.is_empty() { 12.0 } else { 34.0 };
+        let row_h = header_h + text_h + 12.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(
+            self.x + CARD_PAD_X,
+            self.y + header_h,
+            self.w - CARD_PAD_X * 2.0,
+            text_h,
+        );
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: String::new(),
+            config_key: "",
+            is_dirty: false,
+            pill_tag: None,
+            kind: WidgetKind::InfoText { text, mono },
+        });
+        self.y += row_h;
+    }
+}
+
+fn chip_width(label: &str) -> f32 {
+    let units: f32 = label
+        .chars()
+        .map(|c| if c.is_ascii() { 6.8 } else { 11.8 })
+        .sum();
+    (units + 34.0).max(68.0)
+}
+
+/// Builds the complete chrome + active tab (or search results) layout for `(win_w, win_h)` in DIPs.
+fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLayout {
+    let sidebar_pane = Rect::new(
+        SHELL_PAD,
+        SHELL_PAD,
+        SIDEBAR_W,
+        (win_h - SHELL_PAD * 2.0).max(200.0),
+    );
+    let main_x = sidebar_pane.right() + PANE_GAP;
+    let main_pane = Rect::new(
+        main_x,
+        SHELL_PAD,
+        (win_w - main_x - SHELL_PAD).max(320.0),
+        sidebar_pane.h,
+    );
+
+    let brand_rect = Rect::new(sidebar_pane.x, sidebar_pane.y, sidebar_pane.w, TOPBAR_H);
+    let sidebar_footer = Rect::new(
+        sidebar_pane.x,
+        sidebar_pane.bottom() - FOOTER_H,
+        sidebar_pane.w,
+        FOOTER_H,
+    );
+    let sidebar_nav_viewport = Rect::new(
+        sidebar_pane.x,
+        brand_rect.bottom(),
+        sidebar_pane.w,
+        (sidebar_footer.y - brand_rect.bottom()).max(80.0),
+    );
+
+    // 13 Sidebar Nav Item rects (in sidebar scroll coordinates)
+    let nav_item_h = 34.0;
+    let nav_gap = 3.0;
+    let mut nav_rects = Vec::with_capacity(SETTINGS_TABS.len());
+    let mut ny = 8.0;
+    for _ in 0..SETTINGS_TABS.len() {
+        nav_rects.push(Rect::new(
+            sidebar_pane.x + 8.0,
+            sidebar_nav_viewport.y + ny - state.nav_scroll_y,
+            sidebar_pane.w - 16.0,
+            nav_item_h,
+        ));
+        ny += nav_item_h + nav_gap;
+    }
+    let nav_content_h = ny + 6.0;
+
+    let footer_theme_btn = Rect::new(
+        sidebar_footer.right() - 74.0,
+        sidebar_footer.y + 8.0,
+        62.0,
+        24.0,
+    );
+
+    // Right Main Pane: Topbar + Scrollable Canvas + Sticky Bottom Action Bar
+    let topbar_rect = Rect::new(main_pane.x, main_pane.y, main_pane.w, TOPBAR_H);
+    let bottom_bar = Rect::new(
+        main_pane.x,
+        main_pane.bottom() - BOTTOM_BAR_H,
+        main_pane.w,
+        BOTTOM_BAR_H,
+    );
+    let content_viewport = Rect::new(
+        main_pane.x,
+        topbar_rect.bottom(),
+        main_pane.w,
+        (bottom_bar.y - topbar_rect.bottom()).max(100.0),
+    );
+
+    // Topbar right cluster: [Search] [Theme Seg: 跟随|浅色|深色] | [─] [▢] [×]
+    let cap_sz = 32.0;
+    let cap_gap = 2.0;
+    let cap_y = topbar_rect.y + (TOPBAR_H - cap_sz) * 0.5;
+    let caption_close = Rect::new(topbar_rect.right() - 8.0 - cap_sz, cap_y, cap_sz, cap_sz);
+    let caption_max = Rect::new(caption_close.x - cap_gap - cap_sz, cap_y, cap_sz, cap_sz);
+    let caption_min = Rect::new(caption_max.x - cap_gap - cap_sz, cap_y, cap_sz, cap_sz);
+
+    let seg_w = 132.0;
+    let seg_h = 28.0;
+    let topbar_theme_track = Rect::new(
+        caption_min.x - 16.0 - seg_w,
+        topbar_rect.y + (TOPBAR_H - seg_h) * 0.5,
+        seg_w,
+        seg_h,
+    );
+    let one_seg_w = (seg_w - 4.0) / 3.0;
+    let topbar_theme_segs = [
+        Rect::new(topbar_theme_track.x + 2.0, topbar_theme_track.y + 2.0, one_seg_w, seg_h - 4.0),
+        Rect::new(topbar_theme_track.x + 2.0 + one_seg_w, topbar_theme_track.y + 2.0, one_seg_w, seg_h - 4.0),
+        Rect::new(topbar_theme_track.x + 2.0 + one_seg_w * 2.0, topbar_theme_track.y + 2.0, one_seg_w, seg_h - 4.0),
+    ];
+
+    let search_w = (main_pane.w - 460.0).clamp(136.0, 212.0);
+    let search_h = 28.0;
+    let search_rect = Rect::new(
+        topbar_theme_track.x - 10.0 - search_w,
+        topbar_rect.y + (TOPBAR_H - search_h) * 0.5,
+        search_w,
+        search_h,
+    );
+    let search_clear_rect = if !state.search_query.is_empty() {
+        Some(Rect::new(
+            search_rect.right() - 24.0,
+            search_rect.y + 4.0,
+            20.0,
+            20.0,
+        ))
+    } else {
+        None
+    };
+
+    // Bottom Sticky Bar Buttons
+    let b_y = bottom_bar.y + (BOTTOM_BAR_H - 32.0) * 0.5;
+    let btn_restore_page = Rect::new(bottom_bar.x + 20.0, b_y, 108.0, 32.0);
+    let btn_restore_all = Rect::new(btn_restore_page.right() + 8.0, b_y, 108.0, 32.0);
+
+    let btn_ok = Rect::new(bottom_bar.right() - 20.0 - 88.0, b_y, 88.0, 32.0);
+    let btn_apply = Rect::new(btn_ok.x - 8.0 - 78.0, b_y, 78.0, 32.0);
+    let btn_cancel = Rect::new(btn_apply.x - 8.0 - 78.0, b_y, 78.0, 32.0);
+
+    // Content column centered inside viewport (max-w 896 DIP)
+    let avail_w = (content_viewport.w - CANVAS_PAD_X * 2.0).max(260.0);
+    let col_w = avail_w.min(CONTENT_MAX_W);
+    let col_x = content_viewport.x + (content_viewport.w - col_w) * 0.5;
+
+    let dirty_keys = modified_config_keys(&state.config);
+    let bold_dirty = state.config.sync.bold_non_default_items;
+    let active_info = SETTINGS_TABS
+        .iter()
+        .find(|t| t.id == state.active_tab)
+        .unwrap_or(&SETTINGS_TABS[0]);
+    let visual = tab_visual_meta(state.active_tab);
+
+    let hero = HeroHeader {
+        rect: Rect::new(col_x, CANVAS_PAD_Y, col_w, 50.0),
+        icon: visual.icon,
+        grad_top: visual.grad_top,
+        grad_bot: visual.grad_bot,
+        title: if state.search_query.trim().is_empty() {
+            active_info.title_zh.to_string()
+        } else {
+            format!("搜索「{}」", state.search_query.trim())
+        },
+        subtitle: if state.search_query.trim().is_empty() {
+            visual.subtitle.to_string()
+        } else {
+            "匹配结果（支持跨全部 13 个分组即时定位）".to_string()
+        },
+        badge: match state.active_tab {
+            SettingsTabId::GlobalMouse => Some("Pro 免费解锁"),
+            SettingsTabId::Performance => Some("v0.1.0"),
+            _ => None,
+        },
+    };
+
+    let start_y = hero.rect.bottom() + 18.0;
+    let mut b = CanvasBuilder::new(col_x, col_w, start_y, &dirty_keys, bold_dirty, &state.search_query);
+
+    if state.search_query.trim().is_empty() {
+        populate_tab_cards(state, state.active_tab, &mut b);
+    } else {
+        // First filter active tab; if empty, search across ALL 13 tabs!
+        populate_tab_cards(state, state.active_tab, &mut b);
+        if b.cards.is_empty() {
+            for tab in &SETTINGS_TABS {
+                if tab.id != state.active_tab {
+                    populate_tab_cards(state, tab.id, &mut b);
+                }
+            }
+        }
+        if b.cards.is_empty() {
+            b.begin_card("未找到匹配的设置项", "", None);
+            b.add_status_banner(
+                format!("没有找到包含「{}」的配置项，可尝试搜索：翻译、代理、主题、PrtSc、水印、云同步、HDR。", state.search_query.trim()),
+                StatusTone::Neutral,
+                None,
+            );
+            b.end_card();
+        }
+    }
+
+    let content_h = (b.y + 14.0).max(content_viewport.h);
+
+    // Custom 6 DIP overlay scrollbar metrics
+    let (scrollbar_track, scrollbar_thumb) = if content_h > content_viewport.h + 1.0 {
+        let track = Rect::new(
+            content_viewport.right() - 9.0,
+            content_viewport.y + 8.0,
+            6.0,
+            (content_viewport.h - 16.0).max(24.0),
+        );
+        let ratio = (content_viewport.h / content_h).clamp(0.08, 1.0);
+        let thumb_h = (track.h * ratio).max(28.0);
+        let max_scroll = (content_h - content_viewport.h).max(1.0);
+        let frac = (state.scroll_y / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = track.y + (track.h - thumb_h) * frac;
+        (Some(track), Some(Rect::new(track.x, thumb_y, track.w, thumb_h)))
+    } else {
+        (None, None)
+    };
+
+    PageLayout {
+        win_w,
+        win_h,
+        sidebar_pane,
+        main_pane,
+        brand_rect,
+        sidebar_nav_viewport,
+        sidebar_footer,
+        topbar_rect,
+        content_viewport,
+        bottom_bar,
+        nav_rects,
+        nav_content_h,
+        footer_theme_btn,
+        search_rect,
+        search_clear_rect,
+        topbar_theme_track,
+        topbar_theme_segs,
+        caption_min,
+        caption_max,
+        caption_close,
+        btn_restore_page,
+        btn_restore_all,
+        btn_cancel,
+        btn_apply,
+        btn_ok,
+        hero,
+        cards: b.cards,
+        widgets: b.widgets,
+        content_h,
+        scrollbar_track,
+        scrollbar_thumb,
+    }
+}
+
+fn populate_tab_cards(state: &SettingsUiState, tab: SettingsTabId, b: &mut CanvasBuilder<'_>) {
+    match tab {
+        SettingsTabId::System => build_tab_system(state, b),
+        SettingsTabId::Appearance => build_tab_appearance(state, b),
+        SettingsTabId::Screenshot => build_tab_screenshot(state, b),
+        SettingsTabId::Pin => build_tab_pin(state, b),
+        SettingsTabId::Annotation => build_tab_annotation(state, b),
+        SettingsTabId::Save => build_tab_save(state, b),
+        SettingsTabId::PinMouse => build_tab_pin_mouse(state, b),
+        SettingsTabId::GlobalMouse => build_tab_global_mouse(state, b),
+        SettingsTabId::ShortcutsActions => build_tab_shortcuts_actions(state, b),
+        SettingsTabId::BuiltInShortcuts => build_tab_builtin_shortcuts(state, b),
+        SettingsTabId::ScriptReference => build_tab_script_reference(state, b),
+        SettingsTabId::ExportImportSync => build_tab_export_import_sync(state, b),
+        SettingsTabId::Performance => build_tab_performance(state, b),
+    }
+}
+
+// ---------- Tab 1: 系统 ----------
+fn build_tab_system(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let c = &state.config.system;
+
+    b.begin_card("常规与系统集成", "语言偏好、开机启动与资源管理器右键快捷入口", None);
+    let lang_idx = if c.ui_language.eq_ignore_ascii_case("en-US")
+        || c.ui_language.eq_ignore_ascii_case("en")
+    {
+        1
+    } else if c.ui_language.eq_ignore_ascii_case("system") {
+        2
+    } else {
+        0
+    };
+    b.add_segmented(
+        "界面语言",
+        "切换设置界面与托盘菜单显示语言",
+        "system.ui_language",
+        &["简体中文", "English", "跟随系统"],
+        lang_idx,
+        false,
+        |cfg, i| {
+            cfg.system.ui_language = match i {
+                1 => "en-US".into(),
+                2 => "system".into(),
+                _ => "zh-CN".into(),
+            };
+        },
+    );
+    b.add_segmented(
+        "资源管理器右键菜单",
+        "在 Windows 右键菜单中直接将文件贴图到桌面",
+        "system.explorer_context_menu",
+        &["仅图像", "所有文件", "已禁用"],
+        match c.explorer_context_menu {
+            ExplorerContextMenuMode::ImagesOnly => 0,
+            ExplorerContextMenuMode::AllFiles => 1,
+            ExplorerContextMenuMode::Disabled => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.system.explorer_context_menu = match i {
+                1 => ExplorerContextMenuMode::AllFiles,
+                2 => ExplorerContextMenuMode::Disabled,
+                _ => ExplorerContextMenuMode::ImagesOnly,
+            };
+        },
+    );
+    b.add_toggle(
+        "开机自动启动",
+        "登录 Windows 时以零负担托盘模式静默驻留 (< 5 MB)",
+        "system.auto_start",
+        c.auto_start,
+        true,
+        |cfg, v| cfg.system.auto_start = v,
+    );
+    b.add_toggle(
+        "以管理员身份运行",
+        "允许在高权限窗口（如任务管理器、UAC 界面）上方正常截图与贴图",
+        "system.run_as_admin",
+        c.run_as_admin,
+        false,
+        |cfg, v| cfg.system.run_as_admin = v,
+    );
+    b.add_toggle(
+        "忽略复制宏 (防划词软件冲突)",
+        "自动过滤划词翻译等软件模拟的极速 Ctrl+C，避免误污染剪贴板",
+        "system.ignore_copy_macro",
+        c.ignore_copy_macro,
+        false,
+        |cfg, v| cfg.system.ignore_copy_macro = v,
+    );
+    b.end_card();
+
+    b.begin_card("桌面悬浮球与剪贴板", "轻量级桌面快捷入口与复制图片文件格式", None);
+    b.add_segmented(
+        "桌面悬浮工具栏",
+        "选择常驻悬浮球、展开快捷栏或完全隐藏",
+        "system.floating_bar_mode",
+        &["悬浮球", "展开工具栏", "已禁用"],
+        match c.floating_bar_mode {
+            FloatingBarMode::FloatingBall => 0,
+            FloatingBarMode::ExpandedToolbar => 1,
+            FloatingBarMode::Disabled => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.system.floating_bar_mode = match i {
+                1 => FloatingBarMode::ExpandedToolbar,
+                2 => FloatingBarMode::Disabled,
+                _ => FloatingBarMode::FloatingBall,
+            };
+        },
+    );
+    b.add_slider(
+        "悬浮球闲置不透明度",
+        "鼠标移出后自动淡出至柔和透明，减少桌面视觉干扰",
+        "system.floating_bar_idle_opacity_percent",
+        c.floating_bar_idle_opacity_percent as f32,
+        10.0,
+        100.0,
+        5.0,
+        "%",
+        |cfg, v| cfg.system.floating_bar_idle_opacity_percent = v.round().clamp(10.0, 100.0) as u8,
+    );
+    b.add_toggle(
+        "全屏应用时自动隐藏悬浮球",
+        "运行全屏游戏或演示文稿时自动隐藏",
+        "system.floating_bar_hide_in_fullscreen",
+        c.floating_bar_hide_in_fullscreen,
+        false,
+        |cfg, v| cfg.system.floating_bar_hide_in_fullscreen = v,
+    );
+    b.add_toggle(
+        "截图过程中自动隐藏悬浮球",
+        "避免悬浮球被意外录入截图画面",
+        "system.floating_bar_hide_in_capture",
+        c.floating_bar_hide_in_capture,
+        false,
+        |cfg, v| cfg.system.floating_bar_hide_in_capture = v,
+    );
+    b.add_text_input(
+        "悬浮球忽略程序列表",
+        "多个进程名以英文逗号分隔（如 game.exe, obs64.exe）",
+        "system.floating_bar_ignore_apps",
+        InputId::FloatingIgnoreApps,
+        c.floating_bar_ignore_apps.join(", "),
+        "例如：obs64.exe, LeagueClient.exe",
+        true,
+        false,
+        248.0,
+    );
+    b.add_dropdown(
+        "复制图片同时写入文件格式",
+        "兼容微信/钉钉/浏览器等同时读取 CF_HDROP 文件的应用",
+        "system.clipboard_copy_file_mode",
+        &["自动", "PNG", "JPG", "WebP", "BMP", "AVIF", "禁用"],
+        match c.clipboard_copy_file_mode {
+            ClipboardImageFileMode::Auto => 0,
+            ClipboardImageFileMode::Png => 1,
+            ClipboardImageFileMode::Jpg => 2,
+            ClipboardImageFileMode::Webp => 3,
+            ClipboardImageFileMode::Bmp => 4,
+            ClipboardImageFileMode::Avif => 5,
+            ClipboardImageFileMode::Disabled => 6,
+        },
+        164.0,
+        DropdownSetter::Config(
+            |cfg, i| {
+                cfg.system.clipboard_copy_file_mode = match i {
+                    1 => ClipboardImageFileMode::Png,
+                    2 => ClipboardImageFileMode::Jpg,
+                    3 => ClipboardImageFileMode::Webp,
+                    4 => ClipboardImageFileMode::Bmp,
+                    5 => ClipboardImageFileMode::Avif,
+                    6 => ClipboardImageFileMode::Disabled,
+                    _ => ClipboardImageFileMode::Auto,
+                };
+            },
+            false,
+        ),
+    );
+    b.end_card();
+
+    b.begin_card("文字识别 (OCR)", "Windows 原生离线文字识别排版、语言与弹窗行为", None);
+    b.add_segmented(
+        "OCR 默认排版",
+        "控制识别结果段落换行与拼接策略",
+        "system.ocr.default_layout",
+        &["智能分段", "合并换行", "保留换行"],
+        match c.ocr.default_layout {
+            OcrLayoutMode::SmartParagraph => 0,
+            OcrLayoutMode::MergeLines => 1,
+            OcrLayoutMode::PreserveLines => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.system.ocr.default_layout = match i {
+                1 => OcrLayoutMode::MergeLines,
+                2 => OcrLayoutMode::PreserveLines,
+                _ => OcrLayoutMode::SmartParagraph,
+            };
+        },
+    );
+    b.add_segmented(
+        "标点符号规范",
+        "自动统一半角或中日文全角标点",
+        "system.ocr.punctuation",
+        &["保持原样", "英文半角", "中日全角"],
+        match c.ocr.punctuation {
+            PunctuationMode::KeepOriginal => 0,
+            PunctuationMode::HalfWidthAscii => 1,
+            PunctuationMode::FullWidthCjk => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.system.ocr.punctuation = match i {
+                1 => PunctuationMode::HalfWidthAscii,
+                2 => PunctuationMode::FullWidthCjk,
+                _ => PunctuationMode::KeepOriginal,
+            };
+        },
+    );
+    let ocr_langs = ["auto", "zh-Hans-CN", "zh-Hant-TW", "en-US", "ja", "ko"];
+    let ocr_lang_idx = ocr_langs
+        .iter()
+        .position(|l| l.eq_ignore_ascii_case(&c.ocr.default_language))
+        .unwrap_or(0);
+    b.add_dropdown(
+        "OCR 默认语言",
+        "使用 Windows 内置 WinRT OCR 离线语言包",
+        "system.ocr.default_language",
+        &["自动识别", "简体中文", "繁体中文", "英语", "日语", "韩语"],
+        ocr_lang_idx,
+        168.0,
+        DropdownSetter::Config(
+            |cfg, i| {
+                let codes = ["auto", "zh-Hans-CN", "zh-Hant-TW", "en-US", "ja", "ko"];
+                cfg.system.ocr.default_language = codes.get(i).copied().unwrap_or("auto").into();
+            },
+            false,
+        ),
+    );
+    b.add_toggle(
+        "默认移除中文字符间多余空格",
+        "清除中英混排识别时产生的多余间距",
+        "system.ocr.remove_spaces",
+        c.ocr.remove_spaces,
+        false,
+        |cfg, v| cfg.system.ocr.remove_spaces = v,
+    );
+    b.add_toggle(
+        "截图文字识别后弹出 OCR 编辑窗口",
+        "允许校对、分段编辑或朗读识别结果",
+        "system.ocr.show_dialog_on_capture",
+        c.ocr.show_dialog_on_capture,
+        false,
+        |cfg, v| cfg.system.ocr.show_dialog_on_capture = v,
+    );
+    b.add_toggle(
+        "复制选中 / 全部识别文本时显示 OCR 窗口",
+        "同时同步控制选中复制与全部复制弹窗",
+        "system.ocr.show_dialog_on_copy_selected",
+        c.ocr.show_dialog_on_copy_selected && c.ocr.show_dialog_on_copy_all,
+        false,
+        |cfg, v| {
+            cfg.system.ocr.show_dialog_on_copy_selected = v;
+            cfg.system.ocr.show_dialog_on_copy_all = v;
+        },
+    );
+    b.end_card();
+
+    b.begin_card("AI 翻译服务", "内置免费免密线路，或接入 OpenAI / DeepSeek / Ollama / 有道 / 百度", Some("Pro 免费解锁"));
+    let prov_kind = c.translation.provider_kind();
+    let prov_idx = match prov_kind {
+        TranslationProviderKind::BuiltInDefault => 0,
+        TranslationProviderKind::OpenAiCompatible => 1,
+        TranslationProviderKind::Youdao => 2,
+        TranslationProviderKind::Baidu => 3,
+        TranslationProviderKind::CustomHttp => 4,
+    };
+    b.add_dropdown(
+        "翻译服务商",
+        "内置线路开箱即用，也可无缝切换自有大模型与专业翻译 API",
+        "system.translation.provider",
+        &[
+            "内置免费翻译 (免密开箱即用)",
+            "OpenAI 兼容 / DeepSeek / Ollama",
+            "有道智云翻译 API",
+            "百度翻译开放平台 API",
+            "自定义 HTTP 接口",
+        ],
+        prov_idx,
+        248.0,
+        DropdownSetter::Config(
+            |cfg, i| {
+                let new_kind = match i {
+                    1 => TranslationProviderKind::OpenAiCompatible,
+                    2 => TranslationProviderKind::Youdao,
+                    3 => TranslationProviderKind::Baidu,
+                    4 => TranslationProviderKind::CustomHttp,
+                    _ => TranslationProviderKind::BuiltInDefault,
+                };
+                if cfg.system.translation.provider_kind() != new_kind {
+                    let ep = match new_kind {
+                        TranslationProviderKind::OpenAiCompatible => {
+                            let cur = cfg.system.translation.api_endpoint();
+                            if cur.is_empty() { "https://api.openai.com" } else { cur }.to_string()
+                        }
+                        TranslationProviderKind::CustomHttp => {
+                            cfg.system.translation.api_endpoint().to_string()
+                        }
+                        _ => String::new(),
+                    };
+                    let mdl = match new_kind {
+                        TranslationProviderKind::OpenAiCompatible => {
+                            let cur = cfg.system.translation.model();
+                            if cur.is_empty() { "gpt-4o-mini" } else { cur }.to_string()
+                        }
+                        _ => String::new(),
+                    };
+                    let key = cfg.system.translation.api_key().to_string();
+                    let app_id = cfg.system.translation.app_id().to_string();
+                    let app_sec = cfg.system.translation.app_secret().to_string();
+                    cfg.system
+                        .translation
+                        .set_provider(new_kind, ep, key, app_id, app_sec, mdl);
+                }
+            },
+            true,
+        ),
+    );
+    b.add_segmented(
+        "默认翻译模式",
+        "纯文本对照或直接在原图位置智能重绘译文",
+        "system.translation.mode",
+        &["图片到文本", "图片原位替换"],
+        match c.translation.mode {
+            TranslationMode::ImageToText => 0,
+            TranslationMode::ImageToImage => 1,
+        },
+        false,
+        |cfg, i| {
+            cfg.system.translation.mode = if i == 1 {
+                TranslationMode::ImageToImage
+            } else {
+                TranslationMode::ImageToText
+            };
+        },
+    );
+    let lang_labels: Vec<&str> = SUPPORTED_TRANSLATION_LANGUAGES
+        .iter()
+        .map(|(code, _)| translation_lang_label_zh(code))
+        .collect();
+    let cur_lang_idx = SUPPORTED_TRANSLATION_LANGUAGES
+        .iter()
+        .position(|(code, _)| *code == c.translation.target_lang)
+        .unwrap_or(0);
+    let cur_fb_idx = SUPPORTED_TRANSLATION_LANGUAGES
+        .iter()
+        .position(|(code, _)| *code == c.translation.fallback_lang)
+        .unwrap_or(3);
+    b.add_dropdown(
+        "翻译目标语言",
+        "优先将识别文本翻译为此语言",
+        "system.translation.target_lang",
+        &lang_labels,
+        cur_lang_idx,
+        180.0,
+        DropdownSetter::Config(
+            |cfg, i| {
+                if let Some((code, _)) = SUPPORTED_TRANSLATION_LANGUAGES.get(i) {
+                    cfg.system.translation.target_lang = (*code).to_string();
+                }
+            },
+            false,
+        ),
+    );
+    b.add_dropdown(
+        "备用目标语言",
+        "当原文与目标语言相同时自动切换至备用语言",
+        "system.translation.fallback_lang",
+        &lang_labels,
+        cur_fb_idx,
+        180.0,
+        DropdownSetter::Config(
+            |cfg, i| {
+                if let Some((code, _)) = SUPPORTED_TRANSLATION_LANGUAGES.get(i) {
+                    cfg.system.translation.fallback_lang = (*code).to_string();
+                }
+            },
+            false,
+        ),
+    );
+    b.add_toggle(
+        "源语言与目标语言相同时自动切备用语言",
+        "例如中英互译自动切换，无需手动更改语种",
+        "system.translation.enable_fallback_lang",
+        c.translation.enable_fallback_lang,
+        false,
+        |cfg, v| cfg.system.translation.enable_fallback_lang = v,
+    );
+    match prov_kind {
+        TranslationProviderKind::BuiltInDefault => {}
+        TranslationProviderKind::OpenAiCompatible => {
+            b.add_text_input(
+                "API 接口地址",
+                "如 https://api.openai.com 或本地 Ollama http://127.0.0.1:11434",
+                "system.translation.provider",
+                InputId::TrEndpoint,
+                c.translation.api_endpoint().to_string(),
+                "https://api.openai.com",
+                true,
+                false,
+                276.0,
+            );
+            b.add_text_input(
+                "模型名称 (Model)",
+                "例如 gpt-4o-mini、deepseek-chat、qwen2.5:7b",
+                "system.translation.provider",
+                InputId::TrModel,
+                c.translation.model().to_string(),
+                "gpt-4o-mini",
+                true,
+                false,
+                220.0,
+            );
+            b.add_text_input(
+                "API Key (Ollama 可留空)",
+                "仅保存在本机，便携导出与云同步会自动跳过",
+                "system.translation.provider",
+                InputId::TrApiKey,
+                c.translation.api_key().to_string(),
+                "sk-...",
+                true,
+                true,
+                276.0,
+            );
+        }
+        TranslationProviderKind::Youdao | TranslationProviderKind::Baidu => {
+            b.add_text_input(
+                "应用 ID (App ID)",
+                "填写平台控制台申请的应用 ID",
+                "system.translation.provider",
+                InputId::TrAppId,
+                c.translation.app_id().to_string(),
+                "输入 App ID",
+                true,
+                false,
+                248.0,
+            );
+            b.add_text_input(
+                "应用密钥 (Secret)",
+                "仅本地存储，不会随配置包泄露",
+                "system.translation.provider",
+                InputId::TrAppSecret,
+                c.translation.app_secret().to_string(),
+                "输入应用密钥",
+                true,
+                true,
+                248.0,
+            );
+        }
+        TranslationProviderKind::CustomHttp => {
+            b.add_text_input(
+                "自定义 HTTP 端点",
+                "接收 POST JSON {text, target_lang} 并返回译文",
+                "system.translation.provider",
+                InputId::TrEndpoint,
+                c.translation.api_endpoint().to_string(),
+                "https://your-api.example.com/translate",
+                true,
+                false,
+                276.0,
+            );
+            b.add_text_input(
+                "Bearer Token (可选)",
+                "若接口需要认证，填入授权令牌",
+                "system.translation.provider",
+                InputId::TrApiKey,
+                c.translation.api_key().to_string(),
+                "可选 Token",
+                true,
+                true,
+                248.0,
+            );
+        }
+    }
+    b.add_status_banner(
+        state.translation_status_msg.clone(),
+        state.translation_status_tone,
+        Some(("测试翻译连通性".into(), BtnVariant::AccentSoft, SpecialAction::TestTranslation)),
+    );
+    b.end_card();
+
+    b.begin_card("任务栏托盘、更新与网络代理", "托盘点击手势、版本更新及 HTTP/SOCKS5 网络代理", None);
+    let tray_opts = [
+        "截图",
+        "贴图",
+        "截图并贴图",
+        "打开设置",
+        "禁用 / 启用快捷键",
+        "隐藏 / 显示所有贴图",
+        "无动作",
+    ];
+    b.add_dropdown(
+        "托盘左键单击",
+        "",
+        "system.tray_left_click",
+        &tray_opts,
+        tray_action_to_idx(c.tray_left_click),
+        196.0,
+        DropdownSetter::Config(|cfg, i| cfg.system.tray_left_click = idx_to_tray_action(i), false),
+    );
+    b.add_dropdown(
+        "托盘左键双击",
+        "",
+        "system.tray_double_click",
+        &tray_opts,
+        tray_action_to_idx(c.tray_double_click),
+        196.0,
+        DropdownSetter::Config(|cfg, i| cfg.system.tray_double_click = idx_to_tray_action(i), false),
+    );
+    b.add_dropdown(
+        "托盘中键单击",
+        "",
+        "system.tray_middle_click",
+        &tray_opts,
+        tray_action_to_idx(c.tray_middle_click),
+        196.0,
+        DropdownSetter::Config(|cfg, i| cfg.system.tray_middle_click = idx_to_tray_action(i), false),
+    );
+    b.add_segmented(
+        "软件更新方式",
+        "",
+        "system.update_policy",
+        &["自动升级", "弹窗提示", "不检查"],
+        match c.update_policy {
+            UpdatePolicy::AutoUpgrade => 0,
+            UpdatePolicy::NotifyDialog => 1,
+            UpdatePolicy::Disabled => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.system.update_policy = match i {
+                0 => UpdatePolicy::AutoUpgrade,
+                2 => UpdatePolicy::Disabled,
+                _ => UpdatePolicy::NotifyDialog,
+            };
+        },
+    );
+    b.add_segmented(
+        "更新通道",
+        "",
+        "system.release_channel",
+        &["正式版", "测试版"],
+        usize::from(c.release_channel == ReleaseChannel::Beta),
+        false,
+        |cfg, i| {
+            cfg.system.release_channel = if i == 1 {
+                ReleaseChannel::Beta
+            } else {
+                ReleaseChannel::Stable
+            };
+        },
+    );
+    let (proxy_idx, proxy_host, proxy_port) = match &c.proxy {
+        ProxyConfig::System => (0, String::new(), String::new()),
+        ProxyConfig::None => (1, String::new(), String::new()),
+        ProxyConfig::Http { host, port } => (2, host.clone(), port.to_string()),
+        ProxyConfig::Socks5 { host, port } => (3, host.clone(), port.to_string()),
+    };
+    b.add_segmented(
+        "网络代理模式",
+        "用于 AI 翻译请求与双向云同步流量",
+        "system.proxy",
+        &["跟随系统", "直连", "HTTP", "SOCKS5"],
+        proxy_idx,
+        true,
+        |cfg, i| {
+            let (old_h, old_p) = match &cfg.system.proxy {
+                ProxyConfig::Http { host, port } | ProxyConfig::Socks5 { host, port } => {
+                    (host.clone(), *port)
+                }
+                _ => ("127.0.0.1".into(), 7890),
+            };
+            cfg.system.proxy = match i {
+                1 => ProxyConfig::None,
+                2 => ProxyConfig::Http { host: old_h, port: old_p },
+                3 => ProxyConfig::Socks5 { host: old_h, port: old_p },
+                _ => ProxyConfig::System,
+            };
+        },
+    );
+    if proxy_idx >= 2 {
+        b.add_text_input(
+            "代理主机地址",
+            "",
+            "system.proxy",
+            InputId::ProxyHost,
+            proxy_host,
+            "127.0.0.1",
+            true,
+            false,
+            190.0,
+        );
+        b.add_text_input(
+            "代理端口",
+            "",
+            "system.proxy",
+            InputId::ProxyPort,
+            proxy_port,
+            "7890",
+            true,
+            false,
+            120.0,
+        );
+    }
+    b.add_toggle(
+        "共享匿名诊断与性能遥测",
+        "仅记录崩溃堆栈与内存指标，绝不上传截图或剪贴板内容",
+        "system.share_analytics",
+        c.share_analytics,
+        false,
+        |cfg, v| cfg.system.share_analytics = v,
+    );
+    b.end_card();
+}
+
+// ---------- Tab 2: 外观 ----------
+fn build_tab_appearance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let a = &state.config.appearance;
+
+    b.begin_card("主题模式与液态玻璃色调", "实时切换 Win11 DWM 玻璃明暗极性与深空环境光基底", None);
+    b.add_choice_cards(
+        "主题明暗极性",
+        "跟随 Windows 系统深浅色，或锁定浅色 / 深空液态玻璃",
+        "appearance.theme_mode",
+        vec![
+            ChoiceCardSpec {
+                title: "跟随系统",
+                subtitle: "自动同步 Win11 明暗模式",
+                badge: Some("默认"),
+                swatch: Some((GlassColor::rgb(0xDC, 0xE6, 0xF2), GlassColor::rgb(0x0D, 0x12, 0x1D))),
+            },
+            ChoiceCardSpec {
+                title: "浅色玻璃",
+                subtitle: "通透晴空 · 高对比明亮表面",
+                badge: None,
+                swatch: Some((GlassColor::rgb(0xA8, 0xCE, 0xF5), GlassColor::rgb(0xF6, 0xD6, 0xC6))),
+            },
+            ChoiceCardSpec {
+                title: "深空玻璃",
+                subtitle: "沉静暮蓝 · 极光玻璃质感",
+                badge: Some("推荐"),
+                swatch: Some((GlassColor::rgb(0x3E, 0x78, 0xC8), GlassColor::rgb(0x0A, 0x0D, 0x15))),
+            },
+        ],
+        match a.theme_mode {
+            ThemeMode::System => 0,
+            ThemeMode::Light => 1,
+            ThemeMode::Dark => 2,
+        },
+        ChoiceAction::ThemeMode,
+    );
+    b.add_choice_cards(
+        "深色液态玻璃色调",
+        "精选 3 套深色环境光与毛玻璃折射氛围（深色模式下实时生效）",
+        "",
+        vec![
+            ChoiceCardSpec {
+                title: "深空暮蓝",
+                subtitle: "Dusk · 蓝靛青紫四象限极光",
+                badge: Some("默认"),
+                swatch: Some((GlassColor::rgb(0x3E, 0x78, 0xC8), GlassColor::rgb(0x1B, 0x2C, 0x48))),
+            },
+            ChoiceCardSpec {
+                title: "烟熏钛金",
+                subtitle: "Titanium · 纯净中性金属灰",
+                badge: None,
+                swatch: Some((GlassColor::rgb(0x8D, 0x94, 0xA3), GlassColor::rgb(0x2D, 0x30, 0x38))),
+            },
+            ChoiceCardSpec {
+                title: "暖夜曜石",
+                subtitle: "Warm · 温暖琥珀焦糖光泽",
+                badge: None,
+                swatch: Some((GlassColor::rgb(0xE0, 0x8B, 0x63), GlassColor::rgb(0x42, 0x2B, 0x22))),
+            },
+        ],
+        state.dark_tint.to_idx(),
+        ChoiceAction::DarkTint,
+    );
+    b.end_card();
+
+    b.begin_card("主题配色与字体", "点击任意色块胶囊可调起原生取色器即时预览", None);
+    b.add_text_input(
+        "主题界面字体",
+        "默认在 Win11 下自动采用 Segoe UI Variable + 微软雅黑混排",
+        "appearance.theme_font",
+        InputId::ThemeFont,
+        a.theme_font.clone(),
+        "Microsoft YaHei UI",
+        false,
+        false,
+        220.0,
+    );
+    b.add_color_swatch(
+        "品牌主题强调色",
+        "用于截图工具栏高亮、默认选区与焦点边框",
+        "appearance.accent_color",
+        ColorPickerTarget::Accent,
+        a.accent_color,
+        false,
+        false,
+        false,
+    );
+    b.add_color_swatch(
+        "锁定贴图边框色",
+        "贴图处于锁定保护状态时的边框提示颜色",
+        "appearance.lock_border_color",
+        ColorPickerTarget::LockBorder,
+        a.lock_border_color,
+        false,
+        false,
+        false,
+    );
+    b.add_color_swatch(
+        "未选区遮罩颜色",
+        "截图时覆盖在非选区屏幕上的半透明暗色遮罩 (含透明度)",
+        "appearance.capture_mask_color",
+        ColorPickerTarget::CaptureMask,
+        a.capture_mask_color,
+        true,
+        false,
+        false,
+    );
+    b.add_color_swatch(
+        "鼠标穿透阴影色",
+        "贴图开启鼠标穿透时的边缘光晕提示色",
+        "appearance.click_through_shadow_color",
+        ColorPickerTarget::ClickThroughShadow,
+        a.click_through_shadow_color,
+        true,
+        false,
+        false,
+    );
+    b.end_card();
+
+    b.begin_card("界面组件与托盘样式", "工具栏尺寸、现代对话框与托盘图标外观", None);
+    b.add_dropdown(
+        "任务栏托盘图标",
+        "控制右下角托盘图标配色与可见性",
+        "appearance.tray_icon_style",
+        &["自动适配主题", "彩色原图标", "自定义单色", "隐藏托盘图标"],
+        match a.tray_icon_style {
+            TrayIconStyle::Auto => 0,
+            TrayIconStyle::OriginalColor => 1,
+            TrayIconStyle::CustomMonochrome(_) => 2,
+            TrayIconStyle::Hidden => 3,
+        },
+        180.0,
+        DropdownSetter::Config(
+            |cfg, i| {
+                cfg.appearance.tray_icon_style = match i {
+                    1 => TrayIconStyle::OriginalColor,
+                    2 => TrayIconStyle::CustomMonochrome(cfg.appearance.accent_color),
+                    3 => TrayIconStyle::Hidden,
+                    _ => TrayIconStyle::Auto,
+                };
+            },
+            false,
+        ),
+    );
+    b.add_segmented(
+        "标注工具栏图标大小",
+        "",
+        "appearance.toolbar_icon_size",
+        &["小", "中", "大"],
+        size_tier_to_idx(a.toolbar_icon_size),
+        false,
+        |cfg, i| cfg.appearance.toolbar_icon_size = idx_to_size_tier(i),
+    );
+    b.add_segmented(
+        "颜色选择框样式",
+        "",
+        "appearance.color_picker_style",
+        &["现代样式", "经典样式"],
+        usize::from(a.color_picker_style == DialogStyle::Classic),
+        false,
+        |cfg, i| {
+            cfg.appearance.color_picker_style = if i == 1 {
+                DialogStyle::Classic
+            } else {
+                DialogStyle::Modern
+            };
+        },
+    );
+    b.add_segmented(
+        "保存对话框样式",
+        "现代模式支持格式切换与实时压缩体积预估",
+        "appearance.save_dialog_style",
+        &["现代预览", "系统经典"],
+        usize::from(a.save_dialog_style == DialogStyle::Classic),
+        false,
+        |cfg, i| {
+            cfg.appearance.save_dialog_style = if i == 1 {
+                DialogStyle::Classic
+            } else {
+                DialogStyle::Modern
+            };
+        },
+    );
+    b.end_card();
+
+    b.begin_card("截图选区边框与锚点", "定制截图时的边框粗细、控制点与过渡动效", None);
+    b.add_slider(
+        "选区边框宽度",
+        "支持 0–20 px 精细调节",
+        "appearance.selection_border_width",
+        a.selection_border_width as f32,
+        0.0,
+        20.0,
+        1.0,
+        " px",
+        |cfg, v| cfg.appearance.selection_border_width = v.round().clamp(0.0, 20.0) as u8,
+    );
+    b.add_color_swatch(
+        "选区边框颜色",
+        "默认自动跟随主题强调色，也可单独指定高对比色",
+        "appearance.selection_border_color",
+        ColorPickerTarget::SelectionBorder,
+        a.selection_border_color.unwrap_or(a.accent_color),
+        false,
+        true,
+        a.selection_border_color.is_none(),
+    );
+    b.add_segmented(
+        "选区缩放锚点",
+        "",
+        "appearance.anchor_mode",
+        &["8 方向", "4 角点", "不显示"],
+        match a.anchor_mode {
+            AnchorDisplayMode::EightWay => 0,
+            AnchorDisplayMode::FourWay => 1,
+            AnchorDisplayMode::Disabled => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.appearance.anchor_mode = match i {
+                1 => AnchorDisplayMode::FourWay,
+                2 => AnchorDisplayMode::Disabled,
+                _ => AnchorDisplayMode::EightWay,
+            };
+        },
+    );
+    b.add_toggle(
+        "显示选框切换过渡动画",
+        "在智能 UI 元素间移动鼠标时启用丝滑弹簧补间动画",
+        "appearance.selection_switch_animation",
+        a.selection_switch_animation,
+        true,
+        |cfg, v| cfg.appearance.selection_switch_animation = v,
+    );
+    b.end_card();
+}
+
+// ---------- Tab 3: 截图 ----------
+fn build_tab_screenshot(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let s = &state.config.screenshot;
+
+    b.begin_card("UI 自动检测与辅助线", "智能吸附窗口与界面子控件，精准对齐选区", None);
+    b.add_segmented(
+        "UI 自动检测模式",
+        "悬停自动识别按钮、面板或顶级窗口边界",
+        "screenshot.ui_detect_mode",
+        &["检测元素", "仅窗口", "关闭"],
+        match s.ui_detect_mode {
+            UiDetectionMode::DetectElements => 0,
+            UiDetectionMode::WindowsOnly => 1,
+            UiDetectionMode::Disabled => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.screenshot.ui_detect_mode = match i {
+                1 => UiDetectionMode::WindowsOnly,
+                2 => UiDetectionMode::Disabled,
+                _ => UiDetectionMode::DetectElements,
+            };
+        },
+    );
+    b.add_slider(
+        "元素检测扩展边距",
+        "为自动识别的控件矩形自动增减外边距 (-50 ~ 100 px)",
+        "screenshot.element_margin",
+        s.element_margin as f32,
+        -50.0,
+        100.0,
+        1.0,
+        " px",
+        |cfg, v| cfg.screenshot.element_margin = v.round().clamp(-50.0, 999.0) as i16,
+    );
+    b.add_segmented(
+        "辅助对齐线显示时机",
+        "显示屏幕十字参考线与选区中心线",
+        "screenshot.guides_trigger",
+        &["不显示", "按住 Alt", "始终显示"],
+        match s.guides_trigger {
+            GuideDisplayTrigger::Disabled => 0,
+            GuideDisplayTrigger::OnAltHold => 1,
+            GuideDisplayTrigger::Always => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.screenshot.guides_trigger = match i {
+                0 => GuideDisplayTrigger::Disabled,
+                2 => GuideDisplayTrigger::Always,
+                _ => GuideDisplayTrigger::OnAltHold,
+            };
+        },
+    );
+    b.add_toggle(
+        "辅助线显示三分法构图网格",
+        "在选区内叠加九宫格黄金构图线",
+        "screenshot.guide_rule_of_thirds",
+        s.guide_rule_of_thirds,
+        false,
+        |cfg, v| cfg.screenshot.guide_rule_of_thirds = v,
+    );
+    b.add_toggle(
+        "默认捕获鼠标光标",
+        "截图启动时默认包含当前鼠标指针 (也可按 ` 键临时切换)",
+        "screenshot.show_cursor_by_default",
+        s.show_cursor_by_default,
+        false,
+        |cfg, v| cfg.screenshot.show_cursor_by_default = v,
+    );
+    b.add_toggle(
+        "点击选区外部快速扩展选区",
+        "在选区外单击可直接拉伸边界至点击位置",
+        "screenshot.click_outside_to_expand",
+        s.click_outside_to_expand,
+        false,
+        |cfg, v| cfg.screenshot.click_outside_to_expand = v,
+    );
+    b.end_card();
+
+    b.begin_card("像素放大镜与二维码", "实时像素级取色镜、倍率调节与二维码自动识别", None);
+    b.add_toggle(
+        "启用实时像素放大镜",
+        "截图时跟随光标展示放大网格、坐标与色值",
+        "screenshot.magnifier.enabled",
+        s.magnifier.enabled,
+        true,
+        |cfg, v| cfg.screenshot.magnifier.enabled = v,
+    );
+    b.add_slider(
+        "放大镜缩放倍率",
+        "支持 1x–100x GPU 无损像素放大",
+        "screenshot.magnifier.zoom_factor",
+        s.magnifier.zoom_factor as f32,
+        1.0,
+        100.0,
+        1.0,
+        "x",
+        |cfg, v| cfg.screenshot.magnifier.zoom_factor = v.round().clamp(1.0, 100.0) as u8,
+    );
+    b.add_toggle(
+        "放大镜平滑插值缩放",
+        "关闭以保留清晰像素边界，开启以平滑抗锯齿显示",
+        "screenshot.magnifier.smooth_scaling",
+        s.magnifier.smooth_scaling,
+        false,
+        |cfg, v| cfg.screenshot.magnifier.smooth_scaling = v,
+    );
+    b.add_dropdown(
+        "二维码 / 条形码检测模式",
+        "选区内包含二维码时自动高亮并支持一键复制内容",
+        "screenshot.qr_detect_mode",
+        &["自动启用", "手动启用 (Q)", "直接显示内容", "完全禁用"],
+        match s.qr_detect_mode {
+            QrDetectMode::Auto => 0,
+            QrDetectMode::Manual => 1,
+            QrDetectMode::DirectShowPayload => 2,
+            QrDetectMode::Disabled => 3,
+        },
+        184.0,
+        DropdownSetter::Config(
+            |cfg, i| {
+                cfg.screenshot.qr_detect_mode = match i {
+                    1 => QrDetectMode::Manual,
+                    2 => QrDetectMode::DirectShowPayload,
+                    3 => QrDetectMode::Disabled,
+                    _ => QrDetectMode::Auto,
+                };
+            },
+            false,
+        ),
+    );
+    let enabled_fmts: String = s
+        .magnifier
+        .color_formats
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| f.name.as_str())
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    b.add_status_banner(
+        format!(
+            "当前启用取色格式（按 Shift 切换，按 C 复制）：{}",
+            if enabled_fmts.is_empty() { "RGB  ·  #HEX" } else { &enabled_fmts }
+        ),
+        StatusTone::Neutral,
+        None,
+    );
+    b.end_card();
+
+    b.begin_card("交互动作、历史与采集引擎", "双击/中键快捷行为、高分屏缩放与 DXGI/HDR 管线", None);
+    let shot_acts = ["复制", "贴图", "保存", "快速保存", "文字识别", "AI 翻译", "关闭"];
+    b.add_dropdown(
+        "选区双击动作",
+        "",
+        "screenshot.double_click_action",
+        &shot_acts,
+        shot_action_to_idx(s.double_click_action),
+        164.0,
+        DropdownSetter::Config(|cfg, i| cfg.screenshot.double_click_action = idx_to_shot_action(i), false),
+    );
+    b.add_dropdown(
+        "选区中键动作",
+        "",
+        "screenshot.middle_click_action",
+        &shot_acts,
+        shot_action_to_idx(s.middle_click_action),
+        164.0,
+        DropdownSetter::Config(|cfg, i| cfg.screenshot.middle_click_action = idx_to_shot_action(i), false),
+    );
+    b.add_segmented(
+        "截图滚轮功能",
+        "",
+        "screenshot.wheel_action",
+        &["切换 UI 层级", "调整选区大小"],
+        usize::from(s.wheel_action == CaptureWheelAction::ResizeSelection),
+        false,
+        |cfg, i| {
+            cfg.screenshot.wheel_action = if i == 1 {
+                CaptureWheelAction::ResizeSelection
+            } else {
+                CaptureWheelAction::SwitchElementHierarchy
+            };
+        },
+    );
+    b.add_text_input(
+        "历史截图保存数量",
+        "按 , / . 键随时回溯历史截图与未扁平化标注 (0–99999)",
+        "screenshot.history_limit",
+        InputId::HistoryLimit,
+        s.history_limit.to_string(),
+        "100",
+        true,
+        false,
+        120.0,
+    );
+    b.add_text_input(
+        "历史选区记忆数量",
+        "按 R / Shift+R 键快速复用最近选区坐标",
+        "screenshot.region_history_limit",
+        InputId::RegionHistoryLimit,
+        s.region_history_limit.to_string(),
+        "100",
+        true,
+        false,
+        120.0,
+    );
+    b.add_dropdown(
+        "高分屏 (HiDPI) 复制缩小到",
+        "防止 4K 200% 缩放截图粘贴到聊天窗口显得过大",
+        "screenshot.hdpi_copy_downscale_percent",
+        &["不缩小 (原生分辨率)", "100%", "150%", "200%", "250%", "300%"],
+        match s.hdpi_copy_downscale_percent {
+            None => 0,
+            Some(100) => 1,
+            Some(150) => 2,
+            Some(200) => 3,
+            Some(250) => 4,
+            Some(_) => 5,
+        },
+        190.0,
+        DropdownSetter::Config(
+            |cfg, i| {
+                cfg.screenshot.hdpi_copy_downscale_percent = match i {
+                    1 => Some(100),
+                    2 => Some(150),
+                    3 => Some(200),
+                    4 => Some(250),
+                    5 => Some(300),
+                    _ => None,
+                };
+            },
+            false,
+        ),
+    );
+    b.add_segmented(
+        "屏幕采集引擎",
+        "DXGI + WGC 毫秒级低延迟，GDI 适用于远程桌面等兼容环境",
+        "screenshot.capture_engine",
+        &["自动", "兼容 GDI", "性能 DXGI"],
+        match s.capture_engine {
+            CaptureEngineMode::Auto => 0,
+            CaptureEngineMode::CompatibilityGdi => 1,
+            CaptureEngineMode::PerformanceDxgiWgc => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.screenshot.capture_engine = match i {
+                1 => CaptureEngineMode::CompatibilityGdi,
+                2 => CaptureEngineMode::PerformanceDxgiWgc,
+                _ => CaptureEngineMode::Auto,
+            };
+        },
+    );
+    b.add_segmented(
+        "HDR 屏幕色调映射滤镜",
+        "修正 Windows 开启 HDR 后截图过曝泛白问题",
+        "screenshot.hdr_filter",
+        &["标准", "视频"],
+        usize::from(s.hdr_filter == HdrFilterMode::Video),
+        false,
+        |cfg, i| {
+            cfg.screenshot.hdr_filter = if i == 1 {
+                HdrFilterMode::Video
+            } else {
+                HdrFilterMode::Standard
+            };
+        },
+    );
+    b.add_slider(
+        "多边形折线选区圆角",
+        "折线自由截图模式拐角圆润度 (0–10)",
+        "screenshot.polyline_corner_radius",
+        s.polyline_corner_radius as f32,
+        0.0,
+        10.0,
+        1.0,
+        "",
+        |cfg, v| cfg.screenshot.polyline_corner_radius = v.round().clamp(0.0, 10.0) as u8,
+    );
+    b.add_toggle(
+        "贴图时同时复制到剪贴板",
+        "一键贴图后顺带保留一份图像在剪贴板中",
+        "screenshot.pin_and_copy_to_clipboard",
+        s.pin_and_copy_to_clipboard,
+        false,
+        |cfg, v| cfg.screenshot.pin_and_copy_to_clipboard = v,
+    );
+    b.add_toggle(
+        "复制截图后自动粘贴到焦点窗口",
+        "确认复制后自动模拟 Ctrl+V 粘贴至原光标位置",
+        "screenshot.auto_paste_after_copy",
+        s.auto_paste_after_copy,
+        false,
+        |cfg, v| cfg.screenshot.auto_paste_after_copy = v,
+    );
+    b.end_card();
+
+    b.begin_card("长截图与录屏参数", "智能滚动拼接、硬件 H.264 加速与键鼠演示动效", None);
+    b.add_dropdown(
+        "长截图默认启动动作",
+        "",
+        "screenshot.long_shot.default_start",
+        &["垂直拼接", "水平拼接", "显示开始/停止按钮", "不自动开始"],
+        match s.long_shot.default_start {
+            LongShotStartAction::Vertical => 0,
+            LongShotStartAction::Horizontal => 1,
+            LongShotStartAction::ShowStartStopButton => 2,
+            LongShotStartAction::ManualStart => 3,
+        },
+        190.0,
+        DropdownSetter::Config(
+            |cfg, i| {
+                cfg.screenshot.long_shot.default_start = match i {
+                    1 => LongShotStartAction::Horizontal,
+                    2 => LongShotStartAction::ShowStartStopButton,
+                    3 => LongShotStartAction::ManualStart,
+                    _ => LongShotStartAction::Vertical,
+                };
+            },
+            false,
+        ),
+    );
+    b.add_toggle_ex(
+        "长截图反向滚动自动回退裁剪",
+        "回滚页面时自动撤销尾部多余画面，防止拼接重影",
+        "screenshot.long_shot.auto_trim_on_reverse",
+        s.long_shot.auto_trim_on_reverse,
+        true,
+        Some("Pro 免费"),
+        false,
+        |cfg, v| cfg.screenshot.long_shot.auto_trim_on_reverse = v,
+    );
+    b.add_segmented(
+        "录屏工具栏防入镜策略",
+        "",
+        "screenshot.recorder.toolbar_visibility",
+        &["重叠询问", "始终显示", "始终隐藏"],
+        match s.recorder.toolbar_visibility {
+            RecToolbarVisibility::AskWhenOverlapping => 0,
+            RecToolbarVisibility::AlwaysShow => 1,
+            RecToolbarVisibility::AlwaysHide => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.screenshot.recorder.toolbar_visibility = match i {
+                1 => RecToolbarVisibility::AlwaysShow,
+                2 => RecToolbarVisibility::AlwaysHide,
+                _ => RecToolbarVisibility::AskWhenOverlapping,
+            };
+        },
+    );
+    b.add_toggle(
+        "启用硬件 H.264 GPU 加速编码",
+        "自动调度 NVENC / QuickSync / AMF 编码器降低 CPU 占用",
+        "screenshot.recorder.hardware_accel_encode",
+        s.recorder.hardware_accel_encode,
+        true,
+        |cfg, v| cfg.screenshot.recorder.hardware_accel_encode = v,
+    );
+    b.add_toggle(
+        "录屏平滑鼠标运动轨迹",
+        "对录制光标路径施加低通平滑滤波，演示更柔和",
+        "screenshot.recorder.smooth_mouse_trajectory",
+        s.recorder.smooth_mouse_trajectory,
+        false,
+        |cfg, v| cfg.screenshot.recorder.smooth_mouse_trajectory = v,
+    );
+    b.add_toggle(
+        "简化连续鼠标点击涟漪动画",
+        "",
+        "screenshot.recorder.simplify_mouse_animation",
+        s.recorder.simplify_mouse_animation,
+        false,
+        |cfg, v| cfg.screenshot.recorder.simplify_mouse_animation = v,
+    );
+    b.add_slider(
+        "按键演示历史条数",
+        "录屏叠层最多同时保留的按键胶囊数量 (1–10)",
+        "screenshot.recorder.key_history_count",
+        s.recorder.key_history_count as f32,
+        1.0,
+        10.0,
+        1.0,
+        " 条",
+        |cfg, v| cfg.screenshot.recorder.key_history_count = v.round().clamp(1.0, 10.0) as u8,
+    );
+    b.add_slider(
+        "按键提示驻留时长",
+        "按键胶囊在画面中停留的秒数 (1–10 秒)",
+        "screenshot.recorder.key_display_secs",
+        s.recorder.key_display_secs as f32,
+        1.0,
+        10.0,
+        1.0,
+        " 秒",
+        |cfg, v| cfg.screenshot.recorder.key_display_secs = v.round().clamp(1.0, 10.0) as u8,
+    );
+    b.add_slider(
+        "连续输入合并字符上限",
+        "打字输入自动合并在同一行提示框中的最大字数 (1–50)",
+        "screenshot.recorder.key_merge_max_chars",
+        s.recorder.key_merge_max_chars as f32,
+        1.0,
+        50.0,
+        1.0,
+        " 字",
+        |cfg, v| cfg.screenshot.recorder.key_merge_max_chars = v.round().clamp(1.0, 50.0) as u8,
+    );
+    b.end_card();
+}
+
+// ---------- Tab 4: 贴图 ----------
+fn build_tab_pin(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let p = &state.config.pin;
+
+    b.begin_card("支持类型与贴图基本行为", "剪贴板贴图支持的数据类型、放置位置与窗口策略", None);
+    b.add_toggle_chips(
+        "启用的贴图类型",
+        "按 Ctrl+2 时自动识别剪贴板内容并创建对应悬浮贴图",
+        vec![
+            ToggleChipSpec { label: "图像", checked: p.enable_image_pin, config_key: "pin.enable_image_pin", setter: |c, v| c.pin.enable_image_pin = v },
+            ToggleChipSpec { label: "文本 / HTML", checked: p.enable_text_pin, config_key: "pin.enable_text_pin", setter: |c, v| c.pin.enable_text_pin = v },
+            ToggleChipSpec { label: "文件 / 文件夹", checked: p.enable_file_pin, config_key: "pin.enable_file_pin", setter: |c, v| c.pin.enable_file_pin = v },
+            ToggleChipSpec { label: "颜色色卡", checked: p.enable_color_pin, config_key: "pin.enable_color_pin", setter: |c, v| c.pin.enable_color_pin = v },
+            ToggleChipSpec { label: "LaTeX 公式", checked: p.enable_formula_pin, config_key: "pin.enable_formula_pin", setter: |c, v| c.pin.enable_formula_pin = v },
+        ],
+    );
+    b.add_toggle("启动时恢复上次未关闭的贴图", "重启软件后自动还原桌面贴图布局", "pin.restore_unclosed_on_start", p.restore_unclosed_on_start, true, |c, v| c.pin.restore_unclosed_on_start = v);
+    b.add_toggle("新建贴图默认窗口置顶", "始终悬浮在普通应用程序上方", "pin.default_topmost", p.default_topmost, false, |c, v| c.pin.default_topmost = v);
+    b.add_toggle("显示贴图柔和阴影", "增强悬浮贴图与下方界面的层次分离", "pin.show_shadow", p.show_shadow, false, |c, v| c.pin.show_shadow = v);
+    b.add_toggle("摇晃贴图隐藏其他贴图", "快速左右晃动当前贴图即可一键清屏专注", "pin.shake_to_hide_others", p.shake_to_hide_others, false, |c, v| c.pin.shake_to_hide_others = v);
+    b.add_dropdown(
+        "新建贴图显示位置",
+        "",
+        "pin.placement",
+        &["截图原位置", "鼠标当前位置", "主屏中心", "鼠标所在屏中心"],
+        match p.placement {
+            PinPlacement::AtCapturePosition => 0,
+            PinPlacement::AtCursor => 1,
+            PinPlacement::PrimaryMonitorCenter => 2,
+            PinPlacement::CursorMonitorCenter => 3,
+        },
+        180.0,
+        DropdownSetter::Config(
+            |c, i| {
+                c.pin.placement = match i {
+                    1 => PinPlacement::AtCursor,
+                    2 => PinPlacement::PrimaryMonitorCenter,
+                    3 => PinPlacement::CursorMonitorCenter,
+                    _ => PinPlacement::AtCapturePosition,
+                };
+            },
+            false,
+        ),
+    );
+    b.add_segmented(
+        "贴图历史恢复顺序",
+        "",
+        "pin.restore_order",
+        &["按关闭时间", "按创建时间"],
+        usize::from(p.restore_order == PinRestoreOrder::ByCreatedTime),
+        false,
+        |c, i| {
+            c.pin.restore_order = if i == 1 {
+                PinRestoreOrder::ByCreatedTime
+            } else {
+                PinRestoreOrder::ByClosedTime
+            };
+        },
+    );
+    b.add_text_input(
+        "每组贴图历史保留数",
+        "支持按 Ctrl+3 逐条找回已关闭贴图 (0–99999)",
+        "pin.history_limit_per_group",
+        InputId::PinHistoryLimit,
+        p.history_limit_per_group.to_string(),
+        "100",
+        true,
+        false,
+        120.0,
+    );
+    b.add_dropdown(
+        "重复内容贴图策略",
+        "",
+        "pin.duplicate_policy",
+        &["抖动提示已有贴图", "无动作", "从历史恢复", "重复新建贴图"],
+        match p.duplicate_policy {
+            DuplicatePinPolicy::ShakeExisting => 0,
+            DuplicatePinPolicy::None => 1,
+            DuplicatePinPolicy::RestoreFromHistory => 2,
+            DuplicatePinPolicy::CreateDuplicate => 3,
+        },
+        180.0,
+        DropdownSetter::Config(
+            |c, i| {
+                c.pin.duplicate_policy = match i {
+                    1 => DuplicatePinPolicy::None,
+                    2 => DuplicatePinPolicy::RestoreFromHistory,
+                    3 => DuplicatePinPolicy::CreateDuplicate,
+                    _ => DuplicatePinPolicy::ShakeExisting,
+                };
+            },
+            false,
+        ),
+    );
+    b.add_segmented(
+        "粘贴替换原贴图",
+        "",
+        "pin.replace_policy",
+        &["关闭原图", "保留原图", "销毁原图"],
+        match p.replace_policy {
+            ReplacePinPolicy::CloseOriginal => 0,
+            ReplacePinPolicy::KeepOriginal => 1,
+            ReplacePinPolicy::DestroyOriginal => 2,
+        },
+        false,
+        |c, i| {
+            c.pin.replace_policy = match i {
+                1 => ReplacePinPolicy::KeepOriginal,
+                2 => ReplacePinPolicy::DestroyOriginal,
+                _ => ReplacePinPolicy::CloseOriginal,
+            };
+        },
+    );
+    b.end_card();
+
+    b.begin_card("缩放、透明度与锁定限制", "滚轮缩放锚点、步长精度、鼠标穿透与锁定防误触", None);
+    b.add_dropdown(
+        "滚轮缩放基准锚点",
+        "",
+        "pin.wheel_zoom_anchor",
+        &["基于左上角", "基于鼠标位置", "基于窗口中心", "基于最近角点", "禁用"],
+        match p.wheel_zoom_anchor {
+            ZoomAnchor::TopLeft => 0,
+            ZoomAnchor::Cursor => 1,
+            ZoomAnchor::Center => 2,
+            ZoomAnchor::NearestCorner => 3,
+            ZoomAnchor::Disabled => 4,
+        },
+        180.0,
+        DropdownSetter::Config(
+            |c, i| {
+                c.pin.wheel_zoom_anchor = match i {
+                    0 => ZoomAnchor::TopLeft,
+                    2 => ZoomAnchor::Center,
+                    3 => ZoomAnchor::NearestCorner,
+                    4 => ZoomAnchor::Disabled,
+                    _ => ZoomAnchor::Cursor,
+                };
+            },
+            false,
+        ),
+    );
+    b.add_slider("滚轮缩放步长", "", "pin.wheel_zoom_step_percent", p.wheel_zoom_step_percent as f32, 1.0, 50.0, 1.0, "%", |c, v| c.pin.wheel_zoom_step_percent = v.round().clamp(1.0, 100.0) as u8);
+    b.add_slider("精细缩放步长 (Alt+滚轮)", "", "pin.fine_zoom_step_percent", p.fine_zoom_step_percent as f32, 1.0, 20.0, 1.0, "%", |c, v| c.pin.fine_zoom_step_percent = v.round().clamp(1.0, 50.0) as u8);
+    b.add_slider("不透明度调节步长", "", "pin.opacity_step_percent", p.opacity_step_percent as f32, 1.0, 25.0, 1.0, "%", |c, v| c.pin.opacity_step_percent = v.round().clamp(1.0, 50.0) as u8);
+    b.add_slider("鼠标穿透默认不透明度", "", "pin.click_through_opacity_percent", p.click_through_opacity_percent as f32, 10.0, 100.0, 5.0, "%", |c, v| c.pin.click_through_opacity_percent = v.round().clamp(10.0, 100.0) as u8);
+    b.add_toggle("鼠标穿透时显示迷你还原工具栏", "方便随时解除穿透或调整透明度", "pin.show_click_through_toolbar", p.show_click_through_toolbar, false, |c, v| c.pin.show_click_through_toolbar = v);
+    b.add_toggle_chips(
+        "贴图锁定时禁止的操作",
+        "按下 L 键锁定贴图后生效的防误触保护规则",
+        vec![
+            ToggleChipSpec { label: "禁止移动", checked: p.lock_restrictions.disable_move, config_key: "pin.lock_restrictions.disable_move", setter: |c, v| c.pin.lock_restrictions.disable_move = v },
+            ToggleChipSpec { label: "禁止点击关闭", checked: p.lock_restrictions.disable_click_close, config_key: "pin.lock_restrictions.disable_click_close", setter: |c, v| c.pin.lock_restrictions.disable_click_close = v },
+            ToggleChipSpec { label: "禁止按键关闭", checked: p.lock_restrictions.disable_key_close, config_key: "pin.lock_restrictions.disable_key_close", setter: |c, v| c.pin.lock_restrictions.disable_key_close = v },
+            ToggleChipSpec { label: "禁止接受拖拽", checked: p.lock_restrictions.disable_drag_drop, config_key: "pin.lock_restrictions.disable_drag_drop", setter: |c, v| c.pin.lock_restrictions.disable_drag_drop = v },
+        ],
+    );
+    b.end_card();
+
+    b.begin_card("图像透明层、文本与窗口贴图", "PNG 透明像素命中规则、图片划词选字与文本渲染排版", None);
+    b.add_segmented(
+        "图像透明像素处理",
+        "",
+        "pin.default_transparency_mode",
+        &["棋盘格", "透明穿透", "接受鼠标"],
+        match p.default_transparency_mode {
+            TransparencyHitMode::Checkerboard => 0,
+            TransparencyHitMode::IgnoreMouse => 1,
+            TransparencyHitMode::AcceptMouse => 2,
+        },
+        false,
+        |c, i| {
+            c.pin.default_transparency_mode = match i {
+                1 => TransparencyHitMode::IgnoreMouse,
+                2 => TransparencyHitMode::AcceptMouse,
+                _ => TransparencyHitMode::Checkerboard,
+            };
+        },
+    );
+    b.add_segmented(
+        "缩略图缩放模式",
+        "",
+        "pin.thumbnail_scale_mode",
+        &["整体缩放", "仅缩放内容"],
+        usize::from(p.thumbnail_scale_mode == ThumbnailScaleMode::ContentOnlyFixedWindow),
+        false,
+        |c, i| {
+            c.pin.thumbnail_scale_mode = if i == 1 {
+                ThumbnailScaleMode::ContentOnlyFixedWindow
+            } else {
+                ThumbnailScaleMode::WholeWindowAndContent
+            };
+        },
+    );
+    b.add_segmented(
+        "贴图标题位置",
+        "",
+        "pin.title_position",
+        &["底部居中", "顶部居中"],
+        usize::from(p.title_position == PinTitlePosition::TopCenter),
+        false,
+        |c, i| {
+            c.pin.title_position = if i == 1 {
+                PinTitlePosition::TopCenter
+            } else {
+                PinTitlePosition::BottomCenter
+            };
+        },
+    );
+    b.add_toggle("图片贴图默认允许划选识别文字", "无需手动开启 OCR，直接在图片上拖拽选中并复制文字", "pin.default_text_selectable", p.default_text_selectable, true, |c, v| c.pin.default_text_selectable = v);
+    b.add_toggle_ex("划选文字弹出荧光高亮标记菜单", "快速为图片中的关键文本添加彩色荧光批注", "pin.show_inline_text_markup_menu", p.show_inline_text_markup_menu, false, Some("Pro 免费"), false, |c, v| c.pin.show_inline_text_markup_menu = v);
+    b.add_segmented(
+        "双击识别文字选中范围",
+        "",
+        "pin.ocr_double_click_scope",
+        &["选中整段", "选中单行"],
+        usize::from(p.ocr_double_click_scope == OcrDoubleClickScope::SingleLine),
+        false,
+        |c, i| {
+            c.pin.ocr_double_click_scope = if i == 1 {
+                OcrDoubleClickScope::SingleLine
+            } else {
+                OcrDoubleClickScope::Paragraph
+            };
+        },
+    );
+    b.add_text_input("纯文本贴图最大宽度 (px)", "", "pin.plain_text_max_width", InputId::PinPlainTextMaxWidth, p.plain_text_max_width.to_string(), "800", true, false, 120.0);
+    b.add_slider("文本贴图内边距", "", "pin.text_padding", p.text_padding as f32, 0.0, 48.0, 2.0, " px", |c, v| c.pin.text_padding = v.round().clamp(0.0, 100.0) as u16);
+    b.add_text_input("文本贴图默认字体", "", "pin.text_font_family", InputId::PinTextFontFamily, p.text_font_family.clone(), "Microsoft YaHei UI", false, false, 200.0);
+    b.add_slider("文本贴图默认字号", "", "pin.text_font_size", p.text_font_size as f32, 10.0, 48.0, 1.0, " px", |c, v| c.pin.text_font_size = v.round().clamp(8.0, 96.0) as u16);
+    b.add_toggle("实时窗口贴图时隐藏原窗口", "创建实时动态窗口贴图时自动最小化源窗口", "pin.live_window_hide_source", p.live_window_hide_source, false, |c, v| c.pin.live_window_hide_source = v);
+    b.end_card();
+}
+
+// ---------- Tab 5: 标注 ----------
+fn build_tab_annotation(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let an = &state.config.annotation;
+
+    b.begin_card("标注通用行为", "二次编辑、色板共享、边界裁剪与工具记忆", None);
+    b.add_dropdown(
+        "标注二次编辑模式",
+        "允许选中已绘制的图形、箭头或文本再次拖拽修改",
+        "annotation.secondary_edit_mode",
+        &["启用 (全部可编辑)", "禁用", "完全禁用", "仅文本标注可用"],
+        match an.secondary_edit_mode {
+            SecondaryEditMode::Enabled => 0,
+            SecondaryEditMode::Disabled => 1,
+            SecondaryEditMode::CompletelyDisabled => 2,
+            SecondaryEditMode::TextOnly => 3,
+        },
+        190.0,
+        DropdownSetter::Config(
+            |c, i| {
+                c.annotation.secondary_edit_mode = match i {
+                    1 => SecondaryEditMode::Disabled,
+                    2 => SecondaryEditMode::CompletelyDisabled,
+                    3 => SecondaryEditMode::TextOnly,
+                    _ => SecondaryEditMode::Enabled,
+                };
+            },
+            false,
+        ),
+    );
+    b.add_toggle("所有标注工具共用颜色 (荧光笔独立)", "切换箭头/矩形/文字时保持当前选定颜色", "annotation.shared_color_across_tools", an.shared_color_across_tools, true, |c, v| c.annotation.shared_color_across_tools = v);
+    b.add_toggle("将标注内容裁剪限制在截图选区内", "自动裁除超出选框边界的笔触", "annotation.clip_to_selection", an.clip_to_selection, false, |c, v| c.annotation.clip_to_selection = v);
+    b.add_toggle("右键快速标注悬停的 UI 界面元素", "自动为鼠标下方控件套上矩形框或序号", "annotation.quick_ui_annotate", an.quick_ui_annotate, false, |c, v| c.annotation.quick_ui_annotate = v);
+    b.add_slider("快速标注元素内边距", "", "annotation.quick_annotate_padding", an.quick_annotate_padding as f32, 0.0, 40.0, 1.0, " px", |c, v| c.annotation.quick_annotate_padding = v.round().clamp(0.0, 999.0) as u16);
+    b.add_toggle("禁用鼠标滚轮调整线宽与字号", "", "annotation.disable_wheel_param_adjust", an.disable_wheel_param_adjust, false, |c, v| c.annotation.disable_wheel_param_adjust = v);
+    b.add_toggle("记住上次使用的标注工具", "下次截图时自动激活上次选中的工具", "annotation.remember_last_tool", an.remember_last_tool, false, |c, v| c.annotation.remember_last_tool = v);
+    b.end_card();
+
+    b.begin_card("几何、序号、铅笔与折线", "专项绘图工具的对齐角度、端点风格与编号计数", None);
+    b.add_segmented(
+        "几何图形圆角控制点",
+        "",
+        "annotation.geometry_corner_handle",
+        &["悬停显示", "保持显示", "隐藏"],
+        match an.geometry_corner_handle {
+            HandleDisplayPolicy::OnHover => 0,
+            HandleDisplayPolicy::Always => 1,
+            HandleDisplayPolicy::Hidden => 2,
+        },
+        false,
+        |c, i| {
+            c.annotation.geometry_corner_handle = match i {
+                1 => HandleDisplayPolicy::Always,
+                2 => HandleDisplayPolicy::Hidden,
+                _ => HandleDisplayPolicy::OnHover,
+            };
+        },
+    );
+    b.add_segmented("序号编号字号", "", "annotation.serial_text_size", &["小", "中", "大"], size_tier_to_idx(an.serial_text_size), false, |c, i| c.annotation.serial_text_size = idx_to_size_tier(i));
+    b.add_segmented("序号附带箭头大小", "", "annotation.serial_arrow_size", &["小", "中", "大"], size_tier_to_idx(an.serial_arrow_size), false, |c, i| c.annotation.serial_arrow_size = idx_to_size_tier(i));
+    b.add_toggle("删除序号后自动顺延补号", "", "annotation.serial_auto_renumber", an.serial_auto_renumber, false, |c, v| c.annotation.serial_auto_renumber = v);
+    b.add_toggle("序号默认从 0 开始计数", "", "annotation.serial_start_from_zero", an.serial_start_from_zero, false, |c, v| c.annotation.serial_start_from_zero = v);
+    b.add_toggle("序号跨截图保持全局递增计数", "", "annotation.serial_global_counter", an.serial_global_counter, false, |c, v| c.annotation.serial_global_counter = v);
+    b.add_segmented(
+        "铅笔光标样式",
+        "",
+        "annotation.pencil_cursor",
+        &["十字+圆点", "仅十字", "仅圆点"],
+        match an.pencil_cursor {
+            PencilCursorStyle::CrossAndDot => 0,
+            PencilCursorStyle::CrossOnly => 1,
+            PencilCursorStyle::DotOnly => 2,
+        },
+        false,
+        |c, i| {
+            c.annotation.pencil_cursor = match i {
+                1 => PencilCursorStyle::CrossOnly,
+                2 => PencilCursorStyle::DotOnly,
+                _ => PencilCursorStyle::CrossAndDot,
+            };
+        },
+    );
+    b.add_dropdown(
+        "铅笔按住 Shift 直线吸附角",
+        "",
+        "annotation.pencil_shift_snap",
+        &["自由角度", "45°", "30°", "15°", "10°", "5°"],
+        match an.pencil_shift_snap {
+            PencilSnapAngle::Free => 0,
+            PencilSnapAngle::Deg45 => 1,
+            PencilSnapAngle::Deg30 => 2,
+            PencilSnapAngle::Deg15 => 3,
+            PencilSnapAngle::Deg10 => 4,
+            PencilSnapAngle::Deg5 => 5,
+        },
+        150.0,
+        DropdownSetter::Config(
+            |c, i| {
+                c.annotation.pencil_shift_snap = match i {
+                    1 => PencilSnapAngle::Deg45,
+                    2 => PencilSnapAngle::Deg30,
+                    3 => PencilSnapAngle::Deg15,
+                    4 => PencilSnapAngle::Deg10,
+                    5 => PencilSnapAngle::Deg5,
+                    _ => PencilSnapAngle::Free,
+                };
+            },
+            false,
+        ),
+    );
+    b.add_slider("铅笔最大线宽", "", "annotation.pencil_max_width", an.pencil_max_width as f32, 10.0, 200.0, 5.0, " px", |c, v| c.annotation.pencil_max_width = v.round().clamp(1.0, 999.0) as u16);
+    b.add_toggle("铅笔开启贝塞尔平滑笔迹", "", "annotation.pencil_smooth_stroke", an.pencil_smooth_stroke, false, |c, v| c.annotation.pencil_smooth_stroke = v);
+    b.add_segmented(
+        "折线拐角与端点样式",
+        "",
+        "annotation.polyline_join",
+        &["圆角 / 圆形", "尖角 / 方形"],
+        usize::from(an.polyline_join == LineJoinStyle::Miter),
+        false,
+        |c, i| {
+            if i == 1 {
+                c.annotation.polyline_join = LineJoinStyle::Miter;
+                c.annotation.polyline_cap = LineCapStyle::Square;
+            } else {
+                c.annotation.polyline_join = LineJoinStyle::Round;
+                c.annotation.polyline_cap = LineCapStyle::Round;
+            }
+        },
+    );
+    b.end_card();
+
+    b.begin_card("箭头、荧光笔、文本、马赛克与水印", "细节交互、智能隐私打码与自动水印", None);
+    b.add_toggle("箭头双击不弹出说明文字输入框", "", "annotation.arrow_disable_dblclick_comment", an.arrow_disable_dblclick_comment, false, |c, v| c.annotation.arrow_disable_dblclick_comment = v);
+    b.add_toggle("箭头隐藏中间弯曲控制手柄", "", "annotation.arrow_hide_bend_handle", an.arrow_hide_bend_handle, false, |c, v| c.annotation.arrow_hide_bend_handle = v);
+    b.add_segmented(
+        "荧光笔默认绘制方向",
+        "",
+        "annotation.highlighter_angle_mode",
+        &["任意角度", "米字 8 向"],
+        usize::from(an.highlighter_angle_mode == HighlighterAngleMode::EightWayOctagonal),
+        false,
+        |c, i| {
+            c.annotation.highlighter_angle_mode = if i == 1 {
+                HighlighterAngleMode::EightWayOctagonal
+            } else {
+                HighlighterAngleMode::AnyAngle
+            };
+        },
+    );
+    b.add_segmented(
+        "文本框自动换行模式",
+        "",
+        "annotation.text_wrap_mode",
+        &["不换行", "任意位置", "按词换行"],
+        match an.text_wrap_mode {
+            TextWrapMode::NoWrap => 0,
+            TextWrapMode::Anywhere => 1,
+            TextWrapMode::WordOrAnywhere => 2,
+        },
+        false,
+        |c, i| {
+            c.annotation.text_wrap_mode = match i {
+                1 => TextWrapMode::Anywhere,
+                2 => TextWrapMode::WordOrAnywhere,
+                _ => TextWrapMode::NoWrap,
+            };
+        },
+    );
+    b.add_toggle("矩形橡皮擦启用二次编辑", "", "annotation.rect_eraser_secondary_edit", an.rect_eraser_secondary_edit, false, |c, v| c.annotation.rect_eraser_secondary_edit = v);
+    b.add_toggle_ex("自动马赛克智能识别手机号 / 邮箱 / 二维码", "本地离线隐私检测，一键自动打码", "annotation.auto_mosaic_privacy_enabled", an.auto_mosaic_privacy_enabled, true, Some("Pro 免费"), false, |c, v| c.annotation.auto_mosaic_privacy_enabled = v);
+    b.add_toggle("每次截图自动附加默认水印", "", "annotation.auto_add_watermark", an.auto_add_watermark, false, |c, v| c.annotation.auto_add_watermark = v);
+    b.end_card();
+}
+
+// ---------- Tab 6: 保存 ----------
+fn build_tab_save(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let sv = &state.config.save;
+
+    b.begin_card("图像质量与手动保存", "压缩质量、默认格式与动态变量文件名模板", None);
+    b.add_slider("图像压缩质量", "适用于 JPEG / WebP / AVIF 等有损格式 (0–100%)", "save.image_quality", sv.image_quality as f32, 10.0, 100.0, 1.0, "%", |c, v| c.save.image_quality = v.round().clamp(0.0, 100.0) as u8);
+    b.add_dropdown(
+        "手动保存默认格式",
+        "",
+        "save.manual_save.default_format",
+        &["PNG", "JPEG", "BMP", "WebP", "AVIF", "TIFF", "SVG", "PDF [Pro]"],
+        export_fmt_to_idx(sv.manual_save.default_format),
+        164.0,
+        DropdownSetter::Config(|c, i| c.save.manual_save.default_format = idx_to_export_fmt(i), false),
+    );
+    b.add_toggle("写入 EXIF 元数据信息", "", "save.write_exif", sv.write_exif, false, |c, v| c.save.write_exif = v);
+    b.add_toggle("保存完成后自动复制文件到剪贴板", "", "save.post_save_copy_file", sv.post_save_copy_file, false, |c, v| c.save.post_save_copy_file = v);
+    b.add_toggle("保存完成后自动复制文件路径", "", "save.post_save_copy_path", sv.post_save_copy_path, false, |c, v| c.save.post_save_copy_path = v);
+    b.add_toggle("记住上次手动保存的文件扩展名", "", "save.manual_save.remember_last_extension", sv.manual_save.remember_last_extension, false, |c, v| c.save.manual_save.remember_last_extension = v);
+    b.add_text_input(
+        "手动保存文件名模板",
+        "支持 $yyyy-MM-dd_HH-mm-ss$、$title$、$exe$ 等占位符",
+        "save.manual_save.filename_template",
+        InputId::SaveManualTemplate,
+        sv.manual_save.filename_template.clone(),
+        "SwiftPin_$yyyy-MM-dd_HH-mm-ss$.png",
+        true,
+        false,
+        296.0,
+    );
+    let preview = expand_filename_template(&sv.manual_save.filename_template, &TemplateContext::default());
+    b.add_status_banner(format!("文件名实时预览：{preview}"), StatusTone::Accent, None);
+    b.end_card();
+
+    b.begin_card("快速保存与快速录制", "免弹窗一键落盘路径模板与通知行为", None);
+    b.add_path_input(
+        "快速保存路径模板",
+        "支持 %MYDESKTOP%、%MYPICTURES%、%MYDOCUMENTS% 环境变量",
+        "save.quick_save.path_template",
+        InputId::SaveQuickPath,
+        sv.quick_save.path_template.clone(),
+        r"%MYDESKTOP%\SwiftPin_$yyyy-MM-dd_HH-mm-ss$.png",
+        FolderTarget::QuickSave,
+    );
+    b.add_segmented(
+        "快速保存重名处理",
+        "",
+        "save.quick_save.conflict_policy",
+        &["数字后缀", "覆盖原文件"],
+        usize::from(sv.quick_save.conflict_policy == NameConflictPolicy::Overwrite),
+        false,
+        |c, i| {
+            c.save.quick_save.conflict_policy = if i == 1 {
+                NameConflictPolicy::Overwrite
+            } else {
+                NameConflictPolicy::AppendNumber
+            };
+        },
+    );
+    b.add_toggle("快速保存成功后弹出系统通知", "", "save.quick_save.show_notification", sv.quick_save.show_notification, false, |c, v| c.save.quick_save.show_notification = v);
+    b.add_segmented(
+        "点击保存通知动作",
+        "",
+        "save.quick_save.notification_click_action",
+        &["定位文件", "复制文件", "复制路径"],
+        match sv.quick_save.notification_click_action {
+            SaveNotifyClickAction::RevealInExplorer => 0,
+            SaveNotifyClickAction::CopyFile => 1,
+            SaveNotifyClickAction::CopyPath => 2,
+        },
+        false,
+        |c, i| {
+            c.save.quick_save.notification_click_action = match i {
+                1 => SaveNotifyClickAction::CopyFile,
+                2 => SaveNotifyClickAction::CopyPath,
+                _ => SaveNotifyClickAction::RevealInExplorer,
+            };
+        },
+    );
+    b.add_toggle("快速录制启用固定自动保存路径", "停止录屏后免弹窗直接保存 MP4 文件", "save.quick_record.fixed_path_enabled", sv.quick_record.fixed_path_enabled, false, |c, v| c.save.quick_record.fixed_path_enabled = v);
+    b.add_path_input(
+        "快速录制 MP4 路径模板",
+        "",
+        "save.quick_record.path_template",
+        InputId::SaveQuickRecordPath,
+        sv.quick_record.path_template.clone(),
+        r"%MYDOCUMENTS%\SwiftPin_$yyyy-MM-dd_HH-mm-ss$.mp4",
+        FolderTarget::QuickRecord,
+    );
+    b.add_segmented(
+        "快速录制重名处理",
+        "",
+        "save.quick_record.conflict_policy",
+        &["数字后缀", "覆盖原文件"],
+        usize::from(sv.quick_record.conflict_policy == NameConflictPolicy::Overwrite),
+        false,
+        |c, i| {
+            c.save.quick_record.conflict_policy = if i == 1 {
+                NameConflictPolicy::Overwrite
+            } else {
+                NameConflictPolicy::AppendNumber
+            };
+        },
+    );
+    b.end_card();
+
+    b.begin_card("自动归档保存与过期清理", "按触发场景后台静默备份截图并定期清理旧文件", None);
+    b.add_toggle("启用自动保存归档", "执行指定截图动作时自动备份一份原图至目录", "save.auto_save.enabled", sv.auto_save.enabled, true, |c, v| c.save.auto_save.enabled = v);
+    b.add_path_input(
+        "自动保存路径模板",
+        "",
+        "save.auto_save.path_template",
+        InputId::SaveAutoPath,
+        sv.auto_save.path_template.clone(),
+        r"%MYDOCUMENTS%\SwiftPinAutoSave\SwiftPin_$yyyy-MM-dd_HH-mm-ss$.png",
+        FolderTarget::AutoSave,
+    );
+    b.add_segmented(
+        "自动保存重名处理",
+        "",
+        "save.auto_save.conflict_policy",
+        &["数字后缀", "覆盖原文件"],
+        usize::from(sv.auto_save.conflict_policy == NameConflictPolicy::Overwrite),
+        false,
+        |c, i| {
+            c.save.auto_save.conflict_policy = if i == 1 {
+                NameConflictPolicy::Overwrite
+            } else {
+                NameConflictPolicy::AppendNumber
+            };
+        },
+    );
+    b.add_toggle("自动清理超期历史文件", "启动时清理早于保留天数的自动保存文件", "save.auto_save.auto_clean_enabled", sv.auto_save.auto_clean_enabled, false, |c, v| c.save.auto_save.auto_clean_enabled = v);
+    b.add_slider("自动清理保留天数", "", "save.auto_save.auto_clean_days", sv.auto_save.auto_clean_days as f32, 1.0, 365.0, 1.0, " 天", |c, v| c.save.auto_save.auto_clean_days = v.round().clamp(1.0, 365.0) as u16);
+    b.add_toggle_chips(
+        "自动保存触发动作 (7 项)",
+        "勾选需要触发静默备份的截图完成事件",
+        vec![
+            ToggleChipSpec { label: "复制", checked: sv.auto_save.trigger_on_copy, config_key: "save.auto_save.trigger_on_copy", setter: |c, v| c.save.auto_save.trigger_on_copy = v },
+            ToggleChipSpec { label: "贴图", checked: sv.auto_save.trigger_on_pin, config_key: "save.auto_save.trigger_on_pin", setter: |c, v| c.save.auto_save.trigger_on_pin = v },
+            ToggleChipSpec { label: "文字识别", checked: sv.auto_save.trigger_on_ocr, config_key: "save.auto_save.trigger_on_ocr", setter: |c, v| c.save.auto_save.trigger_on_ocr = v },
+            ToggleChipSpec { label: "AI 翻译", checked: sv.auto_save.trigger_on_translate, config_key: "save.auto_save.trigger_on_translate", setter: |c, v| c.save.auto_save.trigger_on_translate = v },
+            ToggleChipSpec { label: "保存", checked: sv.auto_save.trigger_on_save, config_key: "save.auto_save.trigger_on_save", setter: |c, v| c.save.auto_save.trigger_on_save = v },
+            ToggleChipSpec { label: "长截图", checked: sv.auto_save.trigger_on_long_shot, config_key: "save.auto_save.trigger_on_long_shot", setter: |c, v| c.save.auto_save.trigger_on_long_shot = v },
+            ToggleChipSpec { label: "图像编辑", checked: sv.auto_save.trigger_on_image_edit, config_key: "save.auto_save.trigger_on_image_edit", setter: |c, v| c.save.auto_save.trigger_on_image_edit = v },
+        ],
+    );
+    b.end_card();
+}
+
+// ---------- Tab 7: 鼠标 ----------
+fn build_tab_pin_mouse(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let status = validate_pin_mouse_status(&state.config.pin_mouse);
+    let tone = if status.contains("检测到冲突") || status.contains("不支持") {
+        StatusTone::Warn
+    } else {
+        StatusTone::Ok
+    };
+
+    b.begin_card("冲突检测与格式说明", "支持中英文格式实时解析（如 滚轮、Alt+滚轮、Ctrl+左键拖动、无）", None);
+    b.add_status_banner(status, tone, None);
+    b.end_card();
+
+    let rows = pin_mouse_binding_rows(&state.config.pin_mouse);
+    let groups: [(&str, std::ops::Range<usize>); 3] = [
+        ("视图缩放与透明度 (4 项)", 0..4),
+        ("关闭、复制与缩略图 (8 项)", 4..12),
+        ("菜单、标注与拖拽交互 (6 项)", 12..18),
+    ];
+    for (title, range) in groups {
+        b.begin_card(title, "", None);
+        for idx in range {
+            if let Some(&(key, label, chord)) = rows.get(idx) {
+                b.add_text_input(
+                    label,
+                    "",
+                    key,
+                    InputId::PinMouse(idx),
+                    format_mouse_chord_zh(chord),
+                    "无",
+                    true,
+                    false,
+                    210.0,
+                );
+            }
+        }
+        b.end_card();
+    }
+}
+
+// ---------- Tab 8: 全局鼠标 ----------
+fn build_tab_global_mouse(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let gm = &state.config.global_mouse;
+    let status = validate_global_mouse_status(gm);
+    let tone = if status.contains("重复") || status.contains("必须包含") {
+        StatusTone::Warn
+    } else {
+        StatusTone::Ok
+    };
+
+    b.begin_card("全局手势状态检测", "修饰键 (Win/Ctrl/Alt/Shift) + 鼠标拖动，随时随地框选触发", Some("Pro 免费解锁"));
+    b.add_status_banner(
+        status,
+        tone,
+        Some(("清除全部手势".into(), BtnVariant::DangerSoft, SpecialAction::ClearAllGlobalMouse)),
+    );
+    b.end_card();
+
+    b.begin_card("全部 10 项全局拖拽手势", "支持左/右/中/侧键1/侧键2 拖动，例如 Win+左键拖动", None);
+    let rows = global_mouse_gesture_rows(gm);
+    for (idx, (key, label, chord)) in rows.into_iter().enumerate() {
+        b.add_text_input(
+            label,
+            "",
+            key,
+            InputId::GlobalMouse(idx),
+            format_mouse_chord_zh(chord),
+            "无",
+            true,
+            false,
+            210.0,
+        );
+    }
+    b.end_card();
+
+    b.begin_card("遮罩视觉与程序排除", "", None);
+    b.add_toggle("全局手势拖动框选时显示暗色遮罩", "增强框选边界对比度", "global_mouse.show_dim_mask", gm.show_dim_mask, false, |c, v| c.global_mouse.show_dim_mask = v);
+    b.add_text_input(
+        "忽略程序列表",
+        "支持进程名与 * 通配符，英文逗号分隔",
+        "global_mouse.ignore_apps",
+        InputId::GlobalMouseIgnoreApps,
+        gm.ignore_apps.join(", "),
+        "例如：photoshop.exe, blender.exe",
+        true,
+        false,
+        280.0,
+    );
+    b.end_card();
+}
+
+// ---------- Tab 9: 快捷键 / 动作 ----------
+fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let sc = &state.config.shortcuts;
+
+    b.begin_card("PrintScreen (PrtSc) 一键接管", "支持 Win11 自动释放系统截图工具占用并无缝接管 PrtSc", None);
+    b.add_toggle_ex(
+        "接管键盘 PrintScreen (PrtSc) 键快速截图",
+        "按 PrtSc 键立即唤起瞬贴截屏；若被系统占用自动启用低级钩子兜底",
+        "shortcuts.intercept_print_screen",
+        sc.intercept_print_screen,
+        true,
+        None,
+        true,
+        |cfg, v| {
+            cfg.shortcuts.intercept_print_screen = v;
+            if v {
+                cfg.shortcuts.ensure_default_prtsc_action();
+            }
+        },
+    );
+    let prtsc_btn_label = if state.prtsc_win_enabled {
+        "关闭 Win11 截图占用 PrtSc"
+    } else {
+        "恢复 Win11 截图占用"
+    };
+    b.add_status_banner(
+        format!("PrtSc 状态：{}", state.prtsc_status_msg),
+        if state.prtsc_win_enabled { StatusTone::Warn } else { StatusTone::Ok },
+        Some((prtsc_btn_label.into(), BtnVariant::AccentSoft, SpecialAction::ToggleWinPrtScSnipping)),
+    );
+    b.add_button_row(vec![
+        ("打开 Windows 键盘设置".into(), BtnVariant::Secondary, SpecialAction::OpenWinKeyboardSettings, 174.0),
+    ]);
+    b.end_card();
+
+    let sel_idx = state
+        .selected_action_idx
+        .min(sc.actions.len().saturating_sub(1));
+    let items: Vec<ListRowItem> = sc
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| {
+            let hk = a.hotkey.as_deref().unwrap_or("未绑定");
+            let conflict = a
+                .hotkey
+                .as_deref()
+                .and_then(|k| find_action_hotkey_conflict(&sc.actions, idx, k))
+                .is_some();
+            ListRowItem {
+                title: localize_action_display_name(a).to_string(),
+                badge: hk.to_string(),
+                is_custom: !a.builtin,
+                is_conflict: conflict,
+            }
+        })
+        .collect();
+
+    b.begin_card("全局动作列表 (内置 + 自定义 JS 脚本)", "点击任意动作可在下方录制快捷键或编辑自动化脚本", None);
+    b.add_selectable_list(ListId::ShortcutActions, items, sel_idx, 36.0);
+    b.add_button_row(vec![
+        ("新建自定义动作".into(), BtnVariant::AccentSoft, SpecialAction::AddCustomScript, 128.0),
+        ("删除自定义动作".into(), BtnVariant::Secondary, SpecialAction::DeleteCustomScript, 128.0),
+        ("清除全部热键".into(), BtnVariant::DangerSoft, SpecialAction::ClearAllActionHotkeys, 118.0),
+    ]);
+    b.end_card();
+
+    if let Some(cur) = sc.actions.get(sel_idx) {
+        let cur_hk = cur.hotkey.clone().unwrap_or_default();
+        let conflict = cur
+            .hotkey
+            .as_deref()
+            .and_then(|k| find_action_hotkey_conflict(&sc.actions, sel_idx, k));
+        let title_str = format!("动作编辑器 — {}", localize_action_display_name(cur));
+        b.begin_card(title_str, "修改热键、托盘入口及对应 pixpin.* JavaScript 执行脚本", None);
+        b.add_text_input(
+            "动作显示名称",
+            "",
+            "shortcuts.actions",
+            InputId::ActionName,
+            localize_action_display_name(cur).to_string(),
+            "输入动作名称",
+            false,
+            false,
+            240.0,
+        );
+        b.add_hotkey_recorder(
+            "全局快捷键绑定",
+            "点击右侧按钮后直接按下键盘组合键（支持 PrtSc / Win+Shift+S / F1–F12）",
+            "shortcuts.actions",
+            HotkeyRecordTarget::ActionHotkey,
+            cur_hk,
+            state.recording_hotkey == Some(HotkeyRecordTarget::ActionHotkey),
+            conflict,
+        );
+        b.add_toggle(
+            "显示在右键托盘菜单中",
+            "",
+            "shortcuts.actions",
+            cur.show_in_tray_menu,
+            false,
+            |_, _| {}, // Handled via custom toggle intercept in dispatch
+        );
+        b.add_text_input(
+            "此动作单独忽略程序",
+            "英文逗号分隔，在这些程序前台时不响应此快捷键",
+            "shortcuts.actions",
+            InputId::ActionIgnoreApps,
+            cur.ignore_apps.join(", "),
+            "例如：mstsc.exe",
+            true,
+            false,
+            240.0,
+        );
+        b.add_code_box(
+            "JavaScript 自动化脚本代码 (pixpin.* / swiftpin.*)",
+            Some(InputId::ActionScriptCode),
+            cur.script_code.clone(),
+            106.0,
+            false,
+        );
+        b.add_status_banner(
+            state.script_status_msg.clone(),
+            state.script_status_tone,
+            Some(("测试脚本".into(), BtnVariant::PrimarySolid, SpecialAction::TestSelectedScript)),
+        );
+        b.end_card();
+    }
+
+    b.begin_card("全局快捷键防冲突规则", "", None);
+    b.add_toggle(
+        "全屏游戏 (D3D 独占全屏) 时自动禁用全局快捷键",
+        "游戏期间免误触截屏，退出全屏后自动恢复",
+        "shortcuts.disable_in_fullscreen_games",
+        sc.disable_in_fullscreen_games,
+        true,
+        |c, v| c.shortcuts.disable_in_fullscreen_games = v,
+    );
+    b.add_text_input(
+        "全局忽略程序列表",
+        "英文逗号分隔，在这些程序激活时暂停全部全局热键",
+        "shortcuts.global_ignore_apps",
+        InputId::GlobalShortcutIgnoreApps,
+        sc.global_ignore_apps.join(", "),
+        "例如：vmware.exe, mstsc.exe",
+        true,
+        false,
+        280.0,
+    );
+    b.end_card();
+}
+
+// ---------- Tab 10: 内置快捷键 ----------
+fn build_tab_builtin_shortcuts(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let pages = builtin_shortcut_pages(&state.config.builtin_shortcuts);
+    let labels: Vec<&str> = pages.iter().map(|(n, _)| *n).collect();
+    let group_idx = state.builtin_subtab_idx.min(pages.len().saturating_sub(1));
+
+    b.begin_card("场景分组与小键盘设置", "覆盖 8 个软件内场景快捷键，全部支持实时按键录制", None);
+    b.add_dropdown(
+        "当前快捷键场景分组",
+        "",
+        "",
+        &labels,
+        group_idx,
+        248.0,
+        DropdownSetter::BuiltInGroup,
+    );
+    b.add_toggle(
+        "混用小键盘和主键盘",
+        "数字小键盘与主键盘数字/运算键等效触发",
+        "builtin_shortcuts.merge_numpad_with_main",
+        state.config.builtin_shortcuts.merge_numpad_with_main,
+        true,
+        |c, v| c.builtin_shortcuts.merge_numpad_with_main = v,
+    );
+    b.end_card();
+
+    if let Some((group_name, map)) = pages.get(group_idx) {
+        let mut items = Vec::with_capacity(map.len());
+        let mut sel_row = 0usize;
+        let mut cur_val = String::new();
+        let mut cur_conflict = None;
+        for (idx, (k, v)) in map.iter().enumerate() {
+            let conflict = find_builtin_shortcut_conflict(map, k, v);
+            if state.selected_builtin_key.as_deref() == Some(k.as_str()) {
+                sel_row = idx;
+                cur_val = v.clone();
+                cur_conflict = conflict.clone();
+            }
+            items.push(ListRowItem {
+                title: builtin_shortcut_label_zh(k).to_string(),
+                badge: if v.is_empty() { "未设置".into() } else { v.clone() },
+                is_custom: false,
+                is_conflict: conflict.is_some(),
+            });
+        }
+
+        b.begin_card(format!("分组键位列表 — {group_name}"), "单击任意行选中后，使用下方录制器一键改键", None);
+        b.add_selectable_list(ListId::BuiltInShortcuts, items, sel_row, 34.0);
+        b.add_hotkey_recorder(
+            "所选操作快捷键",
+            state
+                .selected_builtin_key
+                .as_deref()
+                .map(builtin_shortcut_label_zh)
+                .unwrap_or("请先点击上方列表选中一项"),
+            "builtin_shortcuts",
+            HotkeyRecordTarget::BuiltInShortcut,
+            cur_val,
+            state.recording_hotkey == Some(HotkeyRecordTarget::BuiltInShortcut),
+            cur_conflict,
+        );
+        b.add_status_banner(state.builtin_status_msg.clone(), state.builtin_status_tone, None);
+        b.end_card();
+    }
+}
+
+// ---------- Tab 11: 脚本 ----------
+fn build_tab_script_reference(_state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    b.begin_card("命令行与全局对象入口", "通过 CLI 或快捷键直接调度内置 JavaScript 引擎实现自动化", None);
+    b.add_info_text(
+        "命令行触发语法",
+        "swiftpin.exe -r \"pixpin.directScreenShotSpRect(PixConst.SpRectActiveWindow, ShotAction.QuickSave)\"\nswiftpin.exe -f \"C:\\Scripts\\workflow.js\"  |  协议链接：swiftpin://script?code=...",
+        true,
+        2,
+    );
+    b.add_button_row(vec![
+        ("复制完整 JS API 速查文档".into(), BtnVariant::AccentSoft, SpecialAction::CopyScriptReference, 198.0),
+    ]);
+    b.end_card();
+
+    b.begin_card("完整 JavaScript API 速查与实战示例", "与 PixPin API 100% 兼容，同时支持 pixpin.* 与 swiftpin.* 命名空间", None);
+    b.add_code_box("", None, script_api_reference_text().to_string(), 620.0, true);
+    b.end_card();
+}
+
+// ---------- Tab 12: 导出 / 导入与同步 ----------
+fn build_tab_export_import_sync(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let sy = &state.config.sync;
+
+    b.begin_card("便携配置迁移 (.swiftconf / .pixconf)", "仅导出非默认的可迁移项，自动剔除本机路径、代理与密钥", None);
+    b.add_toggle(
+        "高亮加粗显示已修改的非默认配置项",
+        "在设置面板中用蓝点与半粗体标记偏离出厂默认值的项目",
+        "sync.bold_non_default_items",
+        sy.bold_non_default_items,
+        false,
+        |c, v| c.sync.bold_non_default_items = v,
+    );
+    b.add_button_row(vec![
+        ("导出配置 (.swiftconf)".into(), BtnVariant::PrimarySolid, SpecialAction::ExportConf, 168.0),
+        ("导入配置 (.swiftconf)".into(), BtnVariant::Secondary, SpecialAction::ImportConf, 168.0),
+    ]);
+    b.end_card();
+
+    b.begin_card("多设备双向云端同步", "支持本地/网盘目录、WebDAV、自定义 HTTP 及 S3 兼容对象存储", Some("Pro 免费解锁"));
+    b.add_toggle(
+        "启用后台定时自动云同步",
+        "基于每项配置的时间戳自动合并多端更改",
+        "sync.auto_sync",
+        sy.auto_sync,
+        true,
+        |c, v| c.sync.auto_sync = v,
+    );
+    b.add_text_input(
+        "自动同步间隔 (分钟)",
+        "",
+        "sync.sync_interval_mins",
+        InputId::SyncIntervalMins,
+        sy.sync_interval_mins.to_string(),
+        "15",
+        true,
+        false,
+        120.0,
+    );
+    let backend_idx = match sy.backend {
+        CloudSyncBackend::Disabled => 0,
+        CloudSyncBackend::SyncFolder { .. } => 1,
+        CloudSyncBackend::WebDav { .. } => 2,
+        CloudSyncBackend::CustomHttp { .. } => 3,
+        CloudSyncBackend::S3 { .. } => 4,
+    };
+    b.add_dropdown(
+        "云同步存储后端",
+        "",
+        "sync.backend",
+        &["已禁用", "本地 / 网盘同步目录", "WebDAV", "自定义 HTTP", "S3 兼容对象存储"],
+        backend_idx,
+        216.0,
+        DropdownSetter::Config(
+            |cfg, i| {
+                cfg.sync.backend = match i {
+                    1 => CloudSyncBackend::SyncFolder { folder_path: String::new() },
+                    2 => CloudSyncBackend::WebDav {
+                        url: String::new(),
+                        username: String::new(),
+                        password: String::new(),
+                    },
+                    3 => CloudSyncBackend::CustomHttp {
+                        endpoint: String::new(),
+                        bearer_token: String::new(),
+                    },
+                    4 => CloudSyncBackend::S3 {
+                        endpoint: String::new(),
+                        bucket: String::new(),
+                        region: "us-east-1".into(),
+                        access_key: String::new(),
+                        secret_key: String::new(),
+                        object_key: "swiftpin_cloud_sync.json".into(),
+                    },
+                    _ => CloudSyncBackend::Disabled,
+                };
+            },
+            true,
+        ),
+    );
+    match &sy.backend {
+        CloudSyncBackend::Disabled => {}
+        CloudSyncBackend::SyncFolder { folder_path } => {
+            b.add_path_input(
+                "本地 / 网盘同步目录",
+                "可指向 OneDrive / iCloud / Dropbox / 坚果云同步文件夹",
+                "sync.backend",
+                InputId::SyncEndpoint,
+                folder_path.clone(),
+                r"例如：C:\Users\You\OneDrive\SwiftPinSync",
+                FolderTarget::SyncFolder,
+            );
+        }
+        CloudSyncBackend::WebDav { url, username, password } => {
+            b.add_text_input("WebDAV 服务端 URL", "", "sync.backend", InputId::SyncEndpoint, url.clone(), "https://dav.example.com/swiftpin/", true, false, 290.0);
+            b.add_text_input("WebDAV 用户名", "", "sync.backend", InputId::SyncUser, username.clone(), "username", true, false, 220.0);
+            b.add_text_input("WebDAV 密码 / 应用密码", "", "sync.backend", InputId::SyncPass, password.clone(), "••••••••", true, true, 220.0);
+        }
+        CloudSyncBackend::CustomHttp { endpoint, bearer_token } => {
+            b.add_text_input("自定义 HTTP 同步地址", "", "sync.backend", InputId::SyncEndpoint, endpoint.clone(), "https://sync.example.com/api/config", true, false, 290.0);
+            b.add_text_input("Bearer Token", "", "sync.backend", InputId::SyncPass, bearer_token.clone(), "Bearer Token", true, true, 240.0);
+        }
+        CloudSyncBackend::S3 { endpoint, bucket, region, access_key, secret_key, .. } => {
+            b.add_text_input("S3 Endpoint 地址", "", "sync.backend", InputId::SyncEndpoint, endpoint.clone(), "https://s3.amazonaws.com", true, false, 290.0);
+            b.add_text_input("存储桶名称 (Bucket)", "", "sync.backend", InputId::SyncBucket, bucket.clone(), "swiftpin-sync", true, false, 220.0);
+            b.add_text_input("区域 (Region)", "", "sync.backend", InputId::SyncRegion, region.clone(), "us-east-1", true, false, 180.0);
+            b.add_text_input("Access Key", "", "sync.backend", InputId::SyncUser, access_key.clone(), "AKIA...", true, false, 240.0);
+            b.add_text_input("Secret Key", "", "sync.backend", InputId::SyncPass, secret_key.clone(), "••••••••", true, true, 240.0);
+        }
+    }
+    b.add_status_banner(
+        state.sync_status_msg.clone(),
+        state.sync_status_tone,
+        Some(("立即同步".into(), BtnVariant::PrimarySolid, SpecialAction::SyncNow)),
+    );
+    b.end_card();
+}
+
+// ---------- Tab 13: 性能与关于 ----------
+fn build_tab_performance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let pf = &state.config.performance;
+    let mod_count = modified_config_keys(&state.config).len();
+
+    b.begin_card("实时进程资源遥测", "关闭本设置窗口后，全部 Direct2D / GPU 资源自动清零释放", None);
+    b.add_kpi_grid(vec![
+        KpiTileSpec {
+            label: "工作集内存 (Working Set)",
+            value: format!("{:.2}", state.mem_ws_kb as f64 / 1024.0),
+            unit: "MB",
+            accent_tone: StatusTone::Ok,
+        },
+        KpiTileSpec {
+            label: "私有提交内存 (Private)",
+            value: format!("{:.2}", state.mem_priv_kb as f64 / 1024.0),
+            unit: "MB",
+            accent_tone: StatusTone::Accent,
+        },
+        KpiTileSpec {
+            label: "已自定义非默认项",
+            value: format!("{mod_count}"),
+            unit: "项",
+            accent_tone: StatusTone::Neutral,
+        },
+    ]);
+    b.add_button_row(vec![
+        ("检测本机硬件 H.264 编码器".into(), BtnVariant::AccentSoft, SpecialAction::ProbeHwEncoders, 204.0),
+        ("刷新实时内存占用".into(), BtnVariant::Secondary, SpecialAction::RefreshMemoryTelemetry, 148.0),
+    ]);
+    if let Some(ref encs) = state.hw_encoders {
+        let msg = if encs.is_empty() {
+            "未检测到专用硬件编码器，录屏将自动采用 Windows Media Foundation 高效软编。".into()
+        } else {
+            format!("已检测到硬件 H.264 编码器：{}", encs.join("  ·  "))
+        };
+        b.add_status_banner(msg, if encs.is_empty() { StatusTone::Neutral } else { StatusTone::Ok }, None);
+    }
+    b.end_card();
+
+    b.begin_card("内存驻留策略", "在极致省内存 (< 5 MB) 与毫秒级热唤醒之间自由平衡", None);
+    let (prof_idx, ttl_val) = match pf.residency {
+        ResidencyProfile::UltraLowMemory { idle_ttl_secs } => (0, idle_ttl_secs),
+        ResidencyProfile::HotStandby => (1, 60),
+    };
+    b.add_choice_cards(
+        "运行驻留档位",
+        "",
+        "performance.residency",
+        vec![
+            ChoiceCardSpec {
+                title: "超低内存模式",
+                subtitle: "空闲自动释放 GPU 上下文，托盘常驻 < 5 MB",
+                badge: Some("推荐"),
+                swatch: Some((GlassColor::rgb(0x30, 0xD1, 0x58), GlassColor::rgb(0x16, 0x65, 0x34))),
+            },
+            ChoiceCardSpec {
+                title: "极速热待命模式",
+                subtitle: "常驻 ~25 MB GPU 管线，保证 < 8 ms 瞬时唤起",
+                badge: None,
+                swatch: Some((GlassColor::rgb(0x38, 0x98, 0xFF), GlassColor::rgb(0x1D, 0x4E, 0xD8))),
+            },
+        ],
+        prof_idx,
+        ChoiceAction::ResidencyProfile,
+    );
+    if matches!(pf.residency, ResidencyProfile::UltraLowMemory { .. }) {
+        b.add_slider(
+            "空闲自动回收延迟",
+            "结束截图且无贴图后等待多久释放 GPU 资源 (5–300 秒)",
+            "performance.residency",
+            ttl_val.min(300) as f32,
+            5.0,
+            300.0,
+            5.0,
+            " 秒",
+            |cfg, v| {
+                cfg.performance.residency = ResidencyProfile::UltraLowMemory {
+                    idle_ttl_secs: v.round().clamp(5.0, 3600.0) as u32,
+                };
+            },
+        );
+    }
+    b.add_toggle(
+        "截图历史磁盘按需缓存",
+        "将历史截图持久化至磁盘而非驻留内存，显著压低内存峰值",
+        "performance.disk_backed_history",
+        pf.disk_backed_history,
+        true,
+        |c, v| c.performance.disk_backed_history = v,
+    );
+    b.add_toggle(
+        "空闲时自动整理工作集 (EmptyWorkingSet)",
+        "在进入休眠托盘时主动归还闲置物理内存页给系统",
+        "performance.trim_working_set_on_idle",
+        pf.trim_working_set_on_idle,
+        false,
+        |c, v| c.performance.trim_working_set_on_idle = v,
+    );
+    b.end_card();
+
+    b.begin_card("关于 SwiftPin 瞬贴", "原生 Rust + Win32 / Direct2D 1.1 / DirectWrite / DXGI", Some("v0.1.0"));
+    b.add_info_text(
+        "软件定位与永久免费承诺",
+        "SwiftPin 瞬贴是一款面向 Windows 11 的超低内存 (< 5 MB)、毫秒级唤醒原生截图、贴图、标注、OCR 与录屏效率套件。\n永久免费、零广告、零水印，全部 16 项 Pro 级高级特性（AI 翻译、表格/公式/文档识别、智能隐私马赛克、全局鼠标手势、双向云同步与录屏剪辑）完整开放。",
+        false,
+        3,
+    );
+    b.end_card();
+}
+
+// ============================================================================
+// 4. Direct2D 1.1 + DirectWrite Liquid Glass Renderer & Vector Icon Artist
+// ============================================================================
+
+struct FontSet {
+    hero_title: IDWriteTextFormat,
+    card_title: IDWriteTextFormat,
+    row_title: IDWriteTextFormat,
+    row_title_bold: IDWriteTextFormat,
+    brand_title: IDWriteTextFormat,
+    nav_regular: IDWriteTextFormat,
+    nav_active: IDWriteTextFormat,
+    body: IDWriteTextFormat,
+    body_med: IDWriteTextFormat,
+    body_center: IDWriteTextFormat,
+    desc: IDWriteTextFormat,
+    small_med: IDWriteTextFormat,
+    small_center: IDWriteTextFormat,
+    pill: IDWriteTextFormat,
+    mono: IDWriteTextFormat,
+    mono_med: IDWriteTextFormat,
+    mono_center: IDWriteTextFormat,
+    kpi_num: IDWriteTextFormat,
+    tabular_typo: Option<IDWriteTypography>,
+}
+
+impl FontSet {
+    fn create(dwrite: &IDWriteFactory, ui_font_pref: &str) -> Result<Self, SettingsUiError> {
+        let ui_fam = resolve_dwrite_ui_font(ui_font_pref);
+        let mono_fam = "Cascadia Mono";
+        let mk = |fam: &str,
+                  size: f32,
+                  weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+                  align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+                  para: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
+                  wrap: bool|
+         -> Result<IDWriteTextFormat, SettingsUiError> {
+            let fam_w = to_wide(fam);
+            let loc_w = to_wide("zh-CN");
+            // SAFETY: Valid DirectWrite factory & null-terminated UTF-16 font/locale names.
+            unsafe {
+                let fmt = dwrite
+                    .CreateTextFormat(
+                        PCWSTR(fam_w.as_ptr()),
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        PCWSTR(loc_w.as_ptr()),
+                    )
+                    .map_err(|e| SettingsUiError::Window(format!("CreateTextFormat 失败: {e}")))?;
+                let _ = fmt.SetTextAlignment(align);
+                let _ = fmt.SetParagraphAlignment(para);
+                if wrap {
+                    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                } else {
+                    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                        let trim = DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            delimiter: 0,
+                            delimiterCount: 0,
+                        };
+                        let _ = fmt.SetTrimming(&trim, Some(&ellipsis));
+                    }
+                }
+                Ok(fmt)
+            }
+        };
+
+        let tabular_typo = unsafe {
+            dwrite.CreateTypography().ok().inspect(|t| {
+                let _ = t.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                });
+            })
+        };
+
+        Ok(Self {
+            hero_title: mk(ui_fam, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
+            card_title: mk(ui_fam, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            row_title: mk(ui_fam, 13.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            row_title_bold: mk(ui_fam, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            brand_title: mk(ui_fam, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            nav_regular: mk(ui_fam, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            nav_active: mk(ui_fam, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            body: mk(ui_fam, 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?,
+            body_med: mk(ui_fam, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            body_center: mk(ui_fam, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            desc: mk(ui_fam, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            small_med: mk(ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            small_center: mk(ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            pill: mk(ui_fam, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            mono: mk(mono_fam, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?,
+            mono_med: mk(mono_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            mono_center: mk(mono_fam, 11.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            kpi_num: mk(ui_fam, 24.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            tabular_typo,
+        })
+    }
+}
+
+#[inline]
+fn snap(coord: f32, scale: f32) -> f32 {
+    ((coord * scale).floor() + 0.5) / scale
+}
+
+unsafe fn solid_brush(rt: &ID2D1RenderTarget, c: GlassColor) -> Option<ID2D1SolidColorBrush> {
+    unsafe { rt.CreateSolidColorBrush(&c.to_d2d(), None).ok() }
+}
+
+unsafe fn linear_brush(
+    rt: &ID2D1RenderTarget,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stops: &[(f32, GlassColor)],
+) -> Option<ID2D1LinearGradientBrush> {
+    let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+        .iter()
+        .map(|&(pos, col)| D2D1_GRADIENT_STOP {
+            position: pos,
+            color: col.to_d2d(),
+        })
+        .collect();
+    unsafe {
+        let coll = rt
+            .CreateGradientStopCollection(&d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .ok()?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: d2d_pt!(x0, y0),
+            endPoint: d2d_pt!(x1, y1),
+        };
+        rt.CreateLinearGradientBrush(&props, None, &coll).ok()
+    }
+}
+
+unsafe fn radial_glow_brush(
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    color: GlassColor,
+) -> Option<ID2D1RadialGradientBrush> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: color.to_d2d(),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.52,
+            color: color.with_alpha(color.a * 0.36).to_d2d(),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: color.with_alpha(0.0).to_d2d(),
+        },
+    ];
+    unsafe {
+        let coll = rt
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .ok()?;
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: d2d_pt!(cx, cy),
+            gradientOriginOffset: d2d_pt!(0.0, 0.0),
+            radiusX: rx.max(1.0),
+            radiusY: ry.max(1.0),
+        };
+        rt.CreateRadialGradientBrush(&props, None, &coll).ok()
+    }
+}
+
+unsafe fn draw_text_str(
+    rt: &ID2D1RenderTarget,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    rect: Rect,
+    brush: &ID2D1SolidColorBrush,
+) {
+    if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+        return;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let d2d_r = rect.to_d2d();
+    unsafe {
+        rt.DrawText(
+            &wide,
+            fmt,
+            &d2d_r,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+}
+
+unsafe fn draw_tabular_text(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    fonts: &FontSet,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    rect: Rect,
+    brush: &ID2D1SolidColorBrush,
+) {
+    if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+        return;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        if let Ok(layout) = dwrite.CreateTextLayout(&wide, fmt, rect.w, rect.h) {
+            if let Some(ref typo) = fonts.tabular_typo {
+                let _ = layout.SetTypography(
+                    typo,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: wide.len() as u32,
+                    },
+                );
+            }
+            rt.DrawTextLayout(
+                d2d_pt!(rect.x, rect.y),
+                &layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        } else {
+            draw_text_str(rt, text, fmt, rect, brush);
+        }
+    }
+}
+
+/// Draw crisp 1px top inner specular highlight rim (WinDeck's signature Liquid Glass detail).
+unsafe fn draw_glass_specular_top(
+    rt: &ID2D1RenderTarget,
+    rect: Rect,
+    rx: f32,
+    color: GlassColor,
+    scale: f32,
+) {
+    if rect.w <= rx * 2.0 + 2.0 {
+        return;
+    }
+    unsafe {
+        if let Some(b) = solid_brush(rt, color) {
+            let y = snap(rect.y + 0.75, scale);
+            rt.DrawLine(
+                d2d_pt!(rect.x + rx.min(rect.w * 0.4), y),
+                d2d_pt!(rect.right() - rx.min(rect.w * 0.4), y),
+                &b,
+                1.0 / scale.max(1.0) * scale.min(1.2),
+                None,
+            );
+        }
+    }
+}
+
+/// Soft 2-layer downward glass shadow beneath elevated cards, active pills, and popovers.
+unsafe fn draw_soft_shadow(
+    rt: &ID2D1RenderTarget,
+    rect: Rect,
+    rx: f32,
+    dy: f32,
+    spread: f32,
+    color: GlassColor,
+) {
+    unsafe {
+        let outer = Rect::new(
+            rect.x - spread,
+            rect.y + dy - spread * 0.3,
+            rect.w + spread * 2.0,
+            rect.h + spread * 1.4,
+        );
+        if let Some(b1) = solid_brush(rt, color.with_alpha(color.a * 0.36)) {
+            rt.FillRoundedRectangle(&outer.to_rounded(rx + spread), &b1);
+        }
+        let inner = Rect::new(
+            rect.x - spread * 0.35,
+            rect.y + dy * 0.65,
+            rect.w + spread * 0.7,
+            rect.h + spread * 0.5,
+        );
+        if let Some(b2) = solid_brush(rt, color.with_alpha(color.a * 0.55)) {
+            rt.FillRoundedRectangle(&inner.to_rounded(rx + spread * 0.35), &b2);
+        }
+    }
+}
+
+/// Create a round-cap / round-join stroke style for crisp hand-drawn Direct2D vector icons.
+unsafe fn create_round_stroke(factory: &ID2D1Factory1) -> Option<ID2D1StrokeStyle> {
+    let props = D2D1_STROKE_STYLE_PROPERTIES1 {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        dashCap: D2D1_CAP_STYLE_ROUND,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        miterLimit: 2.0,
+        transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+        ..Default::default()
+    };
+    unsafe {
+        factory
+            .CreateStrokeStyle(&props, None)
+            .ok()
+            .and_then(|s| s.cast::<ID2D1StrokeStyle>().ok())
+    }
+}
+
+/// Paint macOS System Settings vertical-gradient squircle (`wd-mac-badge`) + white vector icon!
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_mac_icon_badge(
+    rt: &ID2D1RenderTarget,
+    factory: &ID2D1Factory1,
+    stroke_style: Option<&ID2D1StrokeStyle>,
+    rect: Rect,
+    rx: f32,
+    grad_top: GlassColor,
+    grad_bot: GlassColor,
+    icon: TabIconKind,
+    scale: f32,
+) {
+    unsafe {
+        // Subtle downward drop shadow
+        draw_soft_shadow(rt, rect, rx, 1.5, 1.5, GlassColor::rgba(0, 0, 0, 0.24));
+        // Vertical gradient squircle fill
+        if let Some(gb) = linear_brush(
+            rt,
+            rect.x,
+            rect.y,
+            rect.x,
+            rect.bottom(),
+            &[(0.0, grad_top), (1.0, grad_bot)],
+        ) {
+            rt.FillRoundedRectangle(&rect.to_rounded(rx), &gb);
+        }
+        // Subtle inner rim + top specular shine
+        if let Some(rim) = solid_brush(rt, GlassColor::rgba(255, 255, 255, 0.20)) {
+            rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), &rim, 0.85, None);
+        }
+        draw_glass_specular_top(rt, rect, rx * 0.7, GlassColor::rgba(255, 255, 255, 0.42), scale);
+        // Centered monochrome white vector glyph
+        let pad = rect.w * 0.22;
+        let glyph_rect = rect.inset(pad, pad);
+        if let Some(white) = solid_brush(rt, GlassColor::rgba(255, 255, 255, 0.96)) {
+            let sw = (rect.w * 0.068).clamp(1.3, 2.2);
+            draw_tab_vector_icon(rt, factory, stroke_style, glyph_rect, icon, &white, sw);
+        }
+    }
+}
+
+/// Hand-drawn monochrome vector icons for all 13 Settings tabs (normalized to `r` 0..1 box).
+unsafe fn draw_tab_vector_icon(
+    rt: &ID2D1RenderTarget,
+    factory: &ID2D1Factory1,
+    st: Option<&ID2D1StrokeStyle>,
+    r: Rect,
+    icon: TabIconKind,
+    brush: &ID2D1SolidColorBrush,
+    sw: f32,
+) {
+    let p = |ux: f32, uy: f32| d2d_pt!(r.x + r.w * ux, r.y + r.h * uy);
+    let draw_path = |pts: &[(f32, f32)], closed: bool| unsafe {
+        if pts.len() < 2 {
+            return;
+        }
+        if let Ok(geom) = factory.CreatePathGeometry() {
+            if let Ok(sink) = geom.Open() {
+                sink.BeginFigure(p(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+                for &(x, y) in &pts[1..] {
+                    sink.AddLine(p(x, y));
+                }
+                sink.EndFigure(if closed {
+                    windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_CLOSED
+                } else {
+                    D2D1_FIGURE_END_OPEN
+                });
+                let _ = sink.Close();
+                rt.DrawGeometry(&geom, brush, sw, st);
+            }
+        }
+    };
+
+    unsafe {
+        match icon {
+            TabIconKind::System => {
+                // Crisp 3-row precision slider bars icon
+                rt.DrawLine(p(0.08, 0.24), p(0.92, 0.24), brush, sw, st);
+                rt.DrawLine(p(0.08, 0.50), p(0.92, 0.50), brush, sw, st);
+                rt.DrawLine(p(0.08, 0.76), p(0.92, 0.76), brush, sw, st);
+                let kr = r.w * 0.115;
+                for (cx, cy) in [(0.34, 0.24), (0.68, 0.50), (0.42, 0.76)] {
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: p(cx, cy), radiusX: kr, radiusY: kr }, brush);
+                }
+            }
+            TabIconKind::Appearance => {
+                // Layered glass sparkle / palette icon
+                let c = D2D1_ELLIPSE { point: p(0.50, 0.50), radiusX: r.w * 0.42, radiusY: r.h * 0.42 };
+                rt.DrawEllipse(&c, brush, sw, st);
+                let dr = r.w * 0.085;
+                for (cx, cy) in [(0.36, 0.36), (0.64, 0.36), (0.34, 0.62), (0.62, 0.64)] {
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: p(cx, cy), radiusX: dr, radiusY: dr }, brush);
+                }
+            }
+            TabIconKind::Screenshot => {
+                // Viewfinder corners + center focus dot
+                draw_path(&[(0.08, 0.34), (0.08, 0.10), (0.34, 0.10)], false);
+                draw_path(&[(0.66, 0.10), (0.92, 0.10), (0.92, 0.34)], false);
+                draw_path(&[(0.92, 0.66), (0.92, 0.90), (0.66, 0.90)], false);
+                draw_path(&[(0.34, 0.90), (0.08, 0.90), (0.08, 0.66)], false);
+                let cr = r.w * 0.14;
+                rt.DrawEllipse(&D2D1_ELLIPSE { point: p(0.50, 0.50), radiusX: cr, radiusY: cr }, brush, sw, st);
+            }
+            TabIconKind::Pin => {
+                // Sleek diagonal pushpin
+                draw_path(&[(0.48, 0.12), (0.88, 0.52), (0.68, 0.62), (0.38, 0.32)], true);
+                rt.DrawLine(p(0.46, 0.54), p(0.14, 0.86), brush, sw * 1.1, st);
+                rt.DrawLine(p(0.28, 0.46), p(0.54, 0.72), brush, sw, st);
+            }
+            TabIconKind::Annotation => {
+                // Diagonal pen nib + stroke line
+                draw_path(&[(0.16, 0.84), (0.24, 0.58), (0.70, 0.12), (0.88, 0.30), (0.42, 0.76)], true);
+                rt.DrawLine(p(0.58, 0.24), p(0.76, 0.42), brush, sw, st);
+            }
+            TabIconKind::Save => {
+                // Minimalist download/save tray
+                rt.DrawLine(p(0.50, 0.12), p(0.50, 0.64), brush, sw, st);
+                draw_path(&[(0.30, 0.46), (0.50, 0.66), (0.70, 0.46)], false);
+                draw_path(&[(0.12, 0.64), (0.12, 0.86), (0.88, 0.86), (0.88, 0.64)], false);
+            }
+            TabIconKind::PinMouse => {
+                // Rounded mouse silhouette + wheel line
+                let m = Rect::new(r.x + r.w * 0.22, r.y + r.h * 0.08, r.w * 0.56, r.h * 0.84);
+                rt.DrawRoundedRectangle(&m.to_rounded(m.w * 0.5), brush, sw, st);
+                rt.DrawLine(p(0.50, 0.24), p(0.50, 0.42), brush, sw * 1.1, st);
+            }
+            TabIconKind::GlobalMouse => {
+                // Pointer arrow + gesture arc
+                draw_path(&[(0.18, 0.14), (0.18, 0.76), (0.36, 0.58), (0.52, 0.84), (0.64, 0.76), (0.48, 0.52), (0.72, 0.52)], true);
+                draw_path(&[(0.64, 0.16), (0.86, 0.22), (0.86, 0.40)], false);
+            }
+            TabIconKind::ShortcutsActions => {
+                // Lightning bolt / command shortcut
+                draw_path(&[(0.58, 0.08), (0.20, 0.54), (0.48, 0.54), (0.40, 0.92), (0.80, 0.44), (0.52, 0.44)], true);
+            }
+            TabIconKind::BuiltInShortcuts => {
+                // Keyboard capsule + keys
+                let kb = Rect::new(r.x + r.w * 0.06, r.y + r.h * 0.20, r.w * 0.88, r.h * 0.60);
+                rt.DrawRoundedRectangle(&kb.to_rounded(r.w * 0.14), brush, sw, st);
+                for kx in [0.24, 0.42, 0.60, 0.76] {
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: p(kx, 0.42), radiusX: r.w * 0.045, radiusY: r.w * 0.045 }, brush);
+                }
+                rt.DrawLine(p(0.28, 0.64), p(0.72, 0.64), brush, sw, st);
+            }
+            TabIconKind::ScriptReference => {
+                // Code chevrons < / >
+                draw_path(&[(0.34, 0.26), (0.10, 0.50), (0.34, 0.74)], false);
+                draw_path(&[(0.66, 0.26), (0.90, 0.50), (0.66, 0.74)], false);
+                rt.DrawLine(p(0.56, 0.20), p(0.44, 0.80), brush, sw, st);
+            }
+            TabIconKind::ExportImportSync => {
+                // Bidirectional sync arrows
+                draw_path(&[(0.16, 0.38), (0.84, 0.38)], false);
+                draw_path(&[(0.66, 0.20), (0.84, 0.38), (0.66, 0.56)], false);
+                draw_path(&[(0.84, 0.66), (0.16, 0.66)], false);
+                draw_path(&[(0.34, 0.48), (0.16, 0.66), (0.34, 0.84)], false);
+            }
+            TabIconKind::Performance => {
+                // Speedometer / gauge
+                let c = D2D1_ELLIPSE { point: p(0.50, 0.56), radiusX: r.w * 0.40, radiusY: r.h * 0.40 };
+                rt.DrawEllipse(&c, brush, sw, st);
+                rt.DrawLine(p(0.50, 0.56), p(0.72, 0.34), brush, sw * 1.1, st);
+                rt.FillEllipse(&D2D1_ELLIPSE { point: p(0.50, 0.56), radiusX: r.w * 0.08, radiusY: r.w * 0.08 }, brush);
+            }
+        }
+    }
+}
+
+/// Draw crisp geometric SwiftPin brand emblem inside the 26×26 light-gradient logo badge.
+unsafe fn draw_brand_badge(
+    rt: &ID2D1RenderTarget,
+    factory: &ID2D1Factory1,
+    st: Option<&ID2D1StrokeStyle>,
+    rect: Rect,
+    theme: &GlassTheme,
+    scale: f32,
+) {
+    unsafe {
+        draw_soft_shadow(rt, rect, 8.0, 2.0, 2.0, GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.32 } else { 0.10 }));
+        if let Some(gb) = linear_brush(
+            rt,
+            rect.x,
+            rect.y,
+            rect.x,
+            rect.bottom(),
+            &[(0.0, theme.logo_top), (1.0, theme.logo_bot)],
+        ) {
+            rt.FillRoundedRectangle(&rect.to_rounded(8.0), &gb);
+        }
+        if let Some(ring) = solid_brush(rt, theme.logo_ring) {
+            rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded(7.5), &ring, 1.0, None);
+        }
+        draw_glass_specular_top(rt, rect, 6.0, GlassColor::rgba(255, 255, 255, 0.85), scale);
+
+        // Dark geometric SwiftPin pushpin/bolt mark
+        let inner = rect.inset(5.0, 5.0);
+        if let Some(ink) = solid_brush(rt, theme.logo_ink) {
+            draw_tab_vector_icon(rt, factory, st, inner, TabIconKind::Pin, &ink, 1.8);
+        }
+    }
+}
+
+/// Draw a small checkmark vector inside choice cards, dropdown menus, or toggle chips.
+unsafe fn draw_checkmark(
+    rt: &ID2D1RenderTarget,
+    st: Option<&ID2D1StrokeStyle>,
+    r: Rect,
+    brush: &ID2D1SolidColorBrush,
+    sw: f32,
+) {
+    unsafe {
+        let p0 = d2d_pt!(r.x + r.w * 0.18, r.y + r.h * 0.52);
+        let p1 = d2d_pt!(r.x + r.w * 0.42, r.y + r.h * 0.76);
+        let p2 = d2d_pt!(r.x + r.w * 0.84, r.y + r.h * 0.26);
+        rt.DrawLine(p0, p1, brush, sw, st);
+        rt.DrawLine(p1, p2, brush, sw, st);
+    }
+}
+
+/// Draw a small downward chevron inside dropdown selector pills.
+unsafe fn draw_chevron_down(
+    rt: &ID2D1RenderTarget,
+    st: Option<&ID2D1StrokeStyle>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let half = size * 0.44;
+    let dy = size * 0.24;
+    unsafe {
+        rt.DrawLine(d2d_pt!(cx - half, cy - dy), d2d_pt!(cx, cy + dy), brush, 1.45, st);
+        rt.DrawLine(d2d_pt!(cx, cy + dy), d2d_pt!(cx + half, cy - dy), brush, 1.45, st);
+    }
+}
+
+/// Draw a small search magnifying glass icon.
+unsafe fn draw_search_icon(
+    rt: &ID2D1RenderTarget,
+    st: Option<&ID2D1StrokeStyle>,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: d2d_pt!(cx - 1.2, cy - 1.2),
+                radiusX: 4.3,
+                radiusY: 4.3,
+            },
+            brush,
+            1.35,
+            st,
+        );
+        rt.DrawLine(d2d_pt!(cx + 2.0, cy + 2.0), d2d_pt!(cx + 5.2, cy + 5.2), brush, 1.45, st);
+    }
+}
+
+/// Paint one of the 5 canonical WinDeck button styles.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_button(
+    rt: &ID2D1RenderTarget,
+    fonts: &FontSet,
+    theme: &GlassTheme,
+    rect: Rect,
+    label: &str,
+    variant: BtnVariant,
+    hovered: bool,
+    pressed: bool,
+    pill: bool,
+    scale: f32,
+) {
+    let r = if pressed { rect.inset(0.6, 0.5) } else { rect };
+    let rx = if pill { r.h * 0.5 } else { 8.0 };
+    unsafe {
+        match variant {
+            BtnVariant::PrimaryGlass => {
+                // Soft blue glow shadow beneath primary CTA
+                draw_soft_shadow(rt, r, rx, 3.0, 2.5, theme.accent_glow);
+                let top = if hovered { theme.btn_pri_top.lerp(GlassColor::rgb(255, 255, 255), 0.10) } else { theme.btn_pri_top };
+                let bot = if hovered { theme.btn_pri_bot.lerp(GlassColor::rgb(255, 255, 255), 0.08) } else { theme.btn_pri_bot };
+                if let Some(gb) = linear_brush(rt, r.x, r.y, r.x, r.bottom(), &[(0.0, top), (1.0, bot)]) {
+                    rt.FillRoundedRectangle(&r.to_rounded(rx), &gb);
+                }
+                draw_glass_specular_top(rt, r, rx.min(10.0), GlassColor::rgba(255, 255, 255, 0.36), scale);
+                if let Some(fg) = solid_brush(rt, GlassColor::rgb(255, 255, 255)) {
+                    draw_text_str(rt, label, &fonts.body_center, r, &fg);
+                }
+            }
+            BtnVariant::PrimarySolid => {
+                let col = if hovered { theme.accent.with_alpha(0.88) } else { theme.accent };
+                if let Some(bg) = solid_brush(rt, col) {
+                    rt.FillRoundedRectangle(&r.to_rounded(rx), &bg);
+                }
+                draw_glass_specular_top(rt, r, rx.min(8.0), GlassColor::rgba(255, 255, 255, 0.28), scale);
+                if let Some(fg) = solid_brush(rt, GlassColor::rgb(255, 255, 255)) {
+                    draw_text_str(rt, label, &fonts.small_center, r, &fg);
+                }
+            }
+            BtnVariant::Secondary => {
+                let bg_col = if hovered { theme.card_bg } else { theme.panel_alt };
+                let bd_col = if hovered { theme.card_border_strong } else { theme.card_border };
+                if let Some(bg) = solid_brush(rt, bg_col) {
+                    rt.FillRoundedRectangle(&r.to_rounded(rx), &bg);
+                }
+                if let Some(bd) = solid_brush(rt, bd_col) {
+                    rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), &bd, 1.0, None);
+                }
+                let fg_col = if hovered { theme.text_ink } else { theme.text_muted };
+                if let Some(fg) = solid_brush(rt, fg_col) {
+                    draw_text_str(rt, label, &fonts.small_center, r, &fg);
+                }
+            }
+            BtnVariant::AccentSoft => {
+                let bg_col = if hovered { theme.accent_soft.with_alpha((theme.accent_soft.a * 1.45).min(0.42)) } else { theme.accent_soft };
+                if let Some(bg) = solid_brush(rt, bg_col) {
+                    rt.FillRoundedRectangle(&r.to_rounded(rx), &bg);
+                }
+                if let Some(bd) = solid_brush(rt, theme.accent.with_alpha(0.40)) {
+                    rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), &bd, 1.0, None);
+                }
+                if let Some(fg) = solid_brush(rt, theme.accent) {
+                    draw_text_str(rt, label, &fonts.small_center, r, &fg);
+                }
+            }
+            BtnVariant::DangerSoft => {
+                let bg_col = theme.status_danger.with_alpha(if hovered { 0.22 } else { 0.13 });
+                if let Some(bg) = solid_brush(rt, bg_col) {
+                    rt.FillRoundedRectangle(&r.to_rounded(rx), &bg);
+                }
+                if let Some(bd) = solid_brush(rt, theme.status_danger.with_alpha(0.38)) {
+                    rt.DrawRoundedRectangle(&r.inset(0.5, 0.5).to_rounded((rx - 0.5).max(1.0)), &bd, 1.0, None);
+                }
+                if let Some(fg) = solid_brush(rt, theme.status_danger) {
+                    draw_text_str(rt, label, &fonts.small_center, r, &fg);
+                }
+            }
+        }
+    }
+}
+
+/// Paint an Apple/macOS `<kbd>` keycap chip or split hotkey chord (e.g. `[Ctrl] + [Shift] + [R]`).
+unsafe fn draw_kbd_chord(
+    rt: &ID2D1RenderTarget,
+    fonts: &FontSet,
+    theme: &GlassTheme,
+    area: Rect,
+    chord_text: &str,
+    right_align: bool,
+    highlight_conflict: bool,
+    scale: f32,
+) {
+    let trimmed = chord_text.trim();
+    let is_empty = trimmed.is_empty() || trimmed == "未绑定" || trimmed == "未设置";
+    let tokens: Vec<&str> = if is_empty {
+        vec!["未设置"]
+    } else if trimmed == "+" {
+        vec!["+"]
+    } else {
+        trimmed.split('+').filter(|s| !s.is_empty()).collect()
+    };
+
+    let cap_h = 22.0f32.min(area.h);
+    let cap_y = area.y + (area.h - cap_h) * 0.5;
+    let widths: Vec<f32> = tokens
+        .iter()
+        .map(|t| {
+            let u: f32 = t.chars().map(|c| if c.is_ascii() { 6.8 } else { 11.2 }).sum();
+            (u + 14.0).max(24.0)
+        })
+        .collect();
+    let total_w: f32 = widths.iter().sum::<f32>() + (tokens.len().saturating_sub(1) as f32) * 11.0;
+
+    let mut cx = if right_align {
+        (area.right() - total_w).max(area.x)
+    } else {
+        area.x
+    };
+
+    let bg_col = if highlight_conflict {
+        theme.status_danger.with_alpha(0.16)
+    } else if is_empty {
+        theme.panel_alt
+    } else {
+        theme.kbd_bg
+    };
+    let bd_col = if highlight_conflict {
+        theme.status_danger.with_alpha(0.65)
+    } else {
+        theme.kbd_border
+    };
+    let fg_col = if highlight_conflict {
+        theme.status_danger
+    } else if is_empty {
+        theme.text_subtle
+    } else {
+        theme.text_ink
+    };
+
+    unsafe {
+        let Some(bg_b) = solid_brush(rt, bg_col) else { return };
+        let Some(bd_b) = solid_brush(rt, bd_col) else { return };
+        let Some(fg_b) = solid_brush(rt, fg_col) else { return };
+        let Some(plus_b) = solid_brush(rt, theme.text_subtle) else { return };
+
+        for (i, (tok, w)) in tokens.iter().zip(widths.iter()).enumerate() {
+            let cap = Rect::new(cx, cap_y, *w, cap_h);
+            if !is_empty {
+                // Crisp keycap bottom rim depth
+                let shadow_r = Rect::new(cap.x, cap.y + 1.2, cap.w, cap.h);
+                if let Some(sb) = solid_brush(rt, theme.kbd_shadow) {
+                    rt.FillRoundedRectangle(&shadow_r.to_rounded(5.5), &sb);
+                }
+            }
+            rt.FillRoundedRectangle(&cap.to_rounded(5.5), &bg_b);
+            rt.DrawRoundedRectangle(&cap.inset(0.5, 0.5).to_rounded(5.0), &bd_b, 0.9, None);
+            if !is_empty {
+                draw_glass_specular_top(rt, cap, 4.0, GlassColor::rgba(255, 255, 255, if theme.is_dark { 0.16 } else { 0.80 }), scale);
+            }
+            draw_text_str(rt, tok, &fonts.mono_center, cap, &fg_b);
+            cx += *w;
+            if i + 1 < tokens.len() {
+                let plus_r = Rect::new(cx, cap_y, 11.0, cap_h);
+                draw_text_str(rt, "+", &fonts.mono_center, plus_r, &plus_b);
+                cx += 11.0;
+            }
+        }
+    }
+}
+
+/// Master Direct2D 1.1 + DirectWrite paint function — shared 1:1 between live Win32 window & PNG preview!
+#[allow(clippy::too_many_arguments)]
+fn paint_settings_frame(
+    rt: &ID2D1RenderTarget,
+    factory: &ID2D1Factory1,
+    dwrite: &IDWriteFactory,
+    fonts: &FontSet,
+    state: &SettingsUiState,
+    layout: &PageLayout,
+    scale: f32,
+    use_acrylic_transparent: bool,
+) -> Result<(), SettingsUiError> {
+    let theme = state.theme();
+    let dirty_keys = modified_config_keys(&state.config);
+
+    // SAFETY: Standard Direct2D 1.1 render pass within valid BeginDraw / EndDraw pair.
+    unsafe {
+        rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let stroke_style = create_round_stroke(factory);
+        let st_ref = stroke_style.as_ref();
+
+        rt.BeginDraw();
+
+        // ------------------------------------------------------------------
+        // Layer 1: Outer `wd-shell` Ambient Mesh Gradient (or Acrylic Wash)
+        // ------------------------------------------------------------------
+        let win_rect = Rect::new(0.0, 0.0, layout.win_w, layout.win_h);
+        if use_acrylic_transparent {
+            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            if let Some(base) = solid_brush(rt, theme.shell_acrylic_base) {
+                rt.FillRectangle(&win_rect.to_d2d(), &base);
+            }
+            for glow in [&theme.shell_acrylic_glow1, &theme.shell_acrylic_glow2] {
+                if let Some(rb) = radial_glow_brush(
+                    rt,
+                    layout.win_w * glow.cx,
+                    layout.win_h * glow.cy,
+                    layout.win_w * glow.rx,
+                    layout.win_h * glow.ry,
+                    glow.color,
+                ) {
+                    rt.FillRectangle(&win_rect.to_d2d(), &rb);
+                }
+            }
+        } else {
+            // Rich opaque ambient linear base gradient (155° dark / 145° light)
+            let (sx, sy, ex, ey) = if theme.shell_angle_155 {
+                (layout.win_w * 0.25, 0.0, layout.win_w * 0.78, layout.win_h)
+            } else {
+                (layout.win_w * 0.18, 0.0, layout.win_w * 0.85, layout.win_h)
+            };
+            if let Some(base_grad) = linear_brush(
+                rt,
+                sx,
+                sy,
+                ex,
+                ey,
+                &[
+                    (0.0, theme.shell_base[0]),
+                    (0.54, theme.shell_base[1]),
+                    (1.0, theme.shell_base[2]),
+                ],
+            ) {
+                rt.FillRectangle(&win_rect.to_d2d(), &base_grad);
+            }
+            // 4 layered elliptical radial ambient aurora glows
+            for glow in &theme.shell_glows {
+                if let Some(rb) = radial_glow_brush(
+                    rt,
+                    layout.win_w * glow.cx,
+                    layout.win_h * glow.cy,
+                    layout.win_w * glow.rx,
+                    layout.win_h * glow.ry,
+                    glow.color,
+                ) {
+                    rt.FillRectangle(&win_rect.to_d2d(), &rb);
+                }
+            }
+        }
+
+        // Outer shell subtle specular rim (top + left light catch)
+        if let Some(rim_b) = solid_brush(rt, theme.shell_rim_border) {
+            rt.DrawRectangle(&win_rect.inset(0.5, 0.5).to_d2d(), &rim_b, 1.0, None);
+        }
+        draw_glass_specular_top(rt, win_rect, 2.0, theme.shell_rim_top, scale);
+        if let Some(left_b) = solid_brush(rt, theme.shell_rim_left) {
+            let lx = snap(win_rect.x + 1.0, scale);
+            rt.DrawLine(d2d_pt!(lx, win_rect.y + 4.0), d2d_pt!(lx, win_rect.bottom() - 4.0), &left_b, 1.0, None);
+        }
+
+        let ink_b = solid_brush(rt, theme.text_ink).unwrap();
+        let muted_b = solid_brush(rt, theme.text_muted).unwrap();
+        let subtle_b = solid_brush(rt, theme.text_subtle).unwrap();
+        let accent_b = solid_brush(rt, theme.accent).unwrap();
+        let line_b = solid_brush(rt, theme.card_border).unwrap();
+        let white_b = solid_brush(rt, GlassColor::rgb(255, 255, 255)).unwrap();
+
+        // ------------------------------------------------------------------
+        // Layer 2: Left Floating Translucent Glass Sidebar (`224 DIP, rx=15`)
+        // ------------------------------------------------------------------
+        let sb = layout.sidebar_pane;
+        draw_soft_shadow(rt, sb, PANE_RX, 4.0, 3.0, theme.card_shadow.with_alpha(theme.card_shadow.a * 0.7));
+        if let Some(sb_grad) = linear_brush(
+            rt,
+            sb.x,
+            sb.y,
+            sb.x,
+            sb.bottom(),
+            &[(0.0, theme.sidebar_glass_top), (1.0, theme.sidebar_glass_bot)],
+        ) {
+            rt.FillRoundedRectangle(&sb.to_rounded(PANE_RX), &sb_grad);
+        }
+        if let Some(sb_bd) = solid_brush(rt, theme.sidebar_glass_border) {
+            rt.DrawRoundedRectangle(&sb.inset(0.5, 0.5).to_rounded(PANE_RX - 0.5), &sb_bd, 1.0, None);
+        }
+        draw_glass_specular_top(rt, sb, PANE_RX, theme.sidebar_top_hl, scale);
+        if let Some(sl_b) = solid_brush(rt, theme.sidebar_left_hl) {
+            let lx = snap(sb.x + 1.0, scale);
+            rt.DrawLine(d2d_pt!(lx, sb.y + PANE_RX), d2d_pt!(lx, sb.bottom() - PANE_RX), &sl_b, 1.0, None);
+        }
+
+        // Brand Header (`224 × 48 DIP`)
+        let logo_r = Rect::new(layout.brand_rect.x + 14.0, layout.brand_rect.y + 11.0, 26.0, 26.0);
+        draw_brand_badge(rt, factory, st_ref, logo_r, &theme, scale);
+        let brand_txt_r = Rect::new(logo_r.right() + 9.0, layout.brand_rect.y, 108.0, TOPBAR_H);
+        draw_text_str(rt, "瞬贴 SwiftPin", &fonts.brand_title, brand_txt_r, &ink_b);
+
+        // Monospace version chip
+        let ver_r = Rect::new(layout.brand_rect.right() - 56.0, layout.brand_rect.y + 14.0, 44.0, 20.0);
+        if let Some(vbg) = solid_brush(rt, theme.panel_alt) {
+            rt.FillRoundedRectangle(&ver_r.to_rounded(6.0), &vbg);
+        }
+        rt.DrawRoundedRectangle(&ver_r.inset(0.5, 0.5).to_rounded(5.5), &line_b, 0.85, None);
+        draw_text_str(rt, "v0.1.0", &fonts.mono_center, ver_r, &subtle_b);
+
+        // Brand bottom hairline
+        let brand_div_y = snap(layout.brand_rect.bottom(), scale);
+        rt.DrawLine(
+            d2d_pt!(sb.x + 10.0, brand_div_y),
+            d2d_pt!(sb.right() - 10.0, brand_div_y),
+            &line_b,
+            1.0,
+            None,
+        );
+
+        // Scrollable 13-Tab Nav List
+        rt.PushAxisAlignedClip(&layout.sidebar_nav_viewport.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+        for (idx, (tab, nav_r)) in SETTINGS_TABS.iter().zip(layout.nav_rects.iter()).enumerate() {
+            if nav_r.bottom() < layout.sidebar_nav_viewport.y - 2.0
+                || nav_r.y > layout.sidebar_nav_viewport.bottom() + 2.0
+            {
+                continue;
+            }
+            let is_active = tab.id == state.active_tab;
+            let is_hover = state.hover == Some(HitTarget::SidebarNav(idx));
+
+            if is_active {
+                // WinDeck floating frosted glass active pill (NO harsh left bar!)
+                draw_soft_shadow(rt, *nav_r, 10.0, 2.0, 2.0, theme.sidebar_active_shadow);
+                if let Some(act_grad) = linear_brush(
+                    rt,
+                    nav_r.x,
+                    nav_r.y,
+                    nav_r.x,
+                    nav_r.bottom(),
+                    &[(0.0, theme.sidebar_active_top), (1.0, theme.sidebar_active_bot)],
+                ) {
+                    rt.FillRoundedRectangle(&nav_r.to_rounded(10.0), &act_grad);
+                }
+                if let Some(ab) = solid_brush(rt, theme.sidebar_active_border) {
+                    rt.DrawRoundedRectangle(&nav_r.inset(0.5, 0.5).to_rounded(9.5), &ab, 0.85, None);
+                }
+                draw_glass_specular_top(rt, *nav_r, 9.0, theme.sidebar_active_top_hl, scale);
+            } else if is_hover {
+                if let Some(hb) = solid_brush(rt, theme.sidebar_hover_bg) {
+                    rt.FillRoundedRectangle(&nav_r.to_rounded(10.0), &hb);
+                }
+            }
+
+            let meta = tab_visual_meta(tab.id);
+            let badge_r = Rect::new(nav_r.x + 8.0, nav_r.y + (nav_r.h - 22.0) * 0.5, 22.0, 22.0);
+            draw_mac_icon_badge(
+                rt,
+                factory,
+                st_ref,
+                badge_r,
+                6.0,
+                meta.grad_top,
+                meta.grad_bot,
+                meta.icon,
+                scale,
+            );
+
+            let label_r = Rect::new(badge_r.right() + 10.0, nav_r.y, nav_r.right() - badge_r.right() - 22.0, nav_r.h);
+            let (fmt, brush) = if is_active {
+                (&fonts.nav_active, &ink_b)
+            } else if is_hover {
+                (&fonts.nav_regular, &ink_b)
+            } else {
+                (&fonts.nav_regular, &muted_b)
+            };
+            draw_text_str(rt, tab.title_zh, fmt, label_r, brush);
+
+            // Subtle modified dot on tabs containing non-default settings
+            if state.config.sync.bold_non_default_items && tab_has_dirty_keys(&dirty_keys, tab.id) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: d2d_pt!(nav_r.right() - 10.0, nav_r.y + nav_r.h * 0.5),
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    &accent_b,
+                );
+            }
+        }
+        rt.PopAxisAlignedClip();
+
+        // Sidebar Footer (`40 DIP`, 1px top divider)
+        let foot_y = snap(layout.sidebar_footer.y, scale);
+        rt.DrawLine(
+            d2d_pt!(sb.x + 10.0, foot_y),
+            d2d_pt!(sb.right() - 10.0, foot_y),
+            &line_b,
+            1.0,
+            None,
+        );
+        let mod_count = dirty_keys.len();
+        let status_pill = Rect::new(layout.sidebar_footer.x + 12.0, layout.sidebar_footer.y + 8.0, 118.0, 24.0);
+        if mod_count > 0 {
+            if let Some(bg) = solid_brush(rt, theme.accent_soft) {
+                rt.FillRoundedRectangle(&status_pill.to_rounded(12.0), &bg);
+            }
+            if let Some(bd) = solid_brush(rt, theme.accent.with_alpha(0.32)) {
+                rt.DrawRoundedRectangle(&status_pill.inset(0.5, 0.5).to_rounded(11.5), &bd, 0.85, None);
+            }
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: d2d_pt!(status_pill.x + 11.0, status_pill.y + 12.0),
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                },
+                &accent_b,
+            );
+            let txt_r = Rect::new(status_pill.x + 18.0, status_pill.y, status_pill.w - 22.0, status_pill.h);
+            draw_text_str(rt, &format!("已修改 {mod_count} 项"), &fonts.small_med, txt_r, &accent_b);
+        } else {
+            if let Some(bg) = solid_brush(rt, theme.panel_alt) {
+                rt.FillRoundedRectangle(&status_pill.to_rounded(12.0), &bg);
+            }
+            rt.DrawRoundedRectangle(&status_pill.inset(0.5, 0.5).to_rounded(11.5), &line_b, 0.85, None);
+            draw_text_str(rt, "默认配置", &fonts.small_center, status_pill, &subtle_b);
+        }
+
+        // Compact footer theme toggle pill
+        let ft_btn = layout.footer_theme_btn;
+        let ft_hover = state.hover == Some(HitTarget::SidebarFooterThemeToggle);
+        let ft_label = match state.config.appearance.theme_mode {
+            ThemeMode::System => "自动",
+            ThemeMode::Light => "浅色",
+            ThemeMode::Dark => "深色",
+        };
+        draw_button(
+            rt,
+            fonts,
+            &theme,
+            ft_btn,
+            ft_label,
+            BtnVariant::Secondary,
+            ft_hover,
+            state.pressed == Some(HitTarget::SidebarFooterThemeToggle),
+            true,
+            scale,
+        );
+
+        // ------------------------------------------------------------------
+        // Layer 3: Right Floating Main Glass Pane (`flex-1, rx=15`)
+        // ------------------------------------------------------------------
+        let mp = layout.main_pane;
+        draw_soft_shadow(rt, mp, PANE_RX, 5.0, 4.0, theme.card_shadow.with_alpha(theme.card_shadow.a * 0.8));
+        if let Some(mp_bg) = solid_brush(rt, theme.main_glass_bg) {
+            rt.FillRoundedRectangle(&mp.to_rounded(PANE_RX), &mp_bg);
+        }
+        if let Some(mp_bd) = solid_brush(rt, theme.main_glass_border) {
+            rt.DrawRoundedRectangle(&mp.inset(0.5, 0.5).to_rounded(PANE_RX - 0.5), &mp_bd, 1.0, None);
+        }
+        draw_glass_specular_top(rt, mp, PANE_RX, theme.main_glass_top_hl, scale);
+
+        // Topbar (`48 DIP`)
+        let tb = layout.topbar_rect;
+        let tb_div_y = snap(tb.bottom(), scale);
+        rt.DrawLine(d2d_pt!(mp.x + 1.0, tb_div_y), d2d_pt!(mp.right() - 1.0, tb_div_y), &line_b, 1.0, None);
+
+        // Topbar Left: Mini Category Badge + Breadcrumb (`设置 / <当前页>`)
+        let active_info = SETTINGS_TABS
+            .iter()
+            .find(|t| t.id == state.active_tab)
+            .unwrap_or(&SETTINGS_TABS[0]);
+        let active_meta = tab_visual_meta(state.active_tab);
+        let mini_badge = Rect::new(tb.x + 18.0, tb.y + 12.0, 24.0, 24.0);
+        draw_mac_icon_badge(
+            rt,
+            factory,
+            st_ref,
+            mini_badge,
+            7.0,
+            active_meta.grad_top,
+            active_meta.grad_bot,
+            active_meta.icon,
+            scale,
+        );
+        draw_text_str(rt, "设置", &fonts.body_med, Rect::new(mini_badge.right() + 10.0, tb.y, 32.0, TOPBAR_H), &subtle_b);
+        draw_text_str(rt, "/", &fonts.body_med, Rect::new(mini_badge.right() + 40.0, tb.y, 14.0, TOPBAR_H), &subtle_b);
+        let crumb_w = (layout.search_rect.x - (mini_badge.right() + 56.0) - 10.0).max(60.0);
+        draw_text_str(
+            rt,
+            active_info.title_zh,
+            &fonts.brand_title,
+            Rect::new(mini_badge.right() + 54.0, tb.y, crumb_w, TOPBAR_H),
+            &ink_b,
+        );
+
+        // Topbar Search Input Pill
+        let sr = layout.search_rect;
+        let search_focused = state.focused_input == Some(InputId::SearchQuery);
+        let search_hover = state.hover == Some(HitTarget::TopbarSearch);
+        if search_focused {
+            if let Some(halo) = solid_brush(rt, theme.accent_soft) {
+                rt.FillRoundedRectangle(&sr.inset(-3.0, -3.0).to_rounded(11.0), &halo);
+            }
+        }
+        if let Some(sbg) = solid_brush(rt, theme.bg_surface) {
+            rt.FillRoundedRectangle(&sr.to_rounded(8.0), &sbg);
+        }
+        let sbd_col = if search_focused {
+            theme.accent
+        } else if search_hover {
+            theme.card_border_strong
+        } else {
+            theme.card_border
+        };
+        if let Some(sbd) = solid_brush(rt, sbd_col) {
+            rt.DrawRoundedRectangle(&sr.inset(0.5, 0.5).to_rounded(7.5), &sbd, 1.0, None);
+        }
+        draw_search_icon(rt, st_ref, sr.x + 14.0, sr.y + sr.h * 0.5, &subtle_b);
+        let stxt_r = Rect::new(sr.x + 26.0, sr.y, sr.w - if layout.search_clear_rect.is_some() { 50.0 } else { 34.0 }, sr.h);
+        let search_val = state.draft_override(InputId::SearchQuery).unwrap_or(&state.search_query);
+        if search_val.is_empty() && !search_focused {
+            draw_text_str(rt, "搜索设置项...", &fonts.small_med, stxt_r, &subtle_b);
+        } else {
+            if search_focused && state.input_select_all && !search_val.is_empty() {
+                if let Some(sel_b) = solid_brush(rt, theme.accent_soft) {
+                    rt.FillRoundedRectangle(&stxt_r.inset(0.0, 4.0).to_rounded(4.0), &sel_b);
+                }
+            }
+            let display = if search_focused && !state.input_select_all && state.caret_visible {
+                insert_caret_marker(search_val, state.caret_pos)
+            } else {
+                search_val.to_string()
+            };
+            draw_text_str(rt, &display, &fonts.small_med, stxt_r, &ink_b);
+        }
+        if let Some(clr) = layout.search_clear_rect {
+            let clr_h = state.hover == Some(HitTarget::TopbarSearchClear);
+            if clr_h {
+                if let Some(cb) = solid_brush(rt, theme.sidebar_hover_bg) {
+                    rt.FillRoundedRectangle(&clr.to_rounded(5.0), &cb);
+                }
+            }
+            let cx = clr.x + clr.w * 0.5;
+            let cy = clr.y + clr.h * 0.5;
+            rt.DrawLine(d2d_pt!(cx - 3.2, cy - 3.2), d2d_pt!(cx + 3.2, cy + 3.2), &subtle_b, 1.3, st_ref);
+            rt.DrawLine(d2d_pt!(cx + 3.2, cy - 3.2), d2d_pt!(cx - 3.2, cy + 3.2), &subtle_b, 1.3, st_ref);
+        }
+
+        // Topbar Theme Segmented Pill (`跟随 | 浅色 | 深色`)
+        if let Some(tbg) = solid_brush(rt, theme.seg_bg) {
+            rt.FillRoundedRectangle(&layout.topbar_theme_track.to_rounded(8.0), &tbg);
+        }
+        let active_t_idx = match state.config.appearance.theme_mode {
+            ThemeMode::System => 0,
+            ThemeMode::Light => 1,
+            ThemeMode::Dark => 2,
+        };
+        let t_labels = ["跟随", "浅色", "深色"];
+        for (i, seg_r) in layout.topbar_theme_segs.iter().enumerate() {
+            let is_sel = i == active_t_idx;
+            let is_hov = state.hover == Some(HitTarget::TopbarThemeSeg(i));
+            if is_sel {
+                draw_soft_shadow(rt, *seg_r, 6.0, 1.5, 1.0, theme.seg_active_shadow);
+                if let Some(sb) = solid_brush(rt, theme.seg_active_bg) {
+                    rt.FillRoundedRectangle(&seg_r.to_rounded(6.0), &sb);
+                }
+                draw_glass_specular_top(rt, *seg_r, 5.0, theme.seg_active_top_hl, scale);
+            } else if is_hov {
+                if let Some(hb) = solid_brush(rt, theme.sidebar_hover_bg) {
+                    rt.FillRoundedRectangle(&seg_r.to_rounded(6.0), &hb);
+                }
+            }
+            draw_text_str(rt, t_labels[i], &fonts.small_center, *seg_r, if is_sel || is_hov { &ink_b } else { &subtle_b });
+        }
+
+        // 1px vertical separator before native caption buttons
+        let vdiv_x = snap(layout.caption_min.x - 8.0, scale);
+        rt.DrawLine(d2d_pt!(vdiv_x, tb.y + 15.0), d2d_pt!(vdiv_x, tb.bottom() - 15.0), &line_b, 1.0, None);
+
+        // Native Caption Buttons (`─`, `▢`, `×` with `#E81123` hover fill)
+        for (rect, target, kind) in [
+            (layout.caption_min, HitTarget::CaptionMinimize, 0u8),
+            (layout.caption_max, HitTarget::CaptionMaximize, 1u8),
+            (layout.caption_close, HitTarget::CaptionClose, 2u8),
+        ] {
+            let hovered = state.hover == Some(target);
+            if hovered {
+                let bg = if kind == 2 {
+                    GlassColor::rgb(0xE8, 0x11, 0x23)
+                } else {
+                    theme.sidebar_hover_bg
+                };
+                if let Some(b) = solid_brush(rt, bg) {
+                    rt.FillRoundedRectangle(&rect.to_rounded(7.0), &b);
+                }
+            }
+            let glyph_b = if hovered && kind == 2 {
+                &white_b
+            } else if hovered {
+                &ink_b
+            } else {
+                &muted_b
+            };
+            let cx = rect.x + rect.w * 0.5;
+            let cy = rect.y + rect.h * 0.5;
+            match kind {
+                0 => {
+                    let y = snap(cy, scale);
+                    rt.DrawLine(d2d_pt!(cx - 5.0, y), d2d_pt!(cx + 5.0, y), glyph_b, 1.25, st_ref);
+                }
+                1 => {
+                    if state.is_maximized {
+                        let r1 = Rect::new(cx - 4.5, cy - 3.0, 7.5, 7.5);
+                        rt.DrawRoundedRectangle(&r1.to_rounded(1.5), glyph_b, 1.2, None);
+                        rt.DrawLine(d2d_pt!(cx - 2.0, cy - 5.0), d2d_pt!(cx + 5.0, cy - 5.0), glyph_b, 1.2, st_ref);
+                        rt.DrawLine(d2d_pt!(cx + 5.0, cy - 5.0), d2d_pt!(cx + 5.0, cy + 2.0), glyph_b, 1.2, st_ref);
+                    } else {
+                        let r1 = Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0);
+                        rt.DrawRoundedRectangle(&r1.to_rounded(1.5), glyph_b, 1.25, None);
+                    }
+                }
+                _ => {
+                    rt.DrawLine(d2d_pt!(cx - 4.5, cy - 4.5), d2d_pt!(cx + 4.5, cy + 4.5), glyph_b, 1.35, st_ref);
+                    rt.DrawLine(d2d_pt!(cx + 4.5, cy - 4.5), d2d_pt!(cx - 4.5, cy + 4.5), glyph_b, 1.35, st_ref);
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Layer 4: Scrollable Content Canvas (Hero + Liquid Glass Cards + Controls)
+        // ------------------------------------------------------------------
+        let vp = layout.content_viewport;
+        let scroll_off = vp.y - state.scroll_y;
+        rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+
+        // 4.1 Hero Page Header (`44×44 rx=13` squircle + 20 DIP title + subtitle)
+        let hero_r = layout.hero.rect.offset_y(scroll_off);
+        if hero_r.bottom() >= vp.y - 10.0 && hero_r.y <= vp.bottom() + 10.0 {
+            let badge_r = Rect::new(hero_r.x, hero_r.y + 3.0, 44.0, 44.0);
+            draw_mac_icon_badge(
+                rt,
+                factory,
+                st_ref,
+                badge_r,
+                13.0,
+                layout.hero.grad_top,
+                layout.hero.grad_bot,
+                layout.hero.icon,
+                scale,
+            );
+            let title_r = Rect::new(badge_r.right() + 14.0, hero_r.y + 2.0, hero_r.w - 160.0, 26.0);
+            draw_text_str(rt, &layout.hero.title, &fonts.hero_title, title_r, &ink_b);
+            if let Some(badge) = layout.hero.badge {
+                let bw = chip_width(badge) - 10.0;
+                let bp = Rect::new(hero_r.right() - bw, hero_r.y + 6.0, bw, 22.0);
+                if let Some(bg) = solid_brush(rt, theme.accent_soft) {
+                    rt.FillRoundedRectangle(&bp.to_rounded(11.0), &bg);
+                }
+                if let Some(bd) = solid_brush(rt, theme.accent.with_alpha(0.35)) {
+                    rt.DrawRoundedRectangle(&bp.inset(0.5, 0.5).to_rounded(10.5), &bd, 0.85, None);
+                }
+                draw_text_str(rt, badge, &fonts.pill, bp, &accent_b);
+            }
+            let sub_r = Rect::new(badge_r.right() + 14.0, hero_r.y + 29.0, hero_r.w - 60.0, 20.0);
+            draw_text_str(rt, &layout.hero.subtitle, &fonts.desc, sub_r, &muted_b);
+        }
+
+        // 4.2 Liquid Glass Cards (`wd-glass-card`, `rx = 16`)
+        for card in &layout.cards {
+            let cr = card.rect.offset_y(scroll_off);
+            if cr.bottom() < vp.y - 20.0 || cr.y > vp.bottom() + 20.0 {
+                continue;
+            }
+            // 1. Soft outer shadow
+            draw_soft_shadow(rt, cr, CARD_RX, 5.0, 3.0, theme.card_shadow);
+            // 2. Translucent card base fill (`--bg-panel`)
+            if let Some(bg) = solid_brush(rt, theme.card_bg) {
+                rt.FillRoundedRectangle(&cr.to_rounded(CARD_RX), &bg);
+            }
+            // 3. Top-down glass sheen gradient (`--glass-card-sheen`)
+            let sheen_h = cr.h.min(140.0);
+            if let Some(sheen) = linear_brush(
+                rt,
+                cr.x,
+                cr.y,
+                cr.x,
+                cr.y + sheen_h,
+                &[
+                    (0.0, theme.card_sheen_top),
+                    (1.0, theme.card_sheen_top.with_alpha(0.0)),
+                ],
+            ) {
+                rt.FillRoundedRectangle(&cr.to_rounded(CARD_RX), &sheen);
+            }
+            // 4. 1px glass section border
+            if let Some(bd) = solid_brush(rt, theme.card_section_border) {
+                rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(CARD_RX - 0.5), &bd, 1.0, None);
+            }
+            // 5. 1px top inner specular highlight rim
+            draw_glass_specular_top(rt, cr, CARD_RX, theme.card_top_hl, scale);
+
+            // Card Header
+            if card.header_h > 0.0 {
+                if card.subtitle.is_empty() {
+                    let tr = Rect::new(cr.x + CARD_PAD_X, cr.y, cr.w - CARD_PAD_X * 2.0 - 90.0, card.header_h);
+                    draw_text_str(rt, &card.title, &fonts.card_title, tr, &ink_b);
+                } else {
+                    let tr = Rect::new(cr.x + CARD_PAD_X, cr.y + 9.0, cr.w - CARD_PAD_X * 2.0 - 96.0, 20.0);
+                    let sr = Rect::new(cr.x + CARD_PAD_X, cr.y + 29.0, cr.w - CARD_PAD_X * 2.0, 18.0);
+                    draw_text_str(rt, &card.title, &fonts.card_title, tr, &ink_b);
+                    draw_text_str(rt, &card.subtitle, &fonts.desc, sr, &subtle_b);
+                }
+                if let Some(badge) = card.badge {
+                    let bw = chip_width(badge) - 12.0;
+                    let bp = Rect::new(cr.right() - CARD_PAD_X - bw, cr.y + 10.0, bw, 20.0);
+                    if let Some(bg) = solid_brush(rt, theme.accent_soft) {
+                        rt.FillRoundedRectangle(&bp.to_rounded(10.0), &bg);
+                    }
+                    draw_text_str(rt, badge, &fonts.pill, bp, &accent_b);
+                }
+            }
+
+            // 6. Pixel-snapped 1px hairline row dividers
+            for &dy in &card.dividers_y {
+                let y = snap(dy + scroll_off, scale);
+                rt.DrawLine(d2d_pt!(cr.x + 1.0, y), d2d_pt!(cr.right() - 1.0, y), &line_b, 1.0, None);
+            }
+        }
+
+        // 4.3 Interactive Direct2D Controls inside each Card Row
+        for (widx, w) in layout.widgets.iter().enumerate() {
+            let rr = w.row_rect.offset_y(scroll_off);
+            if rr.bottom() < vp.y - 12.0 || rr.y > vp.bottom() + 12.0 {
+                continue;
+            }
+            let cr = w.ctrl_rect.offset_y(scroll_off);
+
+            // Subtle row hover surface for standard inline settings rows
+            let row_hovered = match state.hover {
+                Some(HitTarget::Toggle(i))
+                | Some(HitTarget::Segment(i, _))
+                | Some(HitTarget::Slider(i))
+                | Some(HitTarget::Dropdown(i)) if i == widx => true,
+                _ => false,
+            };
+            if row_hovered {
+                if let Some(hb) = solid_brush(rt, theme.row_hover) {
+                    rt.FillRectangle(&rr.inset(1.0, 0.5).to_d2d(), &hb);
+                }
+            }
+
+            // Row Left Label + Subtitle + Modified Dot Indicator
+            let full_width_widget = matches!(
+                w.kind,
+                WidgetKind::ChoiceCards { .. }
+                    | WidgetKind::PathInput { .. }
+                    | WidgetKind::ToggleChips { .. }
+                    | WidgetKind::CodeBox { .. }
+                    | WidgetKind::InfoText { .. }
+            );
+            if !w.label.is_empty() {
+                let mut lx = rr.x + CARD_PAD_X;
+                let max_lw = if full_width_widget {
+                    rr.w - CARD_PAD_X * 2.0
+                } else {
+                    (cr.x - lx - 16.0).max(80.0)
+                };
+                if w.is_dirty {
+                    let dot_y = if full_width_widget {
+                        rr.y + 18.0
+                    } else if w.desc.is_empty() {
+                        rr.y + rr.h * 0.5
+                    } else {
+                        rr.y + 19.0
+                    };
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: d2d_pt!(lx + 3.0, dot_y),
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        },
+                        &accent_b,
+                    );
+                    lx += 11.0;
+                }
+                let lbl_fmt = if w.is_dirty { &fonts.row_title_bold } else { &fonts.row_title };
+                if full_width_widget {
+                    let tr = Rect::new(lx, rr.y + 8.0, max_lw, 20.0);
+                    draw_text_str(rt, &w.label, lbl_fmt, tr, &ink_b);
+                    if !w.desc.is_empty() {
+                        let dr = Rect::new(rr.x + CARD_PAD_X, rr.y + 27.0, rr.w - CARD_PAD_X * 2.0, 18.0);
+                        draw_text_str(rt, &w.desc, &fonts.desc, dr, &subtle_b);
+                    }
+                } else if w.desc.is_empty() {
+                    let tr = Rect::new(lx, rr.y, max_lw, rr.h);
+                    draw_text_str(rt, &w.label, lbl_fmt, tr, &ink_b);
+                } else {
+                    let tr = Rect::new(lx, rr.y + 9.0, max_lw, 20.0);
+                    let dr = Rect::new(rr.x + CARD_PAD_X, rr.y + 29.0, max_lw + if w.is_dirty { 11.0 } else { 0.0 }, 18.0);
+                    draw_text_str(rt, &w.label, lbl_fmt, tr, &ink_b);
+                    draw_text_str(rt, &w.desc, &fonts.desc, dr, &subtle_b);
+                }
+                if let Some(tag) = w.pill_tag {
+                    let tw = 56.0;
+                    let tx = (cr.x - tw - 10.0).max(lx + 120.0);
+                    let tp = Rect::new(tx, rr.y + (rr.h - 18.0) * 0.5, tw, 18.0);
+                    if let Some(tbg) = solid_brush(rt, theme.accent_soft) {
+                        rt.FillRoundedRectangle(&tp.to_rounded(9.0), &tbg);
+                    }
+                    draw_text_str(rt, tag, &fonts.pill, tp, &accent_b);
+                }
+            }
+
+            // Paint the Widget Control itself
+            match &w.kind {
+                WidgetKind::Toggle { checked, green_style, .. } => {
+                    let on_col = if *green_style { theme.toggle_on_green } else { theme.toggle_on_blue };
+                    let track_col = if *checked { on_col } else { theme.toggle_off };
+                    if let Some(tb) = solid_brush(rt, track_col) {
+                        rt.FillRoundedRectangle(&cr.to_rounded(cr.h * 0.5), &tb);
+                    }
+                    if !*checked {
+                        rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(cr.h * 0.5 - 0.5), &line_b, 0.85, None);
+                    }
+                    let inset = if *green_style { 2.0 } else { 3.0 };
+                    let knob_d = cr.h - inset * 2.0;
+                    let knob_x = if *checked { cr.right() - inset - knob_d } else { cr.x + inset };
+                    let knob_y = cr.y + inset;
+                    let k_cx = knob_x + knob_d * 0.5;
+                    let k_cy = knob_y + knob_d * 0.5;
+                    if let Some(ks) = solid_brush(rt, GlassColor::rgba(0, 0, 0, 0.24)) {
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: d2d_pt!(k_cx, k_cy + 1.0),
+                                radiusX: knob_d * 0.5,
+                                radiusY: knob_d * 0.5,
+                            },
+                            &ks,
+                        );
+                    }
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: d2d_pt!(k_cx, k_cy),
+                            radiusX: knob_d * 0.5,
+                            radiusY: knob_d * 0.5,
+                        },
+                        &white_b,
+                    );
+                }
+                WidgetKind::Segmented { options, selected, .. } => {
+                    if let Some(tbg) = solid_brush(rt, theme.seg_bg) {
+                        rt.FillRoundedRectangle(&cr.to_rounded(8.0), &tbg);
+                    }
+                    let n = options.len().max(1);
+                    let seg_w = (cr.w - 4.0) / n as f32;
+                    for (si, opt) in options.iter().enumerate() {
+                        let sr = Rect::new(cr.x + 2.0 + si as f32 * seg_w, cr.y + 2.0, seg_w, cr.h - 4.0);
+                        let is_sel = si == *selected;
+                        let is_hov = state.hover == Some(HitTarget::Segment(widx, si));
+                        if is_sel {
+                            draw_soft_shadow(rt, sr, 6.0, 1.5, 1.0, theme.seg_active_shadow);
+                            if let Some(ab) = solid_brush(rt, theme.seg_active_bg) {
+                                rt.FillRoundedRectangle(&sr.to_rounded(6.0), &ab);
+                            }
+                            draw_glass_specular_top(rt, sr, 5.0, theme.seg_active_top_hl, scale);
+                        } else if is_hov {
+                            if let Some(hb) = solid_brush(rt, theme.sidebar_hover_bg) {
+                                rt.FillRoundedRectangle(&sr.to_rounded(6.0), &hb);
+                            }
+                        }
+                        draw_text_str(rt, opt, &fonts.small_center, sr, if is_sel || is_hov { &ink_b } else { &subtle_b });
+                    }
+                }
+                WidgetKind::ChoiceCards { cards, selected, .. } => {
+                    let n = cards.len().max(1);
+                    let gap = 10.0;
+                    let cw = (cr.w - gap * (n - 1) as f32) / n as f32;
+                    for (ci, spec) in cards.iter().enumerate() {
+                        let c_rect = Rect::new(cr.x + ci as f32 * (cw + gap), cr.y, cw, cr.h);
+                        let is_sel = ci == *selected;
+                        let is_hov = state.hover == Some(HitTarget::ChoiceCard(widx, ci));
+                        let bg_col = if is_sel {
+                            theme.accent_soft
+                        } else if is_hov {
+                            theme.card_bg
+                        } else {
+                            theme.panel_alt
+                        };
+                        let bd_col = if is_sel {
+                            theme.accent
+                        } else if is_hov {
+                            theme.card_border_strong
+                        } else {
+                            theme.card_border
+                        };
+                        if let Some(bg) = solid_brush(rt, bg_col) {
+                            rt.FillRoundedRectangle(&c_rect.to_rounded(12.0), &bg);
+                        }
+                        if is_sel {
+                            if let Some(ring) = solid_brush(rt, theme.accent.with_alpha(0.28)) {
+                                rt.DrawRoundedRectangle(&c_rect.inset(-1.0, -1.0).to_rounded(13.0), &ring, 1.5, None);
+                            }
+                        }
+                        if let Some(bd) = solid_brush(rt, bd_col) {
+                            rt.DrawRoundedRectangle(&c_rect.inset(0.5, 0.5).to_rounded(11.5), &bd, if is_sel { 1.3 } else { 1.0 }, None);
+                        }
+                        draw_glass_specular_top(rt, c_rect, 10.0, GlassColor::rgba(255, 255, 255, if theme.is_dark { 0.14 } else { 0.85 }), scale);
+
+                        let mut tx = c_rect.x + 12.0;
+                        if let Some((sw_top, sw_bot)) = spec.swatch {
+                            let sw_r = Rect::new(c_rect.x + 12.0, c_rect.y + 13.0, 22.0, 22.0);
+                            if let Some(sg) = linear_brush(rt, sw_r.x, sw_r.y, sw_r.right(), sw_r.bottom(), &[(0.0, sw_top), (1.0, sw_bot)]) {
+                                rt.FillRoundedRectangle(&sw_r.to_rounded(11.0), &sg);
+                            }
+                            if let Some(sbd) = solid_brush(rt, GlassColor::rgba(255, 255, 255, 0.28)) {
+                                rt.DrawRoundedRectangle(&sw_r.inset(0.5, 0.5).to_rounded(10.5), &sbd, 0.9, None);
+                            }
+                            tx = sw_r.right() + 9.0;
+                        }
+                        let title_r = Rect::new(tx, c_rect.y + 13.0, c_rect.right() - tx - 30.0, 20.0);
+                        draw_text_str(rt, spec.title, &fonts.row_title_bold, title_r, &ink_b);
+                        let sub_r = Rect::new(c_rect.x + 12.0, c_rect.y + 42.0, c_rect.w - 24.0, 22.0);
+                        draw_text_str(rt, spec.subtitle, &fonts.desc, sub_r, &muted_b);
+
+                        if is_sel {
+                            let chk_r = Rect::new(c_rect.right() - 28.0, c_rect.y + 11.0, 18.0, 18.0);
+                            if let Some(cb) = solid_brush(rt, theme.accent) {
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: d2d_pt!(chk_r.x + 9.0, chk_r.y + 9.0),
+                                        radiusX: 9.0,
+                                        radiusY: 9.0,
+                                    },
+                                    &cb,
+                                );
+                            }
+                            draw_checkmark(rt, st_ref, chk_r.inset(3.5, 3.5), &white_b, 1.6);
+                        } else if let Some(btxt) = spec.badge {
+                            let bp = Rect::new(c_rect.right() - 44.0, c_rect.y + 12.0, 34.0, 17.0);
+                            if let Some(bb) = solid_brush(rt, theme.bg_surface) {
+                                rt.FillRoundedRectangle(&bp.to_rounded(8.5), &bb);
+                            }
+                            draw_text_str(rt, btxt, &fonts.pill, bp, &subtle_b);
+                        }
+                    }
+                }
+                WidgetKind::Slider { value, min, max, unit, .. } => {
+                    let val_w = 56.0;
+                    let track_w = (cr.w - val_w - 10.0).max(60.0);
+                    let track_y = cr.y + cr.h * 0.5 - 2.0;
+                    let track_r = Rect::new(cr.x, track_y, track_w, 4.0);
+                    let frac = ((*value - *min) / (*max - *min).max(0.001)).clamp(0.0, 1.0);
+                    if let Some(tb) = solid_brush(rt, theme.track) {
+                        rt.FillRoundedRectangle(&track_r.to_rounded(2.0), &tb);
+                    }
+                    let fill_r = Rect::new(track_r.x, track_r.y, (track_w * frac).max(4.0), 4.0);
+                    rt.FillRoundedRectangle(&fill_r.to_rounded(2.0), &accent_b);
+
+                    let active = state.hover == Some(HitTarget::Slider(widx))
+                        || state.dragging_slider == Some(widx);
+                    let thumb_r = if active { 8.0 } else { 7.0 };
+                    let thumb_x = track_r.x + track_w * frac;
+                    let thumb_y = cr.y + cr.h * 0.5;
+                    if let Some(ts) = solid_brush(rt, GlassColor::rgba(0, 0, 0, 0.28)) {
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y + 1.2), radiusX: thumb_r, radiusY: thumb_r }, &ts);
+                    }
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y), radiusX: thumb_r, radiusY: thumb_r }, &white_b);
+                    rt.DrawEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y), radiusX: thumb_r - 0.8, radiusY: thumb_r - 0.8 }, &accent_b, 1.6, None);
+
+                    // Tabular monospace value pill
+                    let val_r = Rect::new(cr.right() - val_w, cr.y + 2.0, val_w, cr.h - 4.0);
+                    if let Some(vbg) = solid_brush(rt, theme.bg_surface) {
+                        rt.FillRoundedRectangle(&val_r.to_rounded(6.0), &vbg);
+                    }
+                    rt.DrawRoundedRectangle(&val_r.inset(0.5, 0.5).to_rounded(5.5), &line_b, 0.85, None);
+                    let vtxt = format!("{}{}", value.round() as i32, unit);
+                    draw_tabular_text(rt, dwrite, fonts, &vtxt, &fonts.mono_center, val_r, &ink_b);
+                }
+                WidgetKind::Dropdown { options, selected, .. } => {
+                    let is_open = state.open_dropdown.as_ref().is_some_and(|d| d.widget_idx == widx);
+                    let is_hov = state.hover == Some(HitTarget::Dropdown(widx));
+                    if is_open {
+                        if let Some(halo) = solid_brush(rt, theme.accent_soft) {
+                            rt.FillRoundedRectangle(&cr.inset(-3.0, -3.0).to_rounded(11.0), &halo);
+                        }
+                    }
+                    if let Some(bg) = solid_brush(rt, theme.bg_surface) {
+                        rt.FillRoundedRectangle(&cr.to_rounded(8.0), &bg);
+                    }
+                    let bd_col = if is_open {
+                        theme.accent
+                    } else if is_hov {
+                        theme.card_border_strong
+                    } else {
+                        theme.card_border
+                    };
+                    if let Some(bd) = solid_brush(rt, bd_col) {
+                        rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(7.5), &bd, 1.0, None);
+                    }
+                    let sel_txt = options.get(*selected).map(String::as_str).unwrap_or("");
+                    let txt_r = Rect::new(cr.x + 11.0, cr.y, cr.w - 30.0, cr.h);
+                    draw_text_str(rt, sel_txt, &fonts.body_med, txt_r, &ink_b);
+                    draw_chevron_down(rt, st_ref, cr.right() - 13.0, cr.y + cr.h * 0.5, 9.0, &subtle_b);
+                }
+                WidgetKind::TextInput { id, value, placeholder, mono, masked, .. } => {
+                    let live_val = state.draft_override(*id).unwrap_or(value.as_str());
+                    let is_focused = state.focused_input == Some(*id);
+                    draw_text_input_box(
+                        rt,
+                        fonts,
+                        &theme,
+                        cr,
+                        live_val,
+                        placeholder,
+                        *mono,
+                        *masked,
+                        is_focused,
+                        is_focused && state.input_select_all,
+                        state.hover == Some(HitTarget::TextInput(*id)),
+                        state.caret_pos,
+                        state.caret_visible,
+                        &ink_b,
+                        &subtle_b,
+                    );
+                }
+                WidgetKind::PathInput { id, value, placeholder, target } => {
+                    let open_w = 66.0;
+                    let browse_w = 70.0;
+                    let gap = 8.0;
+                    let input_r = Rect::new(cr.x, cr.y, (cr.w - open_w - browse_w - gap * 2.0).max(120.0), cr.h);
+                    let browse_r = Rect::new(input_r.right() + gap, cr.y, browse_w, cr.h);
+                    let open_r = Rect::new(browse_r.right() + gap, cr.y, open_w, cr.h);
+                    let live_val = state.draft_override(*id).unwrap_or(value.as_str());
+                    let is_focused = state.focused_input == Some(*id);
+                    draw_text_input_box(
+                        rt,
+                        fonts,
+                        &theme,
+                        input_r,
+                        live_val,
+                        placeholder,
+                        true,
+                        false,
+                        is_focused,
+                        is_focused && state.input_select_all,
+                        state.hover == Some(HitTarget::TextInput(*id)),
+                        state.caret_pos,
+                        state.caret_visible,
+                        &ink_b,
+                        &subtle_b,
+                    );
+                    draw_button(
+                        rt,
+                        fonts,
+                        &theme,
+                        browse_r,
+                        "浏览...",
+                        BtnVariant::Secondary,
+                        state.hover == Some(HitTarget::PathBrowse(*target)),
+                        state.pressed == Some(HitTarget::PathBrowse(*target)),
+                        false,
+                        scale,
+                    );
+                    draw_button(
+                        rt,
+                        fonts,
+                        &theme,
+                        open_r,
+                        "打开",
+                        BtnVariant::Secondary,
+                        state.hover == Some(HitTarget::PathOpen(*target)),
+                        state.pressed == Some(HitTarget::PathOpen(*target)),
+                        false,
+                        scale,
+                    );
+                }
+                WidgetKind::ColorSwatch { target, color, include_alpha, allow_reset_accent, is_following_accent } => {
+                    let pill_w = 138.0;
+                    let pill_r = Rect::new(cr.right() - pill_w, cr.y, pill_w, cr.h);
+                    let hov = state.hover == Some(HitTarget::ColorSwatch(*target));
+                    if *allow_reset_accent && !*is_following_accent {
+                        let rst_r = Rect::new(cr.x, cr.y, 72.0, cr.h);
+                        draw_button(
+                            rt,
+                            fonts,
+                            &theme,
+                            rst_r,
+                            "跟随主题",
+                            BtnVariant::Secondary,
+                            state.hover == Some(HitTarget::ColorResetFollowAccent),
+                            state.pressed == Some(HitTarget::ColorResetFollowAccent),
+                            false,
+                            scale,
+                        );
+                    }
+                    if let Some(bg) = solid_brush(rt, theme.bg_surface) {
+                        rt.FillRoundedRectangle(&pill_r.to_rounded(8.0), &bg);
+                    }
+                    if let Some(bd) = solid_brush(rt, if hov { theme.accent } else { theme.card_border }) {
+                        rt.DrawRoundedRectangle(&pill_r.inset(0.5, 0.5).to_rounded(7.5), &bd, 1.0, None);
+                    }
+                    let chip = Rect::new(pill_r.x + 5.0, pill_r.y + 4.0, 24.0, 24.0);
+                    // Mini checkerboard for alpha colors
+                    if *include_alpha {
+                        if let Some(c1) = solid_brush(rt, GlassColor::rgb(200, 204, 212)) {
+                            rt.FillRoundedRectangle(&chip.to_rounded(6.0), &c1);
+                        }
+                        if let Some(c2) = solid_brush(rt, GlassColor::rgb(130, 136, 146)) {
+                            rt.FillRectangle(&Rect::new(chip.x + 12.0, chip.y, 12.0, 12.0).to_d2d(), &c2);
+                            rt.FillRectangle(&Rect::new(chip.x, chip.y + 12.0, 12.0, 12.0).to_d2d(), &c2);
+                        }
+                    }
+                    if let Some(sb) = solid_brush(rt, GlassColor::from_rgba(*color)) {
+                        rt.FillRoundedRectangle(&chip.to_rounded(6.0), &sb);
+                    }
+                    if let Some(cbd) = solid_brush(rt, GlassColor::rgba(255, 255, 255, 0.28)) {
+                        rt.DrawRoundedRectangle(&chip.inset(0.5, 0.5).to_rounded(5.5), &cbd, 0.9, None);
+                    }
+                    let hex_lbl = if *is_following_accent {
+                        "跟随主题".to_string()
+                    } else {
+                        format_rgba_hex(*color, *include_alpha)
+                    };
+                    draw_text_str(rt, &hex_lbl, &fonts.mono_med, Rect::new(chip.right() + 9.0, pill_r.y, pill_r.w - 38.0, pill_r.h), &ink_b);
+                }
+                WidgetKind::HotkeyRecorder { target, hotkey, recording, conflict } => {
+                    let clr_w = 54.0;
+                    let rec_w = if *recording { 164.0 } else { 96.0 };
+                    let gap = 8.0;
+                    let clr_r = Rect::new(cr.right() - clr_w, cr.y, clr_w, cr.h);
+                    let rec_r = Rect::new(clr_r.x - gap - rec_w, cr.y, rec_w, cr.h);
+                    let kbd_area = Rect::new(cr.x, cr.y, (rec_r.x - cr.x - gap).max(60.0), cr.h);
+
+                    if *recording {
+                        // Pulsing accent halo recording pill
+                        let pulse_r = Rect::new(cr.x, cr.y, clr_r.x - cr.x - gap, cr.h);
+                        if let Some(halo) = solid_brush(rt, theme.accent_soft) {
+                            rt.FillRoundedRectangle(&pulse_r.inset(-3.0, -3.0).to_rounded(11.0), &halo);
+                            rt.FillRoundedRectangle(&pulse_r.to_rounded(8.0), &halo);
+                        }
+                        rt.DrawRoundedRectangle(&pulse_r.inset(0.5, 0.5).to_rounded(7.5), &accent_b, 1.5, None);
+                        draw_text_str(rt, "请按下快捷键… (Esc 取消)", &fonts.small_center, pulse_r, &accent_b);
+                    } else {
+                        draw_kbd_chord(rt, fonts, &theme, kbd_area, hotkey, true, conflict.is_some(), scale);
+                        draw_button(
+                            rt,
+                            fonts,
+                            &theme,
+                            rec_r,
+                            "录制快捷键",
+                            BtnVariant::AccentSoft,
+                            state.hover == Some(HitTarget::HotkeyRecord(*target)),
+                            state.pressed == Some(HitTarget::HotkeyRecord(*target)),
+                            false,
+                            scale,
+                        );
+                    }
+                    draw_button(
+                        rt,
+                        fonts,
+                        &theme,
+                        clr_r,
+                        "清除",
+                        BtnVariant::Secondary,
+                        state.hover == Some(HitTarget::HotkeyClear(*target)),
+                        state.pressed == Some(HitTarget::HotkeyClear(*target)),
+                        false,
+                        scale,
+                    );
+                }
+                WidgetKind::ButtonRow { buttons } => {
+                    let mut bx = cr.x;
+                    for (lbl, var, act, bw) in buttons {
+                        let br = Rect::new(bx, cr.y, *bw, cr.h);
+                        draw_button(
+                            rt,
+                            fonts,
+                            &theme,
+                            br,
+                            lbl,
+                            *var,
+                            state.hover == Some(HitTarget::ActionBtn(*act)),
+                            state.pressed == Some(HitTarget::ActionBtn(*act)),
+                            false,
+                            scale,
+                        );
+                        bx += *bw + 10.0;
+                    }
+                }
+                WidgetKind::StatusBanner { text, tone, action_btn } => {
+                    let (sem_col, bg_alpha) = match tone {
+                        StatusTone::Neutral => (theme.text_muted, 0.06),
+                        StatusTone::Accent => (theme.accent, 0.12),
+                        StatusTone::Ok => (theme.status_ok, 0.13),
+                        StatusTone::Warn => (theme.status_warn, 0.14),
+                        StatusTone::Danger => (theme.status_danger, 0.14),
+                    };
+                    if let Some(bg) = solid_brush(rt, sem_col.with_alpha(bg_alpha)) {
+                        rt.FillRoundedRectangle(&cr.to_rounded(10.0), &bg);
+                    }
+                    if let Some(bd) = solid_brush(rt, sem_col.with_alpha(0.28)) {
+                        rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), &bd, 0.9, None);
+                    }
+                    if let Some(dot) = solid_brush(rt, sem_col) {
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(cr.x + 14.0, cr.y + cr.h * 0.5), radiusX: 3.5, radiusY: 3.5 }, &dot);
+                    }
+                    let mut text_right = cr.right() - 12.0;
+                    if let Some((blbl, bvar, bact)) = action_btn {
+                        let bw = (chip_width(blbl) + 12.0).clamp(94.0, 210.0);
+                        let br = Rect::new(cr.right() - 6.0 - bw, cr.y + 4.0, bw, cr.h - 8.0);
+                        draw_button(
+                            rt,
+                            fonts,
+                            &theme,
+                            br,
+                            blbl,
+                            *bvar,
+                            state.hover == Some(HitTarget::ActionBtn(*bact)),
+                            state.pressed == Some(HitTarget::ActionBtn(*bact)),
+                            false,
+                            scale,
+                        );
+                        text_right = br.x - 10.0;
+                    }
+                    let txt_r = Rect::new(cr.x + 25.0, cr.y, (text_right - (cr.x + 25.0)).max(60.0), cr.h);
+                    let fg = if *tone == StatusTone::Neutral { &muted_b } else { &ink_b };
+                    draw_text_str(rt, text, &fonts.small_med, txt_r, fg);
+                }
+                WidgetKind::SelectableList { list_id, items, selected, row_h } => {
+                    if let Some(lbg) = solid_brush(rt, theme.sub_tile) {
+                        rt.FillRoundedRectangle(&cr.to_rounded(10.0), &lbg);
+                    }
+                    rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), &line_b, 0.9, None);
+                    for (ri, item) in items.iter().enumerate() {
+                        let ir = Rect::new(cr.x + 4.0, cr.y + 4.0 + ri as f32 * *row_h, cr.w - 8.0, *row_h - 2.0);
+                        if ir.bottom() < vp.y - 4.0 || ir.y > vp.bottom() + 4.0 {
+                            continue;
+                        }
+                        let is_sel = ri == *selected;
+                        let is_hov = state.hover == Some(HitTarget::ListRow(*list_id, ri));
+                        if is_sel {
+                            if let Some(sb) = solid_brush(rt, theme.accent_soft) {
+                                rt.FillRoundedRectangle(&ir.to_rounded(7.0), &sb);
+                            }
+                            if let Some(sbd) = solid_brush(rt, theme.accent.with_alpha(0.45)) {
+                                rt.DrawRoundedRectangle(&ir.inset(0.5, 0.5).to_rounded(6.5), &sbd, 0.9, None);
+                            }
+                        } else if is_hov {
+                            if let Some(hb) = solid_brush(rt, theme.sidebar_hover_bg) {
+                                rt.FillRoundedRectangle(&ir.to_rounded(7.0), &hb);
+                            }
+                        }
+                        let title_r = Rect::new(ir.x + 12.0, ir.y, ir.w - 170.0, ir.h);
+                        draw_text_str(
+                            rt,
+                            &item.title,
+                            if is_sel { &fonts.row_title_bold } else { &fonts.body_med },
+                            title_r,
+                            if is_sel { &ink_b } else { &muted_b },
+                        );
+                        if item.is_custom {
+                            let tag_r = Rect::new(ir.right() - 216.0, ir.y + (ir.h - 18.0) * 0.5, 44.0, 18.0);
+                            if let Some(tbg) = solid_brush(rt, theme.accent_soft) {
+                                rt.FillRoundedRectangle(&tag_r.to_rounded(9.0), &tbg);
+                            }
+                            draw_text_str(rt, "JS", &fonts.pill, tag_r, &accent_b);
+                        }
+                        let kbd_r = Rect::new(ir.right() - 164.0, ir.y, 154.0, ir.h);
+                        draw_kbd_chord(rt, fonts, &theme, kbd_r, &item.badge, true, item.is_conflict, scale);
+                    }
+                }
+                WidgetKind::CodeBox { id, text, read_only } => {
+                    let focused = id.is_some() && state.focused_input == *id;
+                    let live_text = id
+                        .and_then(|iid| state.draft_override(iid))
+                        .unwrap_or(text.as_str());
+                    if focused {
+                        if let Some(halo) = solid_brush(rt, theme.accent_soft) {
+                            rt.FillRoundedRectangle(&cr.inset(-3.0, -3.0).to_rounded(12.0), &halo);
+                        }
+                    }
+                    if let Some(bg) = solid_brush(rt, theme.bg_surface) {
+                        rt.FillRoundedRectangle(&cr.to_rounded(10.0), &bg);
+                    }
+                    let bd_col = if focused { theme.accent } else { theme.card_border };
+                    if let Some(bd) = solid_brush(rt, bd_col) {
+                        rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), &bd, 1.0, None);
+                    }
+                    let inner = cr.inset(12.0, 10.0);
+                    if focused && state.input_select_all && !live_text.is_empty() {
+                        if let Some(sel_b) = solid_brush(rt, theme.accent_soft) {
+                            rt.FillRoundedRectangle(&inner.to_rounded(5.0), &sel_b);
+                        }
+                    }
+                    let display = if focused && !*read_only && !state.input_select_all && state.caret_visible {
+                        insert_caret_marker(live_text, state.caret_pos)
+                    } else {
+                        live_text.to_string()
+                    };
+                    draw_text_str(rt, &display, &fonts.mono, inner, &ink_b);
+                }
+                WidgetKind::ToggleChips { chips } => {
+                    let mut cx = cr.x;
+                    let mut cy = cr.y;
+                    for (ci, chip) in chips.iter().enumerate() {
+                        let cw = chip_width(chip.label);
+                        if cx > cr.x && cx + cw > cr.right() + 1.0 {
+                            cx = cr.x;
+                            cy += 38.0;
+                        }
+                        let ch_r = Rect::new(cx, cy, cw, 30.0);
+                        let is_hov = state.hover == Some(HitTarget::ToggleChip(widx, ci));
+                        let bg = if chip.checked {
+                            theme.accent_soft
+                        } else if is_hov {
+                            theme.card_bg
+                        } else {
+                            theme.panel_alt
+                        };
+                        let bd = if chip.checked {
+                            theme.accent.with_alpha(0.55)
+                        } else if is_hov {
+                            theme.card_border_strong
+                        } else {
+                            theme.card_border
+                        };
+                        if let Some(b) = solid_brush(rt, bg) {
+                            rt.FillRoundedRectangle(&ch_r.to_rounded(15.0), &b);
+                        }
+                        if let Some(b) = solid_brush(rt, bd) {
+                            rt.DrawRoundedRectangle(&ch_r.inset(0.5, 0.5).to_rounded(14.5), &b, 1.0, None);
+                        }
+                        // Small check circle on left
+                        let dot_r = Rect::new(ch_r.x + 8.0, ch_r.y + 8.0, 14.0, 14.0);
+                        if chip.checked {
+                            rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(dot_r.x + 7.0, dot_r.y + 7.0), radiusX: 7.0, radiusY: 7.0 }, &accent_b);
+                            draw_checkmark(rt, st_ref, dot_r.inset(2.5, 2.5), &white_b, 1.4);
+                        } else {
+                            rt.DrawEllipse(&D2D1_ELLIPSE { point: d2d_pt!(dot_r.x + 7.0, dot_r.y + 7.0), radiusX: 6.5, radiusY: 6.5 }, &subtle_b, 1.1, None);
+                        }
+                        let txt_r = Rect::new(dot_r.right() + 6.0, ch_r.y, ch_r.w - 30.0, ch_r.h);
+                        draw_text_str(rt, chip.label, &fonts.small_med, txt_r, if chip.checked { &ink_b } else { &muted_b });
+                        cx += cw + 8.0;
+                    }
+                }
+                WidgetKind::KpiGrid { tiles } => {
+                    let n = tiles.len().max(1);
+                    let gap = 12.0;
+                    let tw = (cr.w - gap * (n - 1) as f32) / n as f32;
+                    for (ti, tile) in tiles.iter().enumerate() {
+                        let tr = Rect::new(cr.x + ti as f32 * (tw + gap), cr.y, tw, cr.h);
+                        if let Some(bg) = solid_brush(rt, theme.sub_tile) {
+                            rt.FillRoundedRectangle(&tr.to_rounded(12.0), &bg);
+                        }
+                        rt.DrawRoundedRectangle(&tr.inset(0.5, 0.5).to_rounded(11.5), &line_b, 0.9, None);
+                        draw_glass_specular_top(rt, tr, 10.0, GlassColor::rgba(255, 255, 255, if theme.is_dark { 0.10 } else { 0.80 }), scale);
+                        let tone_col = match tile.accent_tone {
+                            StatusTone::Ok => theme.status_ok,
+                            StatusTone::Accent => theme.accent,
+                            StatusTone::Warn => theme.status_warn,
+                            StatusTone::Danger => theme.status_danger,
+                            StatusTone::Neutral => theme.text_ink,
+                        };
+                        draw_text_str(rt, tile.label, &fonts.desc, Rect::new(tr.x + 14.0, tr.y + 10.0, tr.w - 28.0, 18.0), &subtle_b);
+                        let val_b = solid_brush(rt, tone_col).unwrap_or_else(|| ink_b.clone());
+                        let full_val = format!("{} {}", tile.value, tile.unit);
+                        draw_tabular_text(rt, dwrite, fonts, &full_val, &fonts.kpi_num, Rect::new(tr.x + 14.0, tr.y + 32.0, tr.w - 28.0, 34.0), &val_b);
+                    }
+                }
+                WidgetKind::InfoText { text, mono } => {
+                    let fmt = if *mono { &fonts.mono } else { &fonts.body };
+                    draw_text_str(rt, text, fmt, cr, &muted_b);
+                }
+            }
+        }
+
+        // Smooth 28 DIP 3-stop bottom scroll-fade scrim when more content continues below
+        if state.scroll_y + vp.h < layout.content_h - 4.0 {
+            let fade_h = 28.0;
+            let fade_r = Rect::new(vp.x + 1.0, vp.bottom() - fade_h, vp.w - 2.0, fade_h);
+            let base_col = theme.main_glass_bg;
+            if let Some(fg) = linear_brush(
+                rt,
+                fade_r.x,
+                fade_r.y,
+                fade_r.x,
+                fade_r.bottom(),
+                &[
+                    (0.0, base_col.with_alpha(0.0)),
+                    (0.55, base_col.with_alpha(0.58)),
+                    (1.0, base_col.with_alpha(0.98)),
+                ],
+            ) {
+                rt.FillRectangle(&fade_r.to_d2d(), &fg);
+            }
+        }
+
+        // Custom 6 DIP Overlay Pill Scrollbar
+        if let Some(thumb) = layout.scrollbar_thumb {
+            let active = state.hover == Some(HitTarget::ContentScrollThumb)
+                || state.dragging_scrollbar.is_some();
+            let col = if active { theme.scroll_thumb_hover } else { theme.scroll_thumb };
+            if let Some(sb) = solid_brush(rt, col) {
+                rt.FillRoundedRectangle(&thumb.to_rounded(3.0), &sb);
+            }
+        }
+
+        rt.PopAxisAlignedClip();
+
+        // ------------------------------------------------------------------
+        // Layer 5: Sticky Frosted Bottom Action Bar (`56 DIP`)
+        // ------------------------------------------------------------------
+        let bb = layout.bottom_bar;
+        let bb_y = snap(bb.y, scale);
+        rt.DrawLine(d2d_pt!(mp.x + 1.0, bb_y), d2d_pt!(mp.right() - 1.0, bb_y), &line_b, 1.0, None);
+
+        draw_button(
+            rt,
+            fonts,
+            &theme,
+            layout.btn_restore_page,
+            "恢复本页默认",
+            BtnVariant::Secondary,
+            state.hover == Some(HitTarget::BottomRestorePage),
+            state.pressed == Some(HitTarget::BottomRestorePage),
+            false,
+            scale,
+        );
+        draw_button(
+            rt,
+            fonts,
+            &theme,
+            layout.btn_restore_all,
+            "恢复所有默认",
+            BtnVariant::DangerSoft,
+            state.hover == Some(HitTarget::BottomRestoreAll),
+            state.pressed == Some(HitTarget::BottomRestoreAll),
+            false,
+            scale,
+        );
+        draw_button(
+            rt,
+            fonts,
+            &theme,
+            layout.btn_cancel,
+            "取消",
+            BtnVariant::Secondary,
+            state.hover == Some(HitTarget::BottomCancel),
+            state.pressed == Some(HitTarget::BottomCancel),
+            false,
+            scale,
+        );
+        draw_button(
+            rt,
+            fonts,
+            &theme,
+            layout.btn_apply,
+            "应用",
+            BtnVariant::AccentSoft,
+            state.hover == Some(HitTarget::BottomApply),
+            state.pressed == Some(HitTarget::BottomApply),
+            false,
+            scale,
+        );
+        draw_button(
+            rt,
+            fonts,
+            &theme,
+            layout.btn_ok,
+            "确定",
+            BtnVariant::PrimaryGlass,
+            state.hover == Some(HitTarget::BottomOk),
+            state.pressed == Some(HitTarget::BottomOk),
+            true,
+            scale,
+        );
+
+        // ------------------------------------------------------------------
+        // Layer 6: Floating Glass Dropdown Popover Menu (if open)
+        // ------------------------------------------------------------------
+        if let Some(ref dd) = state.open_dropdown {
+            let menu_r = compute_dropdown_menu_rect(dd, layout.win_h);
+            draw_soft_shadow(rt, menu_r, 10.0, 6.0, 5.0, GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.50 } else { 0.16 }));
+            if let Some(bg) = solid_brush(rt, theme.popover_bg) {
+                rt.FillRoundedRectangle(&menu_r.to_rounded(10.0), &bg);
+            }
+            if let Some(bd) = solid_brush(rt, theme.card_border_strong) {
+                rt.DrawRoundedRectangle(&menu_r.inset(0.5, 0.5).to_rounded(9.5), &bd, 1.0, None);
+            }
+            draw_glass_specular_top(rt, menu_r, 9.0, theme.card_top_hl, scale);
+
+            let max_vis = dropdown_max_visible(dd);
+            for vis_i in 0..max_vis {
+                let opt_idx = dd.scroll_idx + vis_i;
+                let Some(opt) = dd.options.get(opt_idx) else { break };
+                let item_r = Rect::new(menu_r.x + 5.0, menu_r.y + 5.0 + vis_i as f32 * 30.0, menu_r.w - 10.0, 28.0);
+                let is_sel = opt_idx == dd.selected;
+                let is_hov = state.hover == Some(HitTarget::DropdownMenuItem(opt_idx));
+                if is_sel {
+                    if let Some(sb) = solid_brush(rt, theme.accent_soft) {
+                        rt.FillRoundedRectangle(&item_r.to_rounded(6.0), &sb);
+                    }
+                } else if is_hov {
+                    if let Some(hb) = solid_brush(rt, theme.sidebar_hover_bg) {
+                        rt.FillRoundedRectangle(&item_r.to_rounded(6.0), &hb);
+                    }
+                }
+                let tr = Rect::new(item_r.x + 10.0, item_r.y, item_r.w - 30.0, item_r.h);
+                draw_text_str(rt, opt, if is_sel { &fonts.row_title_bold } else { &fonts.body_med }, tr, if is_sel { &accent_b } else { &ink_b });
+                if is_sel {
+                    draw_checkmark(rt, st_ref, Rect::new(item_r.right() - 22.0, item_r.y + 7.0, 14.0, 14.0), &accent_b, 1.6);
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Layer 7: Floating WinDeck Toast Notification (bottom-right)
+        // ------------------------------------------------------------------
+        if let Some(ref toast) = state.toast {
+            if Instant::now() < toast.expires_at {
+                let tw = 340.0f32.min(mp.w - 40.0);
+                let th = 42.0;
+                let tr = Rect::new(mp.right() - 20.0 - tw, bb.y - th - 12.0, tw, th);
+                let sem = match toast.tone {
+                    StatusTone::Ok => theme.status_ok,
+                    StatusTone::Warn => theme.status_warn,
+                    StatusTone::Danger => theme.status_danger,
+                    StatusTone::Accent | StatusTone::Neutral => theme.accent,
+                };
+                draw_soft_shadow(rt, tr, 12.0, 5.0, 4.0, GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.48 } else { 0.15 }));
+                if let Some(bg) = solid_brush(rt, theme.popover_bg) {
+                    rt.FillRoundedRectangle(&tr.to_rounded(12.0), &bg);
+                }
+                if let Some(bd) = solid_brush(rt, sem.with_alpha(0.45)) {
+                    rt.DrawRoundedRectangle(&tr.inset(0.5, 0.5).to_rounded(11.5), &bd, 1.0, None);
+                }
+                // Signature 4 DIP vertical left semantic accent stripe
+                let stripe = Rect::new(tr.x + 1.0, tr.y + 6.0, 4.0, tr.h - 12.0);
+                if let Some(sb) = solid_brush(rt, sem) {
+                    rt.FillRoundedRectangle(&stripe.to_rounded(2.0), &sb);
+                }
+                let msg_r = Rect::new(tr.x + 16.0, tr.y, tr.w - 28.0, tr.h);
+                draw_text_str(rt, &toast.message, &fonts.body_med, msg_r, &ink_b);
+            }
+        }
+
+        rt.EndDraw(None, None)
+            .map_err(|e| SettingsUiError::Window(format!("Direct2D EndDraw 失败: {e}")))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_text_input_box(
+    rt: &ID2D1RenderTarget,
+    fonts: &FontSet,
+    theme: &GlassTheme,
+    rect: Rect,
+    value: &str,
+    placeholder: &str,
+    mono: bool,
+    masked: bool,
+    focused: bool,
+    selected_all: bool,
+    hovered: bool,
+    caret_pos: usize,
+    caret_visible: bool,
+    ink_b: &ID2D1SolidColorBrush,
+    subtle_b: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        if focused {
+            if let Some(halo) = solid_brush(rt, theme.accent_soft) {
+                rt.FillRoundedRectangle(&rect.inset(-3.0, -3.0).to_rounded(11.0), &halo);
+            }
+        }
+        if let Some(bg) = solid_brush(rt, theme.bg_surface) {
+            rt.FillRoundedRectangle(&rect.to_rounded(8.0), &bg);
+        }
+        let bd_col = if focused {
+            theme.accent
+        } else if hovered {
+            theme.card_border_strong
+        } else {
+            theme.card_border
+        };
+        if let Some(bd) = solid_brush(rt, bd_col) {
+            rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded(7.5), &bd, 1.0, None);
+        }
+        let inner = Rect::new(rect.x + 10.0, rect.y, (rect.w - 20.0).max(12.0), rect.h);
+        let fmt = if mono { &fonts.mono_med } else { &fonts.body_med };
+        if value.is_empty() && !focused {
+            draw_text_str(rt, placeholder, fmt, inner, subtle_b);
+        } else {
+            if focused && selected_all && !value.is_empty() {
+                if let Some(sel_b) = solid_brush(rt, theme.accent_soft) {
+                    rt.FillRoundedRectangle(&inner.inset(0.0, 5.0).to_rounded(4.0), &sel_b);
+                }
+            }
+            let shown = if masked && !focused && !value.is_empty() {
+                "•".repeat(value.chars().count().min(20))
+            } else if focused && !selected_all && caret_visible {
+                insert_caret_marker(value, caret_pos)
+            } else {
+                value.to_string()
+            };
+            draw_text_str(rt, &shown, fmt, inner, ink_b);
+        }
+    }
+}
+
+fn insert_caret_marker(s: &str, char_idx: usize) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    let total = s.chars().count();
+    let clamped = char_idx.min(total);
+    for (i, ch) in s.chars().enumerate() {
+        if i == clamped {
+            out.push('|');
+        }
+        out.push(ch);
+    }
+    if clamped == total {
+        out.push('|');
+    }
+    out
+}
+
+fn dropdown_max_visible(dd: &OpenDropdown) -> usize {
+    dd.options.len().clamp(1, 8)
+}
+
+fn compute_dropdown_menu_rect(dd: &OpenDropdown, win_h: f32) -> Rect {
+    let vis = dropdown_max_visible(dd);
+    let h = vis as f32 * 30.0 + 10.0;
+    let w = dd.anchor_screen_rect.w.max(168.0);
+    let below_y = dd.anchor_screen_rect.bottom() + 4.0;
+    let y = if below_y + h <= win_h - 14.0 {
+        below_y
+    } else {
+        (dd.anchor_screen_rect.y - h - 4.0).max(14.0)
+    };
+    Rect::new(dd.anchor_screen_rect.x, y, w, h)
+}
+
+// ============================================================================
+// 5. Hit Testing, Interactive Event Dispatch & Frameless Win11 DComp Window
+// ============================================================================
+
+const TIMER_CARET_ID: usize = 701;
+const TIMER_TOAST_ID: usize = 702;
+const CF_UNICODETEXT_ID: u32 = 13;
+
+fn hit_test_layout(state: &SettingsUiState, layout: &PageLayout, px: f32, py: f32) -> Option<HitTarget> {
+    // 1. Open dropdown popover captures hits first
+    if let Some(ref dd) = state.open_dropdown {
+        let menu_r = compute_dropdown_menu_rect(dd, layout.win_h);
+        if menu_r.contains(px, py) {
+            let max_vis = dropdown_max_visible(dd);
+            for vis_i in 0..max_vis {
+                let opt_idx = dd.scroll_idx + vis_i;
+                if opt_idx >= dd.options.len() {
+                    break;
+                }
+                let item_r = Rect::new(menu_r.x + 5.0, menu_r.y + 5.0 + vis_i as f32 * 30.0, menu_r.w - 10.0, 28.0);
+                if item_r.contains(px, py) {
+                    return Some(HitTarget::DropdownMenuItem(opt_idx));
+                }
+            }
+            return None;
+        }
+    }
+
+    // 2. Topbar interactive controls
+    if layout.caption_close.contains(px, py) {
+        return Some(HitTarget::CaptionClose);
+    }
+    if layout.caption_max.contains(px, py) {
+        return Some(HitTarget::CaptionMaximize);
+    }
+    if layout.caption_min.contains(px, py) {
+        return Some(HitTarget::CaptionMinimize);
+    }
+    for (i, r) in layout.topbar_theme_segs.iter().enumerate() {
+        if r.contains(px, py) {
+            return Some(HitTarget::TopbarThemeSeg(i));
+        }
+    }
+    if let Some(clr) = layout.search_clear_rect
+        && clr.contains(px, py)
+    {
+        return Some(HitTarget::TopbarSearchClear);
+    }
+    if layout.search_rect.contains(px, py) {
+        return Some(HitTarget::TopbarSearch);
+    }
+
+    // 3. Sidebar nav items & footer toggle
+    if layout.sidebar_nav_viewport.contains(px, py) {
+        for (i, r) in layout.nav_rects.iter().enumerate() {
+            if r.contains(px, py) {
+                return Some(HitTarget::SidebarNav(i));
+            }
+        }
+    }
+    if layout.footer_theme_btn.contains(px, py) {
+        return Some(HitTarget::SidebarFooterThemeToggle);
+    }
+
+    // 4. Bottom persistent action bar
+    if layout.btn_restore_page.contains(px, py) {
+        return Some(HitTarget::BottomRestorePage);
+    }
+    if layout.btn_restore_all.contains(px, py) {
+        return Some(HitTarget::BottomRestoreAll);
+    }
+    if layout.btn_cancel.contains(px, py) {
+        return Some(HitTarget::BottomCancel);
+    }
+    if layout.btn_apply.contains(px, py) {
+        return Some(HitTarget::BottomApply);
+    }
+    if layout.btn_ok.contains(px, py) {
+        return Some(HitTarget::BottomOk);
+    }
+
+    // 5. Scrollable content canvas & scrollbar
+    if !layout.content_viewport.contains(px, py) {
+        return None;
+    }
+    if let Some(thumb) = layout.scrollbar_thumb
+        && thumb.inset(-4.0, -2.0).contains(px, py)
+    {
+        return Some(HitTarget::ContentScrollThumb);
+    }
+    if let Some(track) = layout.scrollbar_track
+        && track.inset(-4.0, 0.0).contains(px, py)
+    {
+        return Some(HitTarget::ContentScrollTrack);
+    }
+
+    let scroll_off = layout.content_viewport.y - state.scroll_y;
+    for (widx, w) in layout.widgets.iter().enumerate() {
+        let rr = w.row_rect.offset_y(scroll_off);
+        if !rr.contains(px, py) {
+            continue;
+        }
+        let cr = w.ctrl_rect.offset_y(scroll_off);
+        match &w.kind {
+            WidgetKind::Toggle { .. } => {
+                // Allow clicking either the toggle pill or the whole row cleanly!
+                return Some(HitTarget::Toggle(widx));
+            }
+            WidgetKind::Segmented { options, .. } => {
+                if cr.contains(px, py) && !options.is_empty() {
+                    let seg_w = (cr.w - 4.0) / options.len() as f32;
+                    let si = (((px - (cr.x + 2.0)) / seg_w).floor() as isize)
+                        .clamp(0, options.len() as isize - 1) as usize;
+                    return Some(HitTarget::Segment(widx, si));
+                }
+            }
+            WidgetKind::ChoiceCards { cards, .. } => {
+                if cr.contains(px, py) && !cards.is_empty() {
+                    let n = cards.len();
+                    let gap = 10.0;
+                    let cw = (cr.w - gap * (n - 1) as f32) / n as f32;
+                    for ci in 0..n {
+                        let card_r = Rect::new(cr.x + ci as f32 * (cw + gap), cr.y, cw, cr.h);
+                        if card_r.contains(px, py) {
+                            return Some(HitTarget::ChoiceCard(widx, ci));
+                        }
+                    }
+                }
+            }
+            WidgetKind::Slider { .. } => {
+                if cr.inset(-6.0, -4.0).contains(px, py) {
+                    return Some(HitTarget::Slider(widx));
+                }
+            }
+            WidgetKind::Dropdown { .. } => {
+                if cr.contains(px, py) {
+                    return Some(HitTarget::Dropdown(widx));
+                }
+            }
+            WidgetKind::TextInput { id, .. } => {
+                if cr.contains(px, py) {
+                    return Some(HitTarget::TextInput(*id));
+                }
+            }
+            WidgetKind::PathInput { id, target, .. } => {
+                let open_w = 66.0;
+                let browse_w = 70.0;
+                let gap = 8.0;
+                let input_r = Rect::new(cr.x, cr.y, (cr.w - open_w - browse_w - gap * 2.0).max(120.0), cr.h);
+                let browse_r = Rect::new(input_r.right() + gap, cr.y, browse_w, cr.h);
+                let open_r = Rect::new(browse_r.right() + gap, cr.y, open_w, cr.h);
+                if browse_r.contains(px, py) {
+                    return Some(HitTarget::PathBrowse(*target));
+                }
+                if open_r.contains(px, py) {
+                    return Some(HitTarget::PathOpen(*target));
+                }
+                if input_r.contains(px, py) {
+                    return Some(HitTarget::TextInput(*id));
+                }
+            }
+            WidgetKind::ColorSwatch { target, allow_reset_accent, is_following_accent, .. } => {
+                let pill_w = 138.0;
+                let pill_r = Rect::new(cr.right() - pill_w, cr.y, pill_w, cr.h);
+                if *allow_reset_accent && !*is_following_accent {
+                    let rst_r = Rect::new(cr.x, cr.y, 72.0, cr.h);
+                    if rst_r.contains(px, py) {
+                        return Some(HitTarget::ColorResetFollowAccent);
+                    }
+                }
+                if pill_r.contains(px, py) {
+                    return Some(HitTarget::ColorSwatch(*target));
+                }
+            }
+            WidgetKind::HotkeyRecorder { target, .. } => {
+                let clr_w = 54.0;
+                let clr_r = Rect::new(cr.right() - clr_w, cr.y, clr_w, cr.h);
+                if clr_r.contains(px, py) {
+                    return Some(HitTarget::HotkeyClear(*target));
+                }
+                if cr.contains(px, py) {
+                    return Some(HitTarget::HotkeyRecord(*target));
+                }
+            }
+            WidgetKind::ButtonRow { buttons } => {
+                let mut bx = cr.x;
+                for (_, _, act, bw) in buttons {
+                    let br = Rect::new(bx, cr.y, *bw, cr.h);
+                    if br.contains(px, py) {
+                        return Some(HitTarget::ActionBtn(*act));
+                    }
+                    bx += *bw + 10.0;
+                }
+            }
+            WidgetKind::StatusBanner { action_btn, .. } => {
+                if let Some((blbl, _, bact)) = action_btn {
+                    let bw = (chip_width(blbl) + 12.0).clamp(94.0, 210.0);
+                    let br = Rect::new(cr.right() - 6.0 - bw, cr.y + 4.0, bw, cr.h - 8.0);
+                    if br.contains(px, py) {
+                        return Some(HitTarget::ActionBtn(*bact));
+                    }
+                }
+            }
+            WidgetKind::SelectableList { list_id, items, row_h, .. } => {
+                if cr.contains(px, py) {
+                    let rel_y = py - (cr.y + 4.0);
+                    if rel_y >= 0.0 {
+                        let ri = (rel_y / *row_h) as usize;
+                        if ri < items.len() {
+                            return Some(HitTarget::ListRow(*list_id, ri));
+                        }
+                    }
+                }
+            }
+            WidgetKind::CodeBox { id, read_only, .. } => {
+                if !*read_only
+                    && let Some(iid) = id
+                    && cr.contains(px, py)
+                {
+                    return Some(HitTarget::TextInput(*iid));
+                }
+            }
+            WidgetKind::ToggleChips { chips } => {
+                let mut cx = cr.x;
+                let mut cy = cr.y;
+                for (ci, chip) in chips.iter().enumerate() {
+                    let cw = chip_width(chip.label);
+                    if cx > cr.x && cx + cw > cr.right() + 1.0 {
+                        cx = cr.x;
+                        cy += 38.0;
+                    }
+                    let ch_r = Rect::new(cx, cy, cw, 30.0);
+                    if ch_r.contains(px, py) {
+                        return Some(HitTarget::ToggleChip(widx, ci));
+                    }
+                    cx += cw + 8.0;
+                }
+            }
+            WidgetKind::KpiGrid { .. } | WidgetKind::InfoText { .. } => {}
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Direct3D 11 + Direct2D 1.1 + DirectComposition Live Window Renderer
+// ============================================================================
+
+/// Child-before-parent field declaration order guarantees clean COM release BEFORE DestroyWindow/CoUninitialize!
+enum LiveRenderBackend {
+    DComp {
+        target_bitmap: Option<ID2D1Bitmap1>,
+        d2d_context: ID2D1DeviceContext,
+        _visual: IDCompositionVisual,
+        _target: IDCompositionTarget,
+        swapchain: IDXGISwapChain1,
+        dcomp_device: IDCompositionDevice,
+        _d2d_device: ID2D1Device,
+        _dxgi_device: IDXGIDevice,
+        _d3d11_context: ID3D11DeviceContext,
+        _d3d11_device: ID3D11Device,
+    },
+    HwndFallback {
+        rt: ID2D1HwndRenderTarget,
+    },
+}
+
+struct LiveRenderer {
+    fonts: FontSet,
+    backend: LiveRenderBackend,
+    dwrite_factory: IDWriteFactory,
+    d2d1_factory: ID2D1Factory1,
+    dpi: f32,
+}
+
+impl Drop for LiveRenderer {
+    fn drop(&mut self) {
+        if let LiveRenderBackend::DComp { d2d_context, .. } = &self.backend {
+            unsafe {
+                d2d_context.SetTarget(None);
+            }
+        }
+    }
+}
+
+impl LiveRenderer {
+    fn create_factories(
+        font_pref: &str,
+    ) -> Result<(ID2D1Factory1, IDWriteFactory, FontSet), SettingsUiError> {
+        let opts = D2D1_FACTORY_OPTIONS {
+            debugLevel: D2D1_DEBUG_LEVEL_NONE,
+        };
+        let d2d1_factory: ID2D1Factory1 = unsafe {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&opts))
+        }
+        .map_err(|e| SettingsUiError::Window(format!("D2D1CreateFactory 失败: {e}")))?;
+
+        let dwrite_factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+            .map_err(|e| SettingsUiError::Window(format!("DWriteCreateFactory 失败: {e}")))?;
+
+        let fonts = FontSet::create(&dwrite_factory, font_pref)?;
+        Ok((d2d1_factory, dwrite_factory, fonts))
+    }
+
+    fn create_dcomp(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+        font_pref: &str,
+    ) -> Result<Self, SettingsUiError> {
+        let (d2d1_factory, dwrite_factory, fonts) = Self::create_factories(font_pref)?;
+        let dcomp = Self::create_dcomp_backend(&d2d1_factory, hwnd, width_px, height_px, dpi)
+            .map_err(|e| SettingsUiError::Window(format!("DirectComposition 初始化失败: {e}")))?;
+        Ok(Self {
+            fonts,
+            backend: dcomp,
+            dwrite_factory,
+            d2d1_factory,
+            dpi,
+        })
+    }
+
+    fn create_hwnd_fallback(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+        font_pref: &str,
+    ) -> Result<Self, SettingsUiError> {
+        let (d2d1_factory, dwrite_factory, fonts) = Self::create_factories(font_pref)?;
+        // Graceful fallback to ID2D1HwndRenderTarget on a standard redirected HWND (opaque Liquid Glass ambient mesh)
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                width: width_px.max(1),
+                height: height_px.max(1),
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let rt = unsafe { d2d1_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) }
+            .map_err(|e| SettingsUiError::Window(format!("CreateHwndRenderTarget 失败: {e}")))?;
+        Ok(Self {
+            fonts,
+            backend: LiveRenderBackend::HwndFallback { rt },
+            dwrite_factory,
+            d2d1_factory,
+            dpi,
+        })
+    }
+
+    fn create_dcomp_backend(
+        d2d1_factory: &ID2D1Factory1,
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+    ) -> Result<LiveRenderBackend, String> {
+        let levels: [D3D_FEATURE_LEVEL; 4] = [
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
+        let mut dev: Option<ID3D11Device> = None;
+        let mut ctx: Option<ID3D11DeviceContext> = None;
+        let mut hr = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+        };
+        if hr.is_err() {
+            hr = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+            };
+        }
+        hr.map_err(|e| e.to_string())?;
+        let d3d11_device = dev.ok_or_else(|| "null d3d11".to_string())?;
+        let d3d11_context = ctx.ok_or_else(|| "null d3d11 ctx".to_string())?;
+        let dxgi_device: IDXGIDevice = d3d11_device.cast().map_err(|e| e.to_string())?;
+
+        let d2d_device = unsafe { d2d1_factory.CreateDevice(&dxgi_device) }.map_err(|e| e.to_string())?;
+        let d2d_context = unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+            .map_err(|e| e.to_string())?;
+        let dcomp_device: IDCompositionDevice =
+            unsafe { DCompositionCreateDevice(&dxgi_device) }.map_err(|e| e.to_string())?;
+
+        let adapter = unsafe { dxgi_device.GetAdapter() }.map_err(|e| e.to_string())?;
+        let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.map_err(|e| e.to_string())?;
+
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width_px.max(1),
+            Height: height_px.max(1),
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let swapchain = unsafe {
+            dxgi_factory.CreateSwapChainForComposition(&d3d11_device, &desc, None)
+        }
+        .map_err(|e| e.to_string())?;
+
+        let back: IDXGISurface = unsafe { swapchain.GetBuffer(0) }.map_err(|e| e.to_string())?;
+        let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let target_bitmap = unsafe {
+            d2d_context.CreateBitmapFromDxgiSurface(&back, Some(&bmp_props))
+        }
+        .map_err(|e| e.to_string())?;
+        unsafe {
+            d2d_context.SetTarget(&target_bitmap);
+            d2d_context.SetDpi(dpi, dpi);
+        }
+
+        let target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true) }.map_err(|e| e.to_string())?;
+        let visual = unsafe { dcomp_device.CreateVisual() }.map_err(|e| e.to_string())?;
+        unsafe {
+            visual.SetContent(&swapchain).map_err(|e| e.to_string())?;
+            target.SetRoot(&visual).map_err(|e| e.to_string())?;
+            dcomp_device.Commit().map_err(|e| e.to_string())?;
+        }
+
+        Ok(LiveRenderBackend::DComp {
+            target_bitmap: Some(target_bitmap),
+            d2d_context,
+            _visual: visual,
+            _target: target,
+            swapchain,
+            dcomp_device,
+            _d2d_device: d2d_device,
+            _dxgi_device: dxgi_device,
+            _d3d11_context: d3d11_context,
+            _d3d11_device: d3d11_device,
+        })
+    }
+
+    fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) {
+        self.dpi = dpi.max(96.0);
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        match &mut self.backend {
+            LiveRenderBackend::DComp {
+                target_bitmap,
+                d2d_context,
+                swapchain,
+                dcomp_device,
+                ..
+            } => unsafe {
+                d2d_context.SetTarget(None);
+                *target_bitmap = None;
+                let _ = swapchain.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+                if let Ok(back) = swapchain.GetBuffer::<IDXGISurface>(0) {
+                    let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: self.dpi,
+                        dpiY: self.dpi,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    };
+                    if let Ok(new_bmp) = d2d_context.CreateBitmapFromDxgiSurface(&back, Some(&bmp_props)) {
+                        d2d_context.SetTarget(&new_bmp);
+                        d2d_context.SetDpi(self.dpi, self.dpi);
+                        *target_bitmap = Some(new_bmp);
+                        let _ = dcomp_device.Commit();
+                    }
+                }
+            },
+            LiveRenderBackend::HwndFallback { rt } => unsafe {
+                let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                };
+                let _ = rt.Resize(&sz);
+                rt.SetDpi(self.dpi, self.dpi);
+            },
+        }
+    }
+
+    fn render(&self, state: &SettingsUiState, layout: &PageLayout) {
+        let scale = (self.dpi / 96.0).max(1.0);
+        match &self.backend {
+            LiveRenderBackend::DComp {
+                d2d_context,
+                swapchain,
+                dcomp_device,
+                ..
+            } => {
+                if let Ok(rt) = d2d_context.cast::<ID2D1RenderTarget>() {
+                    let _ = paint_settings_frame(
+                        &rt,
+                        &self.d2d1_factory,
+                        &self.dwrite_factory,
+                        &self.fonts,
+                        state,
+                        layout,
+                        scale,
+                        state.backdrop_active,
+                    );
+                    unsafe {
+                        let _ = swapchain.Present(1, DXGI_PRESENT(0));
+                        let _ = dcomp_device.Commit();
+                    }
+                }
+            }
+            LiveRenderBackend::HwndFallback { rt } => {
+                if let Ok(base_rt) = rt.cast::<ID2D1RenderTarget>() {
+                    let _ = paint_settings_frame(
+                        &base_rt,
+                        &self.d2d1_factory,
+                        &self.dwrite_factory,
+                        &self.fonts,
+                        state,
+                        layout,
+                        scale,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+}
+
+enum DeferredAction {
+    MinimizeWindow,
+    ToggleMaximizeWindow,
+    SyncDwmPolarity,
+    SetHotkeyRecordingHost(bool),
+    RefreshTabHostData(SettingsTabId),
+    ApplyConfig,
+    PickColor(ColorPickerTarget),
+    BrowseFolder(FolderTarget),
+    OpenFolder(FolderTarget),
+    Special(SpecialAction),
+}
+
+struct LiveSettingsWindow {
+    state: SettingsUiState,
+    dpi: f32,
+    client_w_dip: f32,
+    client_h_dip: f32,
+    layout: PageLayout,
+    renderer: Option<LiveRenderer>,
+    pending_actions: VecDeque<DeferredAction>,
+    last_host_recording: bool,
+    accepted: bool,
+    closed: bool,
+    tracking_mouse: bool,
+    _reduced_motion: bool,
+}
+
+impl LiveSettingsWindow {
+    fn rebuild_layout(&mut self) {
+        self.layout = build_page_layout(&self.state, self.client_w_dip, self.client_h_dip);
+        self.clamp_scrolls();
+        self.layout = build_page_layout(&self.state, self.client_w_dip, self.client_h_dip);
+    }
+
+    fn clamp_scrolls(&mut self) {
+        let max_y = (self.layout.content_h - self.layout.content_viewport.h).max(0.0);
+        self.state.scroll_y = self.state.scroll_y.clamp(0.0, max_y);
+        let max_nav = (self.layout.nav_content_h - self.layout.sidebar_nav_viewport.h).max(0.0);
+        self.state.nav_scroll_y = self.state.nav_scroll_y.clamp(0.0, max_nav);
+    }
+
+    fn set_recording_hotkey(&mut self, next: Option<HotkeyRecordTarget>) {
+        let was = self.state.recording_hotkey.is_some();
+        let now = next.is_some();
+        self.state.recording_hotkey = next;
+        if was != now {
+            self.pending_actions
+                .push_back(DeferredAction::SetHotkeyRecordingHost(now));
+        }
+    }
+
+    fn queue_dwm_sync(&mut self) {
+        self.pending_actions.push_back(DeferredAction::SyncDwmPolarity);
+    }
+
+    fn sync_caret_timer(&self, hwnd: HWND) {
+        unsafe {
+            if self.state.focused_input.is_some() {
+                let _ = SetTimer(Some(hwnd), TIMER_CARET_ID, 530, None);
+            } else {
+                let _ = KillTimer(Some(hwnd), TIMER_CARET_ID);
+            }
+        }
+    }
+
+    fn trigger_toast(&mut self, hwnd: HWND, msg: impl Into<String>, tone: StatusTone) {
+        self.state.show_toast(msg, tone);
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_TOAST_ID, 3500, None);
+        }
+    }
+
+    fn invalidate(&self, hwnd: HWND) {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    fn paint_now(&mut self) {
+        if let Some(ref r) = self.renderer {
+            r.render(&self.state, &self.layout);
+        }
+    }
+
+    fn update_slider_from_x(&mut self, widx: usize, px: f32) {
+        if let Some(w) = self.layout.widgets.get(widx)
+            && let WidgetKind::Slider { min, max, step, setter, .. } = w.kind
+        {
+            let cr = w.ctrl_rect;
+            let track_w = (cr.w - 66.0).max(60.0);
+            let frac = ((px - cr.x) / track_w).clamp(0.0, 1.0);
+            let raw = min + (max - min) * frac;
+            let snapped = if step > 0.0 {
+                (raw / step).round() * step
+            } else {
+                raw
+            };
+            setter(&mut self.state.config, snapped.clamp(min, max));
+            self.rebuild_layout();
+        }
+    }
+
+    /// Handles a mouse click in DIP coordinates. Returns `true` if the caller should call
+    /// `SetCapture(hwnd)` AFTER releasing the `RefCell` borrow.
+    fn handle_click(&mut self, hwnd: HWND, px: f32, py: f32) -> bool {
+        let hit = hit_test_layout(&self.state, &self.layout, px, py);
+        let mut needs_capture = false;
+
+        // Clicking outside open dropdown dismisses it cleanly
+        if self.state.open_dropdown.is_some()
+            && !matches!(hit, Some(HitTarget::DropdownMenuItem(_)) | Some(HitTarget::Dropdown(_)))
+        {
+            self.state.open_dropdown = None;
+            self.invalidate(hwnd);
+        }
+
+        // Clicking outside a text input commits any draft and blurs focus cleanly
+        if !matches!(hit, Some(HitTarget::TextInput(_)) | Some(HitTarget::TopbarSearch))
+            && self.state.focused_input.is_some()
+        {
+            self.state.blur_input();
+            self.sync_caret_timer(hwnd);
+            self.rebuild_layout();
+        }
+
+        let Some(target) = hit else {
+            self.invalidate(hwnd);
+            return false;
+        };
+
+        match target {
+            HitTarget::CaptionMinimize => {
+                self.pending_actions.push_back(DeferredAction::MinimizeWindow);
+            }
+            HitTarget::CaptionMaximize => {
+                self.pending_actions
+                    .push_back(DeferredAction::ToggleMaximizeWindow);
+            }
+            HitTarget::CaptionClose | HitTarget::BottomCancel => {
+                self.set_recording_hotkey(None);
+                self.accepted = false;
+                self.closed = true;
+            }
+            HitTarget::TopbarThemeSeg(i) => {
+                self.state.config.appearance.theme_mode = match i {
+                    1 => ThemeMode::Light,
+                    2 => ThemeMode::Dark,
+                    _ => ThemeMode::System,
+                };
+                self.state.dark_override = None;
+                self.queue_dwm_sync();
+                self.rebuild_layout();
+            }
+            HitTarget::SidebarFooterThemeToggle => {
+                self.state.config.appearance.theme_mode = match self.state.config.appearance.theme_mode {
+                    ThemeMode::System => ThemeMode::Dark,
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light => ThemeMode::System,
+                };
+                self.state.dark_override = None;
+                self.queue_dwm_sync();
+                self.rebuild_layout();
+            }
+            HitTarget::TopbarSearch => {
+                self.state.focus_input(InputId::SearchQuery);
+                self.sync_caret_timer(hwnd);
+                self.rebuild_layout();
+            }
+            HitTarget::TopbarSearchClear => {
+                self.state.blur_input();
+                self.state.search_query.clear();
+                self.state.scroll_y = 0.0;
+                self.sync_caret_timer(hwnd);
+                self.rebuild_layout();
+            }
+            HitTarget::SidebarNav(idx) => {
+                if let Some(tab) = SETTINGS_TABS.get(idx) {
+                    self.set_recording_hotkey(None);
+                    self.state.open_dropdown = None;
+                    self.state.active_tab = tab.id;
+                    self.state.scroll_y = 0.0;
+                    if matches!(tab.id, SettingsTabId::Performance | SettingsTabId::ShortcutsActions) {
+                        self.pending_actions
+                            .push_back(DeferredAction::RefreshTabHostData(tab.id));
+                    }
+                    self.rebuild_layout();
+                }
+            }
+            HitTarget::BottomRestorePage => {
+                self.set_recording_hotkey(None);
+                restore_page_defaults(&mut self.state.config, self.state.active_tab);
+                self.queue_dwm_sync();
+                self.rebuild_layout();
+                self.trigger_toast(hwnd, "已恢复当前页面出厂默认配置", StatusTone::Accent);
+            }
+            HitTarget::BottomRestoreAll => {
+                self.set_recording_hotkey(None);
+                restore_all_defaults(&mut self.state.config);
+                self.queue_dwm_sync();
+                self.rebuild_layout();
+                self.trigger_toast(hwnd, "已恢复全部 13 页默认配置", StatusTone::Warn);
+            }
+            HitTarget::BottomApply => {
+                self.set_recording_hotkey(None);
+                self.pending_actions.push_back(DeferredAction::ApplyConfig);
+            }
+            HitTarget::BottomOk => {
+                self.set_recording_hotkey(None);
+                // Do NOT call `host.on_apply_config` here: caller applies the returned `Some(config)` once!
+                self.accepted = true;
+                self.closed = true;
+            }
+            HitTarget::ContentScrollThumb => {
+                self.state.dragging_scrollbar = Some((py, self.state.scroll_y));
+                needs_capture = true;
+            }
+            HitTarget::ContentScrollTrack => {
+                if let Some(track) = self.layout.scrollbar_track {
+                    let frac = ((py - track.y) / track.h.max(1.0)).clamp(0.0, 1.0);
+                    let max_y = (self.layout.content_h - self.layout.content_viewport.h).max(0.0);
+                    self.state.scroll_y = max_y * frac;
+                    self.rebuild_layout();
+                }
+            }
+            HitTarget::Toggle(widx) => {
+                if let Some(w) = self.layout.widgets.get(widx)
+                    && let WidgetKind::Toggle { checked, setter, .. } = w.kind
+                {
+                    let next = !checked;
+                    if w.config_key == "shortcuts.actions" {
+                        if let Some(act) = self
+                            .state
+                            .config
+                            .shortcuts
+                            .actions
+                            .get_mut(self.state.selected_action_idx)
+                        {
+                            act.show_in_tray_menu = next;
+                        }
+                    } else {
+                        setter(&mut self.state.config, next);
+                    }
+                    self.rebuild_layout();
+                }
+            }
+            HitTarget::Segment(widx, si) => {
+                if let Some(w) = self.layout.widgets.get(widx)
+                    && let WidgetKind::Segmented { setter, .. } = w.kind
+                {
+                    setter(&mut self.state.config, si);
+                    self.rebuild_layout();
+                }
+            }
+            HitTarget::ChoiceCard(widx, ci) => {
+                if let Some(w) = self.layout.widgets.get(widx)
+                    && let WidgetKind::ChoiceCards { action, .. } = w.kind
+                {
+                    match action {
+                        ChoiceAction::ThemeMode => {
+                            self.state.config.appearance.theme_mode = match ci {
+                                1 => ThemeMode::Light,
+                                2 => ThemeMode::Dark,
+                                _ => ThemeMode::System,
+                            };
+                            self.state.dark_override = None;
+                            self.queue_dwm_sync();
+                        }
+                        ChoiceAction::DarkTint => {
+                            let tint = DarkGlassTint::from_idx(ci);
+                            self.state.dark_tint = tint;
+                            tint.save_session();
+                            if !self.state.is_dark() {
+                                self.state.config.appearance.theme_mode = ThemeMode::Dark;
+                                self.state.dark_override = None;
+                                self.queue_dwm_sync();
+                            }
+                        }
+                        ChoiceAction::ResidencyProfile => {
+                            self.state.config.performance.residency = if ci == 1 {
+                                ResidencyProfile::HotStandby
+                            } else {
+                                ResidencyProfile::UltraLowMemory { idle_ttl_secs: 60 }
+                            };
+                        }
+                    }
+                    self.rebuild_layout();
+                }
+            }
+            HitTarget::Slider(widx) => {
+                self.state.dragging_slider = Some(widx);
+                self.update_slider_from_x(widx, px);
+                needs_capture = true;
+            }
+            HitTarget::Dropdown(widx) => {
+                if self.state.open_dropdown.as_ref().is_some_and(|d| d.widget_idx == widx) {
+                    self.state.open_dropdown = None;
+                } else if let Some(w) = self.layout.widgets.get(widx)
+                    && let WidgetKind::Dropdown { options, selected, setter, .. } = &w.kind
+                {
+                    let scroll_off = self.layout.content_viewport.y - self.state.scroll_y;
+                    let anchor_screen_rect = w.ctrl_rect.offset_y(scroll_off);
+                    let max_vis = options.len().clamp(1, 8);
+                    let scroll_idx = selected.saturating_sub(max_vis.saturating_sub(1));
+                    self.state.open_dropdown = Some(OpenDropdown {
+                        widget_idx: widx,
+                        anchor_screen_rect,
+                        options: options.clone(),
+                        selected: *selected,
+                        scroll_idx,
+                        setter: *setter,
+                    });
+                }
+            }
+            HitTarget::DropdownMenuItem(opt_idx) => {
+                if let Some(dd) = self.state.open_dropdown.take() {
+                    match dd.setter {
+                        DropdownSetter::Config(setter, _rebuild) => {
+                            setter(&mut self.state.config, opt_idx);
+                        }
+                        DropdownSetter::BuiltInGroup => {
+                            self.state.builtin_subtab_idx = opt_idx.min(7);
+                            let pages = builtin_shortcut_pages(&self.state.config.builtin_shortcuts);
+                            self.state.selected_builtin_key = pages
+                                .get(self.state.builtin_subtab_idx)
+                                .and_then(|(_, m)| m.keys().next().cloned());
+                        }
+                    }
+                    self.rebuild_layout();
+                }
+            }
+            HitTarget::TextInput(id) => {
+                self.state.focus_input(id);
+                self.sync_caret_timer(hwnd);
+                self.rebuild_layout();
+            }
+            HitTarget::PathBrowse(folder_target) => {
+                self.pending_actions
+                    .push_back(DeferredAction::BrowseFolder(folder_target));
+            }
+            HitTarget::PathOpen(folder_target) => {
+                self.pending_actions
+                    .push_back(DeferredAction::OpenFolder(folder_target));
+            }
+            HitTarget::ColorSwatch(ct) => {
+                self.pending_actions
+                    .push_back(DeferredAction::PickColor(ct));
+            }
+            HitTarget::ColorResetFollowAccent => {
+                self.state.config.appearance.selection_border_color = None;
+                self.rebuild_layout();
+            }
+            HitTarget::HotkeyRecord(rec_target) => {
+                if self.state.recording_hotkey == Some(rec_target) {
+                    self.set_recording_hotkey(None);
+                } else if rec_target == HotkeyRecordTarget::BuiltInShortcut
+                    && self.state.selected_builtin_key.is_none()
+                {
+                    self.state.builtin_status_msg = "请先在列表中点击选择一项内置操作，再开始录制。".into();
+                    self.state.builtin_status_tone = StatusTone::Warn;
+                } else {
+                    self.set_recording_hotkey(Some(rec_target));
+                }
+                self.rebuild_layout();
+            }
+            HitTarget::HotkeyClear(rec_target) => {
+                self.set_recording_hotkey(None);
+                match rec_target {
+                    HotkeyRecordTarget::ActionHotkey => {
+                        if let Some(entry) = self
+                            .state
+                            .config
+                            .shortcuts
+                            .actions
+                            .get_mut(self.state.selected_action_idx)
+                        {
+                            entry.hotkey = None;
+                            if entry.id == "toggle_record" {
+                                self.state.config.shortcuts.stop_record_hotkey = None;
+                            }
+                        }
+                        self.state.script_status_msg = "已清除当前动作的全局快捷键。".into();
+                        self.state.script_status_tone = StatusTone::Neutral;
+                    }
+                    HotkeyRecordTarget::BuiltInShortcut => {
+                        if let Some(ref key) = self.state.selected_builtin_key
+                            && let Some(map) = builtin_map_mut(
+                                &mut self.state.config.builtin_shortcuts,
+                                self.state.builtin_subtab_idx,
+                            )
+                        {
+                            map.insert(key.clone(), String::new());
+                        }
+                        self.state.builtin_status_msg = "已清除所选内置快捷键。".into();
+                        self.state.builtin_status_tone = StatusTone::Neutral;
+                    }
+                }
+                self.rebuild_layout();
+            }
+            HitTarget::ActionBtn(act) => {
+                self.pending_actions.push_back(DeferredAction::Special(act));
+            }
+            HitTarget::ListRow(list_id, ri) => match list_id {
+                ListId::ShortcutActions => {
+                    self.set_recording_hotkey(None);
+                    self.state.selected_action_idx = ri;
+                    self.rebuild_layout();
+                }
+                ListId::BuiltInShortcuts => {
+                    self.set_recording_hotkey(None);
+                    let pages = builtin_shortcut_pages(&self.state.config.builtin_shortcuts);
+                    if let Some((_, map)) = pages.get(self.state.builtin_subtab_idx)
+                        && let Some((k, _)) = map.iter().nth(ri)
+                    {
+                        self.state.selected_builtin_key = Some(k.clone());
+                        self.rebuild_layout();
+                    }
+                }
+            },
+            HitTarget::ToggleChip(widx, ci) => {
+                if let Some(w) = self.layout.widgets.get(widx)
+                    && let WidgetKind::ToggleChips { chips } = &w.kind
+                    && let Some(chip) = chips.get(ci)
+                {
+                    let next = !chip.checked;
+                    (chip.setter)(&mut self.state.config, next);
+                    self.rebuild_layout();
+                }
+            }
+        }
+        self.invalidate(hwnd);
+        needs_capture
+    }
+
+    fn handle_recorded_key(&mut self, hwnd: HWND, vk: u16, is_ext: bool) -> bool {
+        let Some(target) = self.state.recording_hotkey else {
+            return false;
+        };
+        if matches!(
+            vk,
+            x if x == VK_SHIFT.0
+                || x == VK_CONTROL.0
+                || x == VK_MENU.0
+                || x == VK_LWIN.0
+                || x == VK_RWIN.0
+                || x == VK_LSHIFT.0
+                || x == VK_RSHIFT.0
+                || x == VK_LCONTROL.0
+                || x == VK_RCONTROL.0
+                || x == VK_LMENU.0
+                || x == VK_RMENU.0
+        ) {
+            return true;
+        }
+
+        let down = |k: u16| unsafe { (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0 };
+        let ctrl = down(VK_CONTROL.0);
+        let shift = down(VK_SHIFT.0);
+        let alt = down(VK_MENU.0);
+        let win = down(VK_LWIN.0) || down(VK_RWIN.0);
+
+        if vk == VK_ESCAPE.0 && !ctrl && !shift && !alt && !win {
+            self.set_recording_hotkey(None);
+            self.rebuild_layout();
+            self.invalidate(hwnd);
+            return true;
+        }
+
+        if (vk == VK_BACK.0 || vk == VK_DELETE.0) && !ctrl && !shift && !alt && !win {
+            self.set_recording_hotkey(None);
+            match target {
+                HotkeyRecordTarget::ActionHotkey => {
+                    if let Some(entry) = self
+                        .state
+                        .config
+                        .shortcuts
+                        .actions
+                        .get_mut(self.state.selected_action_idx)
+                    {
+                        entry.hotkey = None;
+                        if entry.id == "toggle_record" {
+                            self.state.config.shortcuts.stop_record_hotkey = None;
+                        }
+                    }
+                    self.state.script_status_msg = "已清除当前动作的全局快捷键。".into();
+                    self.state.script_status_tone = StatusTone::Neutral;
+                }
+                HotkeyRecordTarget::BuiltInShortcut => {
+                    if let Some(ref k) = self.state.selected_builtin_key
+                        && let Some(map) = builtin_map_mut(
+                            &mut self.state.config.builtin_shortcuts,
+                            self.state.builtin_subtab_idx,
+                        )
+                    {
+                        map.insert(k.clone(), String::new());
+                    }
+                    self.state.builtin_status_msg = "已清除所选内置快捷键。".into();
+                    self.state.builtin_status_tone = StatusTone::Neutral;
+                }
+            }
+            self.rebuild_layout();
+            self.invalidate(hwnd);
+            return true;
+        }
+
+        let is_numpad = matches!(vk, 0x60..=0x6F) || (vk == VK_RETURN.0 && is_ext);
+        let Some(formatted) = format_recorded_hotkey(vk, ctrl, shift, alt, win, is_numpad) else {
+            return true;
+        };
+
+        self.set_recording_hotkey(None);
+        match target {
+            HotkeyRecordTarget::ActionHotkey => {
+                let conflict = find_action_hotkey_conflict(
+                    &self.state.config.shortcuts.actions,
+                    self.state.selected_action_idx,
+                    &formatted,
+                );
+                if let Some(entry) = self
+                    .state
+                    .config
+                    .shortcuts
+                    .actions
+                    .get_mut(self.state.selected_action_idx)
+                {
+                    entry.hotkey = Some(formatted.clone());
+                    if entry.id == "toggle_record" {
+                        self.state.config.shortcuts.stop_record_hotkey = entry.hotkey.clone();
+                    }
+                }
+                match conflict {
+                    Some(other) => {
+                        self.state.script_status_msg = format!("已录制「{formatted}」⚠ 与动作「{other}」冲突！");
+                        self.state.script_status_tone = StatusTone::Warn;
+                    }
+                    None => {
+                        self.state.script_status_msg = format!("已录制快捷键：{formatted} ✓（点击「应用」或「确定」生效）");
+                        self.state.script_status_tone = StatusTone::Ok;
+                    }
+                }
+            }
+            HotkeyRecordTarget::BuiltInShortcut => {
+                let mut conflict = None;
+                if let Some(ref k) = self.state.selected_builtin_key
+                    && let Some(map) = builtin_map_mut(
+                        &mut self.state.config.builtin_shortcuts,
+                        self.state.builtin_subtab_idx,
+                    )
+                {
+                    conflict = find_builtin_shortcut_conflict(map, k, &formatted);
+                    map.insert(k.clone(), formatted.clone());
+                }
+                match conflict {
+                    Some(other) => {
+                        self.state.builtin_status_msg = format!("已录制「{formatted}」⚠ 与同组内「{other}」冲突！");
+                        self.state.builtin_status_tone = StatusTone::Warn;
+                    }
+                    None => {
+                        self.state.builtin_status_msg = format!("已录制内置快捷键：{formatted} ✓");
+                        self.state.builtin_status_tone = StatusTone::Ok;
+                    }
+                }
+            }
+        }
+        self.rebuild_layout();
+        self.invalidate(hwnd);
+        true
+    }
+
+    fn handle_char(&mut self, hwnd: HWND, code_unit: u16) {
+        if self.state.focused_input.is_none() {
+            return;
+        }
+        if (0xD800..=0xDBFF).contains(&code_unit) {
+            self.state.pending_high_surrogate = Some(code_unit);
+            return;
+        }
+        let ch = if let Some(hi) = self.state.pending_high_surrogate.take() {
+            if (0xDC00..=0xDFFF).contains(&code_unit) {
+                std::char::decode_utf16([hi, code_unit])
+                    .next()
+                    .and_then(Result::ok)
+            } else {
+                char::from_u32(code_unit as u32)
+            }
+        } else {
+            char::from_u32(code_unit as u32)
+        };
+        let Some(c) = ch else { return };
+        if c.is_control() {
+            return;
+        }
+        if self.state.edit_focused_insert_char(c) {
+            self.rebuild_layout();
+            self.invalidate(hwnd);
+        }
+    }
+
+    fn handle_keydown(&mut self, hwnd: HWND, vk: u16) {
+        let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+
+        if vk == VK_ESCAPE.0 {
+            if self.state.open_dropdown.is_some() {
+                self.state.open_dropdown = None;
+                self.invalidate(hwnd);
+                return;
+            }
+            if self.state.focused_input.is_some() {
+                self.state.blur_input();
+                self.sync_caret_timer(hwnd);
+                self.rebuild_layout();
+                self.invalidate(hwnd);
+                return;
+            }
+            self.set_recording_hotkey(None);
+            self.accepted = false;
+            self.closed = true;
+            return;
+        }
+
+        let Some(input_id) = self.state.focused_input else {
+            return;
+        };
+        let len = self.state.get_input_value(input_id).chars().count();
+        let mut mutated = false;
+
+        if ctrl && (vk == b'V' as u16) {
+            if let Some(pasted) = read_win32_clipboard_text(hwnd) {
+                mutated = self.state.edit_focused_paste(&pasted);
+            }
+        } else if ctrl && (vk == b'C' as u16) {
+            let full = self.state.get_input_value(input_id);
+            write_win32_clipboard_text(hwnd, &full);
+        } else if ctrl && (vk == b'A' as u16) {
+            let _ = self.state.edit_focused_select_all();
+        } else if vk == VK_BACK.0 {
+            mutated = self.state.edit_focused_backspace();
+        } else if vk == VK_DELETE.0 {
+            mutated = self.state.edit_focused_delete();
+        } else if vk == VK_LEFT.0 {
+            self.state.input_select_all = false;
+            self.state.caret_pos = self.state.caret_pos.saturating_sub(1);
+            self.state.caret_visible = true;
+        } else if vk == VK_RIGHT.0 {
+            self.state.input_select_all = false;
+            self.state.caret_pos = (self.state.caret_pos + 1).min(len);
+            self.state.caret_visible = true;
+        } else if vk == VK_HOME.0 {
+            self.state.input_select_all = false;
+            self.state.caret_pos = 0;
+            self.state.caret_visible = true;
+        } else if vk == VK_END.0 {
+            self.state.input_select_all = false;
+            self.state.caret_pos = len;
+            self.state.caret_visible = true;
+        } else if vk == VK_RETURN.0 {
+            if input_id == InputId::ActionScriptCode {
+                mutated = self.state.edit_focused_insert_char('\n');
+            } else {
+                self.state.blur_input();
+                self.sync_caret_timer(hwnd);
+                self.rebuild_layout();
+                self.invalidate(hwnd);
+                return;
+            }
+        }
+
+        if mutated {
+            self.rebuild_layout();
+        }
+        self.invalidate(hwnd);
+    }
+}
+
+/// Drains deferred modal dialogs, window-state transitions, and `SettingsHost` callbacks OUTSIDE
+/// `settings_wnd_proc` so no `RefCell` borrow is ever held across re-entrant Win32 calls or modal loops.
+fn drain_deferred_actions(
+    hwnd: HWND,
+    cell: &RefCell<LiveSettingsWindow>,
+    host: &mut dyn SettingsHost,
+) {
+    while let Some(action) = {
+        let mut win = cell.borrow_mut();
+        win.pending_actions.pop_front()
+    } {
+        match action {
+            DeferredAction::MinimizeWindow => unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            },
+            DeferredAction::ToggleMaximizeWindow => unsafe {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            },
+            DeferredAction::SyncDwmPolarity => {
+                let (is_dark, backdrop_active) = {
+                    let win = cell.borrow();
+                    (win.state.is_dark(), win.state.backdrop_active)
+                };
+                apply_win11_dwm_chrome(hwnd, is_dark, backdrop_active);
+            }
+            DeferredAction::SetHotkeyRecordingHost(now) => {
+                let should_notify = {
+                    let mut win = cell.borrow_mut();
+                    if win.last_host_recording != now {
+                        win.last_host_recording = now;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_notify {
+                    host.on_hotkey_recording_changed(now);
+                }
+            }
+            DeferredAction::RefreshTabHostData(tab_id) => match tab_id {
+                SettingsTabId::Performance => {
+                    let (ws, pv) = host.on_query_memory_kb();
+                    let mut win = cell.borrow_mut();
+                    win.state.mem_ws_kb = ws;
+                    win.state.mem_priv_kb = pv;
+                    win.rebuild_layout();
+                    win.invalidate(hwnd);
+                }
+                SettingsTabId::ShortcutsActions => {
+                    let (win_snip, msg) = host.on_check_prtsc_status();
+                    let mut win = cell.borrow_mut();
+                    win.state.prtsc_win_enabled = win_snip;
+                    win.state.prtsc_status_msg = msg;
+                    win.rebuild_layout();
+                    win.invalidate(hwnd);
+                }
+                _ => {}
+            },
+            DeferredAction::ApplyConfig => {
+                let cfg = {
+                    let mut win = cell.borrow_mut();
+                    win.state.commit_active_input_draft();
+                    win.state.config.clone()
+                };
+                host.on_apply_config(cfg);
+                let mut win = cell.borrow_mut();
+                win.rebuild_layout();
+                win.trigger_toast(hwnd, "配置已实时应用生效 ✓", StatusTone::Ok);
+                win.invalidate(hwnd);
+            }
+            DeferredAction::PickColor(target) => {
+                let (cur, include_alpha) = {
+                    let win = cell.borrow();
+                    match target {
+                        ColorPickerTarget::Accent => (win.state.config.appearance.accent_color, false),
+                        ColorPickerTarget::LockBorder => {
+                            (win.state.config.appearance.lock_border_color, false)
+                        }
+                        ColorPickerTarget::CaptureMask => {
+                            (win.state.config.appearance.capture_mask_color, true)
+                        }
+                        ColorPickerTarget::ClickThroughShadow => {
+                            (win.state.config.appearance.click_through_shadow_color, true)
+                        }
+                        ColorPickerTarget::SelectionBorder => (
+                            win.state
+                                .config
+                                .appearance
+                                .selection_border_color
+                                .unwrap_or(win.state.config.appearance.accent_color),
+                            false,
+                        ),
+                    }
+                };
+                if let Some(picked) = choose_color_win32(hwnd, cur) {
+                    let final_c = RgbaColor::rgba(
+                        picked.r,
+                        picked.g,
+                        picked.b,
+                        if include_alpha { cur.a } else { 255 },
+                    );
+                    let mut win = cell.borrow_mut();
+                    match target {
+                        ColorPickerTarget::Accent => win.state.config.appearance.accent_color = final_c,
+                        ColorPickerTarget::LockBorder => {
+                            win.state.config.appearance.lock_border_color = final_c
+                        }
+                        ColorPickerTarget::CaptureMask => {
+                            win.state.config.appearance.capture_mask_color = final_c
+                        }
+                        ColorPickerTarget::ClickThroughShadow => {
+                            win.state.config.appearance.click_through_shadow_color = final_c
+                        }
+                        ColorPickerTarget::SelectionBorder => {
+                            win.state.config.appearance.selection_border_color = Some(final_c)
+                        }
+                    }
+                    win.rebuild_layout();
+                    win.trigger_toast(
+                        hwnd,
+                        format!("已更新配色为 {}", format_rgba_hex(final_c, include_alpha)),
+                        StatusTone::Ok,
+                    );
+                    win.invalidate(hwnd);
+                }
+            }
+            DeferredAction::BrowseFolder(target) => {
+                let title = match target {
+                    FolderTarget::QuickSave => "选择快速保存目标目录",
+                    FolderTarget::QuickRecord => "选择快速录制保存目录",
+                    FolderTarget::AutoSave => "选择自动保存目标目录",
+                    FolderTarget::SyncFolder => "选择本地 / 网盘同步目录",
+                };
+                if let Some(dir) = browse_folder_win32(hwnd, title) {
+                    let mut win = cell.borrow_mut();
+                    match target {
+                        FolderTarget::QuickSave => {
+                            win.state.config.save.quick_save.path_template = replace_template_directory(
+                                &win.state.config.save.quick_save.path_template,
+                                &dir,
+                            );
+                        }
+                        FolderTarget::QuickRecord => {
+                            win.state.config.save.quick_record.path_template = replace_template_directory(
+                                &win.state.config.save.quick_record.path_template,
+                                &dir,
+                            );
+                        }
+                        FolderTarget::AutoSave => {
+                            win.state.config.save.auto_save.path_template = replace_template_directory(
+                                &win.state.config.save.auto_save.path_template,
+                                &dir,
+                            );
+                        }
+                        FolderTarget::SyncFolder => {
+                            if let CloudSyncBackend::SyncFolder { folder_path } =
+                                &mut win.state.config.sync.backend
+                            {
+                                *folder_path = dir.to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                    win.rebuild_layout();
+                    win.trigger_toast(hwnd, "已更新目标路径模板", StatusTone::Ok);
+                    win.invalidate(hwnd);
+                }
+            }
+            DeferredAction::OpenFolder(target) => {
+                let raw = {
+                    let win = cell.borrow();
+                    match target {
+                        FolderTarget::QuickSave => win.state.config.save.quick_save.path_template.clone(),
+                        FolderTarget::QuickRecord => {
+                            win.state.config.save.quick_record.path_template.clone()
+                        }
+                        FolderTarget::AutoSave => win.state.config.save.auto_save.path_template.clone(),
+                        FolderTarget::SyncFolder => win.state.get_input_value(InputId::SyncEndpoint),
+                    }
+                };
+                let folder = resolve_template_folder_for_open(&raw);
+                let _ = std::fs::create_dir_all(&folder);
+                open_uri_or_folder_win32(hwnd, &folder.to_string_lossy());
+            }
+            DeferredAction::Special(special) => match special {
+                SpecialAction::ClearAllGlobalMouse => {
+                    let mut win = cell.borrow_mut();
+                    let g = &mut win.state.config.global_mouse;
+                    g.capture_and_pin = MouseChord::NONE;
+                    g.capture_and_copy = MouseChord::NONE;
+                    g.capture_and_copy_text = MouseChord::NONE;
+                    g.capture_and_quick_save = MouseChord::NONE;
+                    g.capture_and_translate = MouseChord::NONE;
+                    g.capture_and_edit = MouseChord::NONE;
+                    g.capture_and_save = MouseChord::NONE;
+                    g.capture_long_shot = MouseChord::NONE;
+                    g.capture_gif = MouseChord::NONE;
+                    g.capture_formula = MouseChord::NONE;
+                    win.rebuild_layout();
+                    win.trigger_toast(hwnd, "已清除全部 10 项全局鼠标手势", StatusTone::Neutral);
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::TestSelectedScript => {
+                    let code = {
+                        let mut win = cell.borrow_mut();
+                        win.state.commit_active_input_draft();
+                        win.state.get_input_value(InputId::ActionScriptCode)
+                    };
+                    let res = host.on_test_script(&code);
+                    let mut win = cell.borrow_mut();
+                    match res {
+                        Ok(out) => {
+                            win.state.script_status_msg = format!("脚本运行成功 ✓：{out}");
+                            win.state.script_status_tone = StatusTone::Ok;
+                            win.trigger_toast(hwnd, "JavaScript 脚本测试通过 ✓", StatusTone::Ok);
+                        }
+                        Err(err) => {
+                            win.state.script_status_msg = format!("脚本运行出错：{err}");
+                            win.state.script_status_tone = StatusTone::Danger;
+                        }
+                    }
+                    win.rebuild_layout();
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::AddCustomScript => {
+                    let mut win = cell.borrow_mut();
+                    let idx = win.state.config.shortcuts.actions.len() + 1;
+                    win.state.config.shortcuts.actions.push(ActionShortcutEntry {
+                        id: format!("custom_{idx}"),
+                        name: format!("自定义动作 {idx}"),
+                        hotkey: None,
+                        show_in_tray_menu: true,
+                        ignore_apps: Vec::new(),
+                        script_code: "pixpin.screenShotAndPin();".into(),
+                        builtin: false,
+                    });
+                    win.state.selected_action_idx = win.state.config.shortcuts.actions.len() - 1;
+                    win.rebuild_layout();
+                    win.trigger_toast(hwnd, "已新建自定义 JS 脚本动作", StatusTone::Accent);
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::DeleteCustomScript => {
+                    let mut win = cell.borrow_mut();
+                    if win
+                        .state
+                        .config
+                        .shortcuts
+                        .actions
+                        .get(win.state.selected_action_idx)
+                        .is_some_and(|a| !a.builtin)
+                    {
+                        let idx = win.state.selected_action_idx;
+                        win.state.config.shortcuts.actions.remove(idx);
+                        if win.state.selected_action_idx > 0 {
+                            win.state.selected_action_idx -= 1;
+                        }
+                        win.rebuild_layout();
+                        win.trigger_toast(hwnd, "已删除所选自定义动作", StatusTone::Neutral);
+                    } else {
+                        win.trigger_toast(
+                            hwnd,
+                            "内置系统动作不可删除，可清除其快捷键",
+                            StatusTone::Warn,
+                        );
+                    }
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::ClearAllActionHotkeys => {
+                    let mut win = cell.borrow_mut();
+                    win.set_recording_hotkey(None);
+                    for entry in &mut win.state.config.shortcuts.actions {
+                        entry.hotkey = None;
+                    }
+                    win.state.config.shortcuts.stop_record_hotkey = None;
+                    win.state.script_status_msg = "已清除全部动作的全局快捷键绑定。".into();
+                    win.state.script_status_tone = StatusTone::Neutral;
+                    win.rebuild_layout();
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::ToggleWinPrtScSnipping => {
+                    let target_enable = !cell.borrow().state.prtsc_win_enabled;
+                    let toggle_res = host.on_toggle_prtsc_snipping(target_enable);
+                    let status_after = if toggle_res.is_ok() {
+                        Some(host.on_check_prtsc_status())
+                    } else {
+                        None
+                    };
+                    let mut win = cell.borrow_mut();
+                    match (toggle_res, status_after) {
+                        (Ok(msg), Some((win_snip, status_zh))) => {
+                            win.state.prtsc_win_enabled = win_snip;
+                            win.state.prtsc_status_msg = format!("{status_zh}（{msg}）");
+                            win.trigger_toast(hwnd, msg, StatusTone::Ok);
+                        }
+                        (Err(err), _) => {
+                            win.state.prtsc_status_msg = format!("切换失败：{err}");
+                            win.trigger_toast(
+                                hwnd,
+                                format!("切换 PrtSc 失败：{err}"),
+                                StatusTone::Danger,
+                            );
+                        }
+                        _ => {}
+                    }
+                    win.rebuild_layout();
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::OpenWinKeyboardSettings => {
+                    open_uri_or_folder_win32(hwnd, "ms-settings:easeofaccess-keyboard");
+                }
+                SpecialAction::CopyScriptReference => {
+                    write_win32_clipboard_text(hwnd, script_api_reference_text());
+                    let mut win = cell.borrow_mut();
+                    win.trigger_toast(hwnd, "已复制完整 JS API 速查文档到剪贴板 ✓", StatusTone::Ok);
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::TestTranslation => {
+                    let (tr_cfg, proxy_cfg) = {
+                        let mut win = cell.borrow_mut();
+                        win.state.commit_active_input_draft();
+                        (
+                            win.state.config.system.translation.clone(),
+                            win.state.config.system.proxy.clone(),
+                        )
+                    };
+                    let res = match host.on_test_translate(&tr_cfg) {
+                        Ok(ok) => Ok(ok),
+                        Err(e) if e.contains("未实现") => {
+                            let backend =
+                                ConfigurableTranslateBackend::new(tr_cfg.provider.clone())
+                                    .with_proxy(proxy_cfg);
+                            backend
+                                .translate_text(&TranslationRequest {
+                                    source_text: Some("Hello SwiftPin".into()),
+                                    source_lang: None,
+                                    target_lang: "zh-Hans".into(),
+                                    fallback_lang: Some("en".into()),
+                                    mode: TranslationMode::ImageToText,
+                                })
+                                .map(|r| {
+                                    format!(
+                                        "连接成功 ✓（{} → {}）：{}",
+                                        r.detected_source_lang,
+                                        translation_lang_label_zh(&r.effective_target_lang),
+                                        r.translated_text
+                                    )
+                                })
+                                .map_err(|err| err.to_string())
+                        }
+                        Err(e) => Err(e),
+                    };
+                    let mut win = cell.borrow_mut();
+                    match res {
+                        Ok(msg) => {
+                            win.state.translation_status_msg = msg;
+                            win.state.translation_status_tone = StatusTone::Ok;
+                            win.trigger_toast(hwnd, "翻译连通性测试成功 ✓", StatusTone::Ok);
+                        }
+                        Err(err) => {
+                            win.state.translation_status_msg = format!("翻译测试失败：{err}");
+                            win.state.translation_status_tone = StatusTone::Danger;
+                        }
+                    }
+                    win.rebuild_layout();
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::ExportConf => {
+                    if let Some(path) = browse_save_conf(hwnd) {
+                        let cfg = {
+                            let mut win = cell.borrow_mut();
+                            win.state.commit_active_input_draft();
+                            win.state.config.clone()
+                        };
+                        host.on_apply_config(cfg);
+                        let res = host.on_export_conf(&path);
+                        let mut win = cell.borrow_mut();
+                        match res {
+                            Ok(r) => {
+                                win.state.sync_status_msg = format!(
+                                    "已导出 {} 项可迁移配置（跳过 {} 项本机项）至 {}",
+                                    r.exported_keys,
+                                    r.skipped_local_keys,
+                                    r.output_path.display()
+                                );
+                                win.state.sync_status_tone = StatusTone::Ok;
+                                win.trigger_toast(
+                                    hwnd,
+                                    "便携配置 .swiftconf 导出成功 ✓",
+                                    StatusTone::Ok,
+                                );
+                            }
+                            Err(e) => {
+                                win.state.sync_status_msg = format!("导出配置失败：{e}");
+                                win.state.sync_status_tone = StatusTone::Danger;
+                            }
+                        }
+                        win.rebuild_layout();
+                        win.invalidate(hwnd);
+                    }
+                }
+                SpecialAction::ImportConf => {
+                    if let Some(path) = browse_open_conf(hwnd) {
+                        let res = host.on_import_conf(&path);
+                        let mut win = cell.borrow_mut();
+                        match res {
+                            Ok(r) => {
+                                #[cfg(has_sync)]
+                                {
+                                    let _ = crate::sync::import_portable_conf(
+                                        &mut win.state.config,
+                                        &path,
+                                    );
+                                }
+                                win.state.sync_status_msg = format!(
+                                    "已增量合并导入 {} 项可迁移配置（跳过 {} 项本机专属配置）。",
+                                    r.merged_keys, r.skipped_local_keys
+                                );
+                                win.state.sync_status_tone = StatusTone::Ok;
+                                win.trigger_toast(hwnd, "配置导入并合并完成 ✓", StatusTone::Ok);
+                            }
+                            Err(e) => {
+                                win.state.sync_status_msg = format!("导入配置失败：{e}");
+                                win.state.sync_status_tone = StatusTone::Danger;
+                            }
+                        }
+                        win.rebuild_layout();
+                        win.invalidate(hwnd);
+                    }
+                }
+                SpecialAction::SyncNow => {
+                    let cfg = {
+                        let mut win = cell.borrow_mut();
+                        win.state.commit_active_input_draft();
+                        win.state.config.clone()
+                    };
+                    host.on_apply_config(cfg);
+                    let res = host.on_sync_now();
+                    let mut win = cell.borrow_mut();
+                    match res {
+                        Ok(r) => {
+                            win.state.config.sync.last_sync_ms = Some(r.synced_at_ms);
+                            #[cfg(has_sync)]
+                            if r.pulled_keys > 0 {
+                                let _ = crate::sync::apply_remote_snapshot_to_config(
+                                    &mut win.state.config,
+                                );
+                            }
+                            win.state.sync_status_msg = format!(
+                                "同步完成（{}）— 上传 {} 项，拉取 {} 项，冲突 {} 项",
+                                r.backend_summary,
+                                r.pushed_keys,
+                                r.pulled_keys,
+                                r.conflicts_resolved
+                            );
+                            win.state.sync_status_tone = StatusTone::Ok;
+                            win.trigger_toast(hwnd, "云端配置同步成功 ✓", StatusTone::Ok);
+                        }
+                        Err(e) => {
+                            win.state.sync_status_msg = format!("云同步失败：{e}");
+                            win.state.sync_status_tone = StatusTone::Danger;
+                        }
+                    }
+                    win.rebuild_layout();
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::ProbeHwEncoders => {
+                    let encs = host.on_probe_hw_encoders();
+                    let (ws, pv) = host.on_query_memory_kb();
+                    let mut win = cell.borrow_mut();
+                    win.state.mem_ws_kb = ws;
+                    win.state.mem_priv_kb = pv;
+                    win.state.hw_encoders = Some(encs);
+                    win.rebuild_layout();
+                    win.trigger_toast(hwnd, "已完成本机硬件 H.264 编码器检测", StatusTone::Ok);
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::RefreshMemoryTelemetry => {
+                    let (ws, pv) = host.on_query_memory_kb();
+                    let mut win = cell.borrow_mut();
+                    win.state.mem_ws_kb = ws;
+                    win.state.mem_priv_kb = pv;
+                    win.rebuild_layout();
+                    win.trigger_toast(hwnd, "已刷新实时内存遥测数据", StatusTone::Accent);
+                    win.invalidate(hwnd);
+                }
+            },
+        }
+    }
+}
+
+fn apply_win11_dwm_chrome(hwnd: HWND, is_dark: bool, enable_acrylic: bool) -> bool {
+    unsafe {
+        // 1. Native Win11 rounded corners + drop shadow
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        // 2. Dark / Light DWM border & backdrop polarity
+        let dark_val = BOOL::from(is_dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const _ as *const c_void,
+            std::mem::size_of_val(&dark_val) as u32,
+        );
+        // 3. Extend glass sheet into entire client area
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        // 4. Win11 System Backdrop: Acrylic (`DWMSBT_TRANSIENTWINDOW`), fallback gracefully on Win10!
+        let backdrop = if enable_acrylic {
+            DWMSBT_TRANSIENTWINDOW
+        } else {
+            DWMSBT_NONE
+        };
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const c_void,
+            std::mem::size_of_val(&backdrop) as u32,
+        )
+        .is_ok()
+    }
+}
+
+/// Opens the lazy native Direct2D 1.1 + DirectWrite "Liquid Glass" 13-Tab Settings modal window.
+/// Returns `Ok(Some(updated_config))` if user clicked 确定, or `Ok(None)` on 取消/Close.
+/// All GPU/D2D/DWrite/DComp COM interfaces are created strictly lazily and released BEFORE returning!
+pub fn open_settings_window_modal(
+    initial_config: AppConfig,
+    initial_tab: Option<SettingsTabId>,
+    host: &mut dyn SettingsHost,
+) -> Result<Option<AppConfig>, SettingsUiError> {
+    let class_name = to_wide("SwiftPin_LiquidGlassSettings_v2");
+    let title = to_wide("SwiftPin 瞬贴 — 设置");
+
+    // SAFETY: Standard Win32 + COM + Direct2D 1.1 modal lifecycle with strict teardown order.
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let com_owned = com_hr.is_ok();
+        if !com_owned && com_hr != RPC_E_CHANGED_MODE {
+            return Err(SettingsUiError::Window(format!("CoInitializeEx 失败: {com_hr:?}")));
+        }
+
+        let result = run_settings_window_inner(
+            &class_name,
+            &title,
+            initial_config,
+            initial_tab,
+            host,
+        );
+
+        if com_owned {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+unsafe fn create_settings_hwnd(
+    class_name: &[u16],
+    title: &[u16],
+    hinst: HINSTANCE,
+    ex_style: WINDOW_EX_STYLE,
+    pos_x: i32,
+    pos_y: i32,
+    win_w: i32,
+    win_h: i32,
+) -> Result<HWND, SettingsUiError> {
+    unsafe {
+        CreateWindowExW(
+            ex_style,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
+            pos_x,
+            pos_y,
+            win_w,
+            win_h,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .map_err(|e| SettingsUiError::Window(format!("CreateWindowExW 失败: {e}")))
+    }
+}
+
+unsafe fn query_hwnd_metrics(hwnd: HWND) -> (f32, u32, u32, f32, f32) {
+    unsafe {
+        let win_dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+        let mut cr = RECT::default();
+        let _ = GetClientRect(hwnd, &mut cr);
+        let cw_px = (cr.right - cr.left).max(1) as u32;
+        let ch_px = (cr.bottom - cr.top).max(1) as u32;
+        let cw_dip = cw_px as f32 * 96.0 / win_dpi;
+        let ch_dip = ch_px as f32 * 96.0 / win_dpi;
+        (win_dpi, cw_px, ch_px, cw_dip, ch_dip)
+    }
+}
+
+unsafe fn run_settings_window_inner(
+    class_name: &[u16],
+    title: &[u16],
+    initial_config: AppConfig,
+    initial_tab: Option<SettingsTabId>,
+    host: &mut dyn SettingsHost,
+) -> Result<Option<AppConfig>, SettingsUiError> {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(PCWSTR::null())
+            .map_err(|e| SettingsUiError::Window(format!("GetModuleHandleW 失败: {e}")))?
+            .into();
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(settings_wnd_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(600);
+        let sys_dpi = (GetDpiForSystem() as f32).max(96.0);
+        let scale = sys_dpi / 96.0;
+        let win_w = ((DEFAULT_WIN_W * scale).round() as i32).min(screen_w - 32);
+        let win_h = ((DEFAULT_WIN_H * scale).round() as i32).min(screen_h - 48);
+        let pos_x = ((screen_w - win_w) / 2).max(16);
+        let pos_y = ((screen_h - win_h) / 2).max(16);
+
+        let active_tab = initial_tab.unwrap_or(SettingsTabId::System);
+        let (prtsc_win, prtsc_msg) = host.on_check_prtsc_status();
+        let (mem_ws, mem_priv) = host.on_query_memory_kb();
+        let font_pref = initial_config.appearance.theme_font.clone();
+
+        // Try WS_EX_NOREDIRECTIONBITMAP + DirectComposition first (required for Win11 DWM Acrylic).
+        // If DirectComposition fails, destroy that HWND and recreate a standard redirected HWND
+        // WITHOUT WS_EX_NOREDIRECTIONBITMAP so ID2D1HwndRenderTarget always renders visibly!
+        let (hwnd, renderer, supports_alpha, win_dpi, cw_dip, ch_dip) = {
+            let dcomp_attempt = create_settings_hwnd(
+                class_name,
+                title,
+                hinst,
+                WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                pos_x,
+                pos_y,
+                win_w,
+                win_h,
+            )
+            .and_then(|dcomp_hwnd| {
+                let (dpi, cw_px, ch_px, cw_dip, ch_dip) = query_hwnd_metrics(dcomp_hwnd);
+                match LiveRenderer::create_dcomp(dcomp_hwnd, cw_px, ch_px, dpi, &font_pref) {
+                    Ok(r) => Ok((dcomp_hwnd, r, true, dpi, cw_dip, ch_dip)),
+                    Err(err) => {
+                        let _ = DestroyWindow(dcomp_hwnd);
+                        Err(err)
+                    }
+                }
+            });
+
+            match dcomp_attempt {
+                Ok(ready) => ready,
+                Err(_) => {
+                    let fb_hwnd = create_settings_hwnd(
+                        class_name,
+                        title,
+                        hinst,
+                        WS_EX_APPWINDOW,
+                        pos_x,
+                        pos_y,
+                        win_w,
+                        win_h,
+                    )?;
+                    let (dpi, cw_px, ch_px, cw_dip, ch_dip) = query_hwnd_metrics(fb_hwnd);
+                    match LiveRenderer::create_hwnd_fallback(fb_hwnd, cw_px, ch_px, dpi, &font_pref) {
+                        Ok(r) => (fb_hwnd, r, false, dpi, cw_dip, ch_dip),
+                        Err(err) => {
+                            let _ = DestroyWindow(fb_hwnd);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut ui_state = SettingsUiState::new(
+            initial_config,
+            active_tab,
+            None,
+            prtsc_win,
+            prtsc_msg,
+            mem_ws,
+            mem_priv,
+        );
+        let acrylic_ok = supports_alpha && apply_win11_dwm_chrome(hwnd, ui_state.is_dark(), true);
+        ui_state.backdrop_active = acrylic_ok;
+        if !acrylic_ok {
+            let _ = apply_win11_dwm_chrome(hwnd, ui_state.is_dark(), false);
+        }
+
+        let initial_layout = build_page_layout(&ui_state, cw_dip, ch_dip);
+        let live_raw = Box::into_raw(Box::new(RefCell::new(LiveSettingsWindow {
+            state: ui_state,
+            dpi: win_dpi,
+            client_w_dip: cw_dip,
+            client_h_dip: ch_dip,
+            layout: initial_layout,
+            renderer: Some(renderer),
+            pending_actions: VecDeque::new(),
+            last_host_recording: false,
+            accepted: false,
+            closed: false,
+            tracking_mouse: false,
+            _reduced_motion: prefers_reduced_motion(),
+        })));
+        let live_cell: &RefCell<LiveSettingsWindow> = &*live_raw;
+
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, live_raw as isize);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        live_cell.borrow_mut().paint_now();
+        let _ = ShowWindow(hwnd, SW_SHOW);
+
+        let mut msg = MSG::default();
+        while !live_cell.borrow().closed {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret == 0 {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            if ret < 0 {
+                break;
+            }
+            // Intercept physical hotkeys while Hotkey Recorder is active
+            let is_recording = live_cell.borrow().state.recording_hotkey.is_some();
+            if is_recording
+                && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
+            {
+                let vk = (msg.wParam.0 & 0xFFFF) as u16;
+                let is_up = matches!(msg.message, WM_KEYUP | WM_SYSKEYUP);
+                let should_capture = if vk == VK_SNAPSHOT.0 { true } else { !is_up };
+                if should_capture {
+                    let is_ext = ((msg.lParam.0 as usize) & (1 << 24)) != 0;
+                    let handled = live_cell.borrow_mut().handle_recorded_key(hwnd, vk, is_ext);
+                    drain_deferred_actions(hwnd, live_cell, host);
+                    if handled {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            drain_deferred_actions(hwnd, live_cell, host);
+        }
+
+        // Strict teardown order: balance host recording state -> kill timers ->
+        // drop ALL GPU/COM resources -> clear userdata -> DestroyWindow -> reclaim Box!
+        {
+            let mut win = live_cell.borrow_mut();
+            win.set_recording_hotkey(None);
+        }
+        drain_deferred_actions(hwnd, live_cell, host);
+
+        let _ = KillTimer(Some(hwnd), TIMER_CARET_ID);
+        let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+        {
+            let mut win = live_cell.borrow_mut();
+            win.renderer = None;
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
+
+        let live = Box::from_raw(live_raw).into_inner();
+        if live.accepted {
+            Ok(Some(live.state.config))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+            if IsZoomed(hwnd).as_bool() {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    params.rgrc[0] = mi.rcWork;
+                }
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<LiveSettingsWindow>;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let cell = &*ptr;
+
+        match msg {
+            WM_PAINT => {
+                // BeginPaint may synchronously dispatch WM_ERASEBKGND/WM_NCPAINT: keep it outside RefCell borrow!
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                if let Ok(mut win) = cell.try_borrow_mut() {
+                    win.paint_now();
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                // Update DPI inside a scoped borrow, drop BEFORE SetWindowPos (which synchronously sends WM_SIZE/WM_NCCALCSIZE)!
+                let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
+                if let Ok(mut win) = cell.try_borrow_mut() {
+                    win.dpi = new_dpi;
+                }
+                let suggested = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let needs_capture = if let Ok(mut win) = cell.try_borrow_mut() {
+                    let scale = win.dpi / 96.0;
+                    let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                    let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                    win.state.pressed = hit_test_layout(&win.state, &win.layout, px, py);
+                    win.handle_click(hwnd, px, py)
+                } else {
+                    false
+                };
+                if needs_capture {
+                    SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let release_capture = if let Ok(mut win) = cell.try_borrow_mut() {
+                    let rel = win.state.dragging_slider.take().is_some()
+                        || win.state.dragging_scrollbar.take().is_some();
+                    if win.state.pressed.take().is_some() {
+                        win.invalidate(hwnd);
+                    }
+                    rel
+                } else {
+                    false
+                };
+                if release_capture {
+                    let _ = ReleaseCapture();
+                }
+                LRESULT(0)
+            }
+            _ => {
+                let Ok(mut win) = cell.try_borrow_mut() else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                match msg {
+                    WM_GETMINMAXINFO => {
+                        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                        let scale = win.dpi / 96.0;
+                        mmi.ptMinTrackSize.x = (MIN_WIN_W * scale).round() as i32;
+                        mmi.ptMinTrackSize.y = (MIN_WIN_H * scale).round() as i32;
+                        LRESULT(0)
+                    }
+                    WM_NCHITTEST => {
+                        let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                        let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        let mut pt = POINT { x: sx, y: sy };
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        let scale = win.dpi / 96.0;
+                        let dx = pt.x as f32 / scale;
+                        let dy = pt.y as f32 / scale;
+
+                        // 6 DIP outer resize edges when not maximized
+                        if !IsZoomed(hwnd).as_bool() {
+                            let b = 6.0;
+                            let left = dx < b;
+                            let right = dx >= win.client_w_dip - b;
+                            let top = dy < b;
+                            let bottom = dy >= win.client_h_dip - b;
+                            if top && left { return LRESULT(HTTOPLEFT as isize); }
+                            if top && right { return LRESULT(HTTOPRIGHT as isize); }
+                            if bottom && left { return LRESULT(HTBOTTOMLEFT as isize); }
+                            if bottom && right { return LRESULT(HTBOTTOMRIGHT as isize); }
+                            if left { return LRESULT(HTLEFT as isize); }
+                            if right { return LRESULT(HTRIGHT as isize); }
+                            if top { return LRESULT(HTTOP as isize); }
+                            if bottom { return LRESULT(HTBOTTOM as isize); }
+                        }
+
+                        // Draggable caption across Brand Header & empty Topbar areas
+                        let in_caption_bar =
+                            win.layout.brand_rect.contains(dx, dy)
+                                || win.layout.topbar_rect.contains(dx, dy);
+                        if in_caption_bar && hit_test_layout(&win.state, &win.layout, dx, dy).is_none() {
+                            return LRESULT(HTCAPTION as isize);
+                        }
+                        LRESULT(HTCLIENT as isize)
+                    }
+                    WM_SIZE => {
+                        let w_px = (lparam.0 & 0xFFFF) as u32;
+                        let h_px = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                        if w_px > 0 && h_px > 0 {
+                            let dpi = win.dpi;
+                            win.state.is_maximized = IsZoomed(hwnd).as_bool();
+                            win.client_w_dip = w_px as f32 * 96.0 / dpi;
+                            win.client_h_dip = h_px as f32 * 96.0 / dpi;
+                            if let Some(ref mut r) = win.renderer {
+                                r.resize(w_px, h_px, dpi);
+                            }
+                            win.rebuild_layout();
+                            win.paint_now();
+                        }
+                        LRESULT(0)
+                    }
+                    WM_MOUSEMOVE => {
+                        if !win.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            win.tracking_mouse = true;
+                        }
+                        let scale = win.dpi / 96.0;
+                        let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+
+                        if let Some(widx) = win.state.dragging_slider {
+                            win.update_slider_from_x(widx, px);
+                            win.invalidate(hwnd);
+                            return LRESULT(0);
+                        }
+                        if let Some((start_my, start_sy)) = win.state.dragging_scrollbar {
+                            if let (Some(track), Some(thumb)) =
+                                (win.layout.scrollbar_track, win.layout.scrollbar_thumb)
+                            {
+                                let avail = (track.h - thumb.h).max(1.0);
+                                let max_y =
+                                    (win.layout.content_h - win.layout.content_viewport.h).max(0.0);
+                                win.state.scroll_y =
+                                    (start_sy + (py - start_my) * (max_y / avail)).clamp(0.0, max_y);
+                                win.rebuild_layout();
+                                win.invalidate(hwnd);
+                            }
+                            return LRESULT(0);
+                        }
+
+                        let next_hover = hit_test_layout(&win.state, &win.layout, px, py);
+                        if next_hover != win.state.hover {
+                            win.state.hover = next_hover;
+                            win.invalidate(hwnd);
+                        }
+                        LRESULT(0)
+                    }
+                    WM_MOUSELEAVE => {
+                        win.tracking_mouse = false;
+                        if win.state.hover.is_some() {
+                            win.state.hover = None;
+                            win.invalidate(hwnd);
+                        }
+                        LRESULT(0)
+                    }
+                    WM_SETCURSOR => {
+                        if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                            let cur = match win.state.hover {
+                                Some(HitTarget::TextInput(_)) | Some(HitTarget::TopbarSearch) => {
+                                    IDC_IBEAM
+                                }
+                                Some(_) => IDC_HAND,
+                                None => IDC_ARROW,
+                            };
+                            if let Ok(hc) = LoadCursorW(None, cur) {
+                                SetCursor(Some(hc));
+                                return LRESULT(1);
+                            }
+                        }
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    }
+                    WM_LBUTTONDBLCLK => {
+                        let scale = win.dpi / 96.0;
+                        let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                        let in_cap = win.layout.brand_rect.contains(px, py)
+                            || win.layout.topbar_rect.contains(px, py);
+                        if in_cap && hit_test_layout(&win.state, &win.layout, px, py).is_none() {
+                            win.pending_actions
+                                .push_back(DeferredAction::ToggleMaximizeWindow);
+                        }
+                        LRESULT(0)
+                    }
+                    WM_MOUSEWHEEL => {
+                        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                        let steps = delta / 120.0;
+                        if let Some(ref mut dd) = win.state.open_dropdown {
+                            let max_vis = dropdown_max_visible(dd);
+                            let max_off = dd.options.len().saturating_sub(max_vis);
+                            if steps < 0.0 {
+                                dd.scroll_idx = (dd.scroll_idx + 1).min(max_off);
+                            } else if steps > 0.0 {
+                                dd.scroll_idx = dd.scroll_idx.saturating_sub(1);
+                            }
+                            win.invalidate(hwnd);
+                            return LRESULT(0);
+                        }
+                        let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                        let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        let mut pt = POINT { x: sx, y: sy };
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        let scale = win.dpi / 96.0;
+                        let dx = pt.x as f32 / scale;
+                        let dy = pt.y as f32 / scale;
+                        if win.layout.sidebar_nav_viewport.contains(dx, dy) {
+                            win.state.nav_scroll_y -= steps * 36.0;
+                        } else {
+                            win.state.scroll_y -= steps * 54.0;
+                        }
+                        win.rebuild_layout();
+                        win.invalidate(hwnd);
+                        LRESULT(0)
+                    }
+                    WM_CHAR => {
+                        win.handle_char(hwnd, (wparam.0 & 0xFFFF) as u16);
+                        LRESULT(0)
+                    }
+                    WM_KEYDOWN => {
+                        win.handle_keydown(hwnd, (wparam.0 & 0xFFFF) as u16);
+                        LRESULT(0)
+                    }
+                    WM_TIMER => {
+                        if wparam.0 == TIMER_CARET_ID {
+                            win.state.caret_visible = !win.state.caret_visible;
+                            win.invalidate(hwnd);
+                        } else if wparam.0 == TIMER_TOAST_ID {
+                            let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+                            win.state.toast = None;
+                            win.invalidate(hwnd);
+                        }
+                        LRESULT(0)
+                    }
+                    WM_ACTIVATE => {
+                        win.invalidate(hwnd);
+                        LRESULT(0)
+                    }
+                    WM_CLOSE => {
+                        win.set_recording_hotkey(None);
+                        win.closed = true;
+                        LRESULT(0)
+                    }
+                    WM_DESTROY => {
+                        win.closed = true;
+                        LRESULT(0)
+                    }
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Offline HiDPI WIC Direct2D 1.1 Screenshot Preview Renderer (`--preview-settings`)
+// ============================================================================
+
+/// Renders the exact Direct2D 1.1 + DirectWrite Liquid Glass Settings UI offscreen at
+/// `1020 × 700 DIP @ 150% DPI` (`1530 × 1050` px) onto an `IWICBitmap` render target and
+/// writes a crisp PNG to `out_path`. Releases every COM interface cleanly before returning!
+pub fn render_settings_preview_png(
+    config: &AppConfig,
+    out_path: &Path,
+    dark_override: Option<bool>,
+    tab_index: usize,
+) -> Result<(), SettingsUiError> {
+    let tab = SETTINGS_TABS
+        .get(tab_index.min(SETTINGS_TABS.len() - 1))
+        .map(|t| t.id)
+        .unwrap_or(SettingsTabId::System);
+
+    let dpi = 144.0f32; // 150% crisp HiDPI
+    let scale = dpi / 96.0;
+    let px_w = (DEFAULT_WIN_W * scale).round() as u32; // 1530
+    let px_h = (DEFAULT_WIN_H * scale).round() as u32; // 1050
+
+    let mut state = SettingsUiState::new(
+        config.clone(),
+        tab,
+        dark_override,
+        false,
+        "已接管 PrintScreen (Win11 截图工具占用已关闭)".into(),
+        4_380,
+        3_120,
+    );
+    state.hw_encoders = Some(vec![
+        "NVIDIA NVENC H.264 (Hardware)".into(),
+        "Intel QuickSync H.264 (Hardware)".into(),
+    ]);
+    let layout = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
+
+    // SAFETY: Creates isolated WIC + D2D1.1 + DirectWrite COM objects, renders, extracts RGBA, and drops all COM objects strictly BEFORE CoUninitialize!
+    let rgba = unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let com_owned = com_hr.is_ok();
+        if !com_owned && com_hr != RPC_E_CHANGED_MODE {
+            return Err(SettingsUiError::Window(format!(
+                "CoInitializeEx 失败: {com_hr:?}"
+            )));
+        }
+
+        let render_res = (|| -> Result<Vec<u8>, SettingsUiError> {
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(
+                    |e| SettingsUiError::Window(format!("创建 WIC 工厂失败: {e}")),
+                )?;
+            let bmp = wic
+                .CreateBitmap(px_w, px_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)
+                .map_err(|e| SettingsUiError::Window(format!("创建 WIC 位图失败: {e}")))?;
+
+            let opts = D2D1_FACTORY_OPTIONS {
+                debugLevel: D2D1_DEBUG_LEVEL_NONE,
+            };
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&opts))
+                    .map_err(|e| SettingsUiError::Window(format!("D2D1CreateFactory 失败: {e}")))?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| SettingsUiError::Window(format!("DWriteCreateFactory 失败: {e}")))?;
+            let fonts = FontSet::create(&dwrite, &config.appearance.theme_font)?;
+
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let rt: ID2D1RenderTarget = d2d_factory
+                .CreateWicBitmapRenderTarget(&bmp, &rt_props)
+                .map_err(|e| {
+                    SettingsUiError::Window(format!("CreateWicBitmapRenderTarget 失败: {e}"))
+                })?;
+
+            paint_settings_frame(&rt, &d2d_factory, &dwrite, &fonts, &state, &layout, scale, false)?;
+
+            // Drop render target & fonts before locking WIC bitmap for readback
+            drop(rt);
+            drop(fonts);
+
+            let rc = WICRect {
+                X: 0,
+                Y: 0,
+                Width: px_w as i32,
+                Height: px_h as i32,
+            };
+            let lock = bmp
+                .Lock(&rc, WICBitmapLockRead.0 as u32)
+                .map_err(|e| SettingsUiError::Window(format!("锁定 WIC 位图失败: {e}")))?;
+            let stride = lock
+                .GetStride()
+                .map_err(|e| SettingsUiError::Window(format!("GetStride 失败: {e}")))?
+                as usize;
+            let mut buf_size = 0u32;
+            let mut data_ptr: *mut u8 = std::ptr::null_mut();
+            lock.GetDataPointer(&mut buf_size, &mut data_ptr)
+                .map_err(|e| SettingsUiError::Window(format!("GetDataPointer 失败: {e}")))?;
+
+            let src = std::slice::from_raw_parts(data_ptr, buf_size as usize);
+            let mut out = vec![0u8; (px_w as usize) * (px_h as usize) * 4];
+            for y in 0..px_h as usize {
+                let row_src = &src[y * stride..y * stride + (px_w as usize) * 4];
+                let row_dst = &mut out[y * (px_w as usize) * 4..(y + 1) * (px_w as usize) * 4];
+                for x in 0..px_w as usize {
+                    let b = row_src[x * 4];
+                    let g = row_src[x * 4 + 1];
+                    let r = row_src[x * 4 + 2];
+                    let a = row_src[x * 4 + 3];
+                    if a == 255 {
+                        row_dst[x * 4] = r;
+                        row_dst[x * 4 + 1] = g;
+                        row_dst[x * 4 + 2] = b;
+                        row_dst[x * 4 + 3] = 255;
+                    } else if a == 0 {
+                        row_dst[x * 4..x * 4 + 4].fill(0);
+                    } else {
+                        let af = a as f32 / 255.0;
+                        row_dst[x * 4] = ((r as f32 / af).round()).clamp(0.0, 255.0) as u8;
+                        row_dst[x * 4 + 1] = ((g as f32 / af).round()).clamp(0.0, 255.0) as u8;
+                        row_dst[x * 4 + 2] = ((b as f32 / af).round()).clamp(0.0, 255.0) as u8;
+                        row_dst[x * 4 + 3] = a;
+                    }
+                }
+            }
+            drop(lock);
+            drop(bmp);
+            drop(dwrite);
+            drop(d2d_factory);
+            drop(wic);
+            Ok(out)
+        })();
+
+        if com_owned {
+            CoUninitialize();
+        }
+        render_res?
+    };
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::File::create(out_path)
+        .map_err(|e| SettingsUiError::Other(format!("创建 PNG 预览文件失败: {e}")))?;
+    let writer = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, px_w, px_h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut png_writer = encoder
+        .write_header()
+        .map_err(|e| SettingsUiError::Other(format!("写入 PNG 文件头失败: {e}")))?;
+    png_writer
+        .write_image_data(&rgba)
+        .map_err(|e| SettingsUiError::Other(format!("写入 PNG 像素数据失败: {e}")))?;
+    Ok(())
+}
+
+// ============================================================================
+// Win32 Native Helpers (Clipboard, Color Picker, Folder Browser, Conf Dialogs)
+// ============================================================================
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn read_win32_clipboard_text(owner: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return None;
+        }
+        let result = (|| -> Option<String> {
+            let h = GetClipboardData(CF_UNICODETEXT_ID).ok()?;
+            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0)) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 65_536 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0));
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+fn write_win32_clipboard_text(owner: HWND, text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let dst = GlobalLock(hmem) as *mut u16;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(
+                    CF_UNICODETEXT_ID,
+                    Some(windows::Win32::Foundation::HANDLE(hmem.0)),
+                );
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+fn choose_color_win32(owner: HWND, initial: RgbaColor) -> Option<RgbaColor> {
+    let mut custom_colors = [COLORREF(0x00FFFFFF); 16];
+    let init_ref = COLORREF(
+        (initial.r as u32) | ((initial.g as u32) << 8) | ((initial.b as u32) << 16),
+    );
+    let mut cc = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: init_ref,
+        lpCustColors: custom_colors.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN,
+        ..Default::default()
+    };
+    let ok = unsafe { ChooseColorW(&mut cc).as_bool() };
+    if ok {
+        let v = cc.rgbResult.0;
+        Some(RgbaColor::rgb(
+            (v & 0xFF) as u8,
+            ((v >> 8) & 0xFF) as u8,
+            ((v >> 16) & 0xFF) as u8,
+        ))
+    } else {
+        None
+    }
+}
+
+fn browse_folder_win32(owner: HWND, title: &str) -> Option<PathBuf> {
+    unsafe {
+        let modern = (|| -> Option<PathBuf> {
+            let dlg: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dlg.GetOptions().ok()?;
+            dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+            let title_w = to_wide(title);
+            let _ = dlg.SetTitle(PCWSTR(title_w.as_ptr()));
+            dlg.Show(Some(owner)).ok()?;
+            let item = dlg.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(pwstr.0 as *const c_void));
+            path
+        })();
+        if modern.is_some() {
+            return modern;
+        }
+        let title_w = to_wide(title);
+        let bi = BROWSEINFOW {
+            hwndOwner: owner,
+            lpszTitle: PCWSTR(title_w.as_ptr()),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..Default::default()
+        };
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 260];
+        let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
+        CoTaskMemFree(Some(pidl as *const c_void));
+        if ok {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+        } else {
+            None
+        }
+    }
+}
+
+fn open_uri_or_folder_win32(owner: HWND, target: &str) {
+    let verb = to_wide("open");
+    let target_w = to_wide(target);
+    unsafe {
+        let _ = ShellExecuteW(
+            Some(owner),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn browse_save_conf(owner: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = "SwiftPin 配置文件 (*.swiftconf)\0*.swiftconf\0PixPin 配置文件 (*.pixconf)\0*.pixconf\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let def_ext = to_wide("swiftconf");
+    let mut buf = vec![0u16; 1024];
+    for (dst, src) in buf.iter_mut().zip("swiftpin.swiftconf".encode_utf16()) {
+        *dst = src;
+    }
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
+    if ok {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+    } else {
+        None
+    }
+}
+
+fn browse_open_conf(owner: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = "SwiftPin / PixPin 配置文件 (*.swiftconf;*.pixconf)\0*.swiftconf;*.pixconf\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut buf = vec![0u16; 1024];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if ok {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// 7. Unit Tests (All Legacy Tests Preserved + Liquid Glass & Preview Tests)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3_sync_backend_fields_flush_bucket_and_region() {
+        let mut backend = CloudSyncBackend::S3 {
+            endpoint: String::new(),
+            bucket: String::new(),
+            region: "us-east-1".into(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            object_key: "swiftpin_cloud_sync.json".into(),
+        };
+        apply_sync_backend_fields(
+            &mut backend,
+            "https://s3.example.com",
+            "AKIA123",
+            "SECRET456",
+            "swiftpin-bucket",
+            "ap-northeast-1",
+        );
+        assert_eq!(
+            backend,
+            CloudSyncBackend::S3 {
+                endpoint: "https://s3.example.com".into(),
+                bucket: "swiftpin-bucket".into(),
+                region: "ap-northeast-1".into(),
+                access_key: "AKIA123".into(),
+                secret_key: "SECRET456".into(),
+                object_key: "swiftpin_cloud_sync.json".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn all_13_settings_tabs_and_chinese_metadata_complete() {
+        let tabs = settings_tabs();
+        assert_eq!(tabs.len(), 13);
+        let unique_ids: BTreeSet<&str> = tabs.iter().map(|t| t.key).collect();
+        assert_eq!(unique_ids.len(), 13);
+        assert_eq!(tabs[0].id, SettingsTabId::System);
+        assert_eq!(tabs[0].title_zh, "系统");
+        assert_eq!(tabs[1].title_zh, "外观");
+        assert_eq!(tabs[2].title_zh, "截图");
+        assert_eq!(tabs[3].title_zh, "贴图");
+        assert_eq!(tabs[4].title_zh, "标注");
+        assert_eq!(tabs[5].title_zh, "保存");
+        assert_eq!(tabs[6].id, SettingsTabId::PinMouse);
+        assert_eq!(tabs[6].title_zh, "鼠标");
+        assert_eq!(tabs[7].id, SettingsTabId::GlobalMouse);
+        assert_eq!(tabs[7].title_zh, "全局鼠标");
+        assert_eq!(tabs[8].title_zh, "快捷键 / 动作");
+        assert_eq!(tabs[9].title_zh, "内置快捷键");
+        assert_eq!(tabs[10].title_zh, "脚本");
+        assert_eq!(tabs[11].title_zh, "导出 / 导入与同步");
+        assert_eq!(tabs[12].id, SettingsTabId::Performance);
+        assert_eq!(tabs[12].title_zh, "性能与关于");
+
+        let cfg = AppConfig::default();
+        let pin_rows = pin_mouse_binding_rows(&cfg.pin_mouse);
+        assert_eq!(pin_rows.len(), 18);
+        assert_eq!(pin_rows[0].1, "缩放");
+        assert!(detect_pin_mouse_conflicts(&cfg.pin_mouse).is_empty());
+
+        let gm_rows = global_mouse_gesture_rows(&cfg.global_mouse);
+        assert_eq!(gm_rows.len(), 10);
+        assert_eq!(gm_rows[0].1, "截图并贴图");
+
+        let pages = builtin_shortcut_pages(&cfg.builtin_shortcuts);
+        assert_eq!(pages.len(), 8);
+        assert!(pages[0].0.contains("截图与贴图共用"));
+
+        assert!(script_api_reference_text().contains("destoryAllPin"));
+        assert!(script_api_reference_text().contains("toggleWindowTopmostUnderMouse"));
+        assert!(script_api_reference_text().contains("常用示例"));
+        assert_eq!(translation_lang_label_zh("zh-Hans"), "简体中文");
+        assert_eq!(translation_lang_label_zh("en"), "英语");
+        assert_eq!(resolve_ui_font_family(""), "Microsoft YaHei UI");
+    }
+
+    #[test]
+    fn dirty_field_detection_bold_toggle_and_restore_page_defaults() {
+        let mut cfg = AppConfig::default();
+        assert!(modified_config_keys(&cfg).is_empty());
+
+        cfg.appearance.selection_border_width = 10;
+        cfg.screenshot.history_limit = 500;
+        cfg.performance.residency = ResidencyProfile::HotStandby;
+
+        let dirty = modified_config_keys(&cfg);
+        assert!(dirty.contains(&"appearance.selection_border_width".to_string()));
+        assert!(dirty.contains(&"screenshot.history_limit".to_string()));
+        assert!(dirty.contains(&"performance.residency".to_string()));
+
+        assert!(should_bold_setting_key(&cfg, "appearance.selection_border_width"));
+        assert!(!should_bold_setting_key(&cfg, "pin.wheel_zoom_step_percent"));
+
+        cfg.sync.bold_non_default_items = false;
+        assert!(!should_bold_setting_key(&cfg, "appearance.selection_border_width"));
+
+        restore_page_defaults(&mut cfg, SettingsTabId::Appearance);
+        assert_eq!(
+            cfg.appearance.selection_border_width,
+            AppearanceSettings::default().selection_border_width
+        );
+        assert_eq!(cfg.screenshot.history_limit, 500);
+        assert_eq!(cfg.performance.residency, ResidencyProfile::HotStandby);
+
+        restore_all_defaults(&mut cfg);
+        assert!(modified_config_keys(&cfg).is_empty());
+    }
+
+    #[test]
+    fn mouse_chord_format_parse_bilingual_and_conflict_detection() {
+        let chord = parse_mouse_chord("Ctrl+Shift+RightDrag");
+        assert_eq!(format_mouse_chord(chord), "Ctrl+Shift+RightDrag");
+        assert_eq!(format_mouse_chord_zh(chord), "Ctrl+Shift+右键拖动");
+        assert_eq!(parse_mouse_chord("Ctrl+Shift+右键拖动"), chord);
+        assert_eq!(parse_mouse_chord("None"), MouseChord::NONE);
+        assert_eq!(parse_mouse_chord("无"), MouseChord::NONE);
+        assert_eq!(format_mouse_chord_zh(MouseChord::NONE), "无");
+
+        let mut bindings = PinMouseBindings::default();
+        bindings.destroy_pin = bindings.close_pin;
+        let conflicts = detect_pin_mouse_conflicts(&bindings);
+        assert_eq!(conflicts.len(), 1);
+
+        let parsed_color = parse_rgba_hex("#0485F7", 255).unwrap();
+        assert_eq!(format_rgba_hex(parsed_color, false), "#0485F7");
+        let parsed_alpha = parse_rgba_hex("#00000078", 255).unwrap();
+        assert_eq!(format_rgba_hex(parsed_alpha, true), "#00000078");
+    }
+
+    #[test]
+    fn hotkey_recorder_prtsc_conflict_detection_and_folder_template_helpers() {
+        assert_eq!(
+            format_recorded_hotkey(VK_SNAPSHOT.0, false, false, false, false, false),
+            Some("PrtSc".into())
+        );
+        assert_eq!(
+            format_recorded_hotkey(b'S' as u16, false, true, false, true, false),
+            Some("Shift+Win+S".into())
+        );
+        assert_eq!(
+            format_recorded_hotkey(0x74, false, false, false, false, false),
+            Some("F5".into())
+        );
+        assert_eq!(
+            format_recorded_hotkey(VK_SHIFT.0, false, true, false, false, false),
+            None
+        );
+
+        let cfg = AppConfig::default();
+        assert!(find_action_hotkey_conflict(&cfg.shortcuts.actions, 0, "PrtSc").is_some());
+        assert!(find_action_hotkey_conflict(&cfg.shortcuts.actions, 0, "Ctrl+Alt+F9").is_none());
+        assert!(find_builtin_shortcut_conflict(&cfg.builtin_shortcuts.shared, "save", "Ctrl+C").is_some());
+
+        let replaced = replace_template_directory(
+            r"$MyPictures$\SwiftPin\$yyyy-MM-dd$.png",
+            Path::new(r"D:\Captures"),
+        );
+        assert_eq!(replaced, r"D:\Captures\$yyyy-MM-dd$.png");
+
+        let mut pm = PinMouseBindings::default();
+        pm.close_pin = MouseChord {
+            modifiers: ModifierKeys::default(),
+            trigger: MouseTrigger::LeftClick,
+        };
+        let pm_msg = validate_pin_mouse_status(&pm);
+        assert!(pm_msg.contains("不支持无修饰左键单击"), "Unexpected msg: {pm_msg}");
+
+        let mut gm = GlobalMouseSettings::default();
+        gm.capture_and_save = MouseChord {
+            modifiers: ModifierKeys::default(),
+            trigger: MouseTrigger::LeftDrag,
+        };
+        let gm_msg = validate_global_mouse_status(&gm);
+        assert!(gm_msg.contains("全局手势必须包含修饰键"), "Unexpected msg: {gm_msg}");
+    }
+
+    #[test]
+    fn liquid_glass_layout_covers_all_13_tabs_and_cross_tab_search() {
+        let cfg = AppConfig::default();
+        for tab in settings_tabs() {
+            let state = SettingsUiState::new(
+                cfg.clone(),
+                tab.id,
+                Some(true),
+                false,
+                "已就绪".into(),
+                4096,
+                2048,
+            );
+            let layout = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
+            assert_eq!(layout.nav_rects.len(), 13);
+            assert!(!layout.cards.is_empty(), "Tab {:?} must emit glass cards", tab.id);
+            assert!(!layout.widgets.is_empty(), "Tab {:?} must emit widgets", tab.id);
+            assert_eq!(
+                hit_test_layout(&state, &layout, layout.btn_ok.x + 10.0, layout.btn_ok.y + 10.0),
+                Some(HitTarget::BottomOk)
+            );
+        }
+
+        // Cross-tab search from Tab 1 finds Tab 9's PrtSc setting
+        let mut search_state = SettingsUiState::new(
+            cfg,
+            SettingsTabId::System,
+            Some(true),
+            false,
+            "已就绪".into(),
+            4096,
+            2048,
+        );
+        search_state.search_query = "PrintScreen".into();
+        let search_layout = build_page_layout(&search_state, DEFAULT_WIN_W, DEFAULT_WIN_H);
+        assert!(search_layout.widgets.iter().any(|w| w.label.contains("PrintScreen")));
+
+        // Verify all 3 dark ambient glass tints + light theme tokens resolve distinctly
+        let dusk = GlassTheme::resolve(true, DarkGlassTint::Dusk);
+        let titanium = GlassTheme::resolve(true, DarkGlassTint::Titanium);
+        let warm = GlassTheme::resolve(true, DarkGlassTint::Warm);
+        let light = GlassTheme::resolve(false, DarkGlassTint::Dusk);
+        assert!(dusk.is_dark && titanium.is_dark && warm.is_dark && !light.is_dark);
+        assert_ne!(dusk.accent.r, warm.accent.r);
+        assert_ne!(dusk.shell_base[0].b, titanium.shell_base[0].b);
+    }
+
+    #[test]
+    fn offline_preview_png_renders_150pct_hidpi_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("swiftpin_glass_preview_{}.png", uuid::Uuid::new_v4()));
+        let cfg = AppConfig::default();
+        render_settings_preview_png(&cfg, &tmp, Some(true), 1).expect("render dark preview PNG");
+        let bytes = std::fs::read(&tmp).expect("read rendered PNG");
+        assert!(bytes.len() > 20_000, "PNG should contain rich rendered pixels");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn draft_input_editing_preserves_partial_chords_numbers_csv_select_all_and_hotkey_kbd_click() {
+        let mut state = SettingsUiState::new(
+            AppConfig::default(),
+            SettingsTabId::GlobalMouse,
+            Some(true),
+            false,
+            "已就绪".into(),
+            4096,
+            2048,
+        );
+
+        // 1. Mouse chord partial typing does NOT collapse to "无" mid-edit, and commits cleanly
+        state.focus_input(InputId::GlobalMouse(3));
+        assert!(state.edit_focused_select_all());
+        for c in "Win+左键".chars() {
+            assert!(state.edit_focused_insert_char(c));
+        }
+        assert_eq!(state.get_input_value(InputId::GlobalMouse(3)), "Win+左键");
+        for c in "拖动".chars() {
+            assert!(state.edit_focused_insert_char(c));
+        }
+        assert_eq!(state.get_input_value(InputId::GlobalMouse(3)), "Win+左键拖动");
+        state.blur_input();
+        assert_eq!(
+            format_mouse_chord_zh(state.config.global_mouse.capture_and_quick_save),
+            "Win+左键拖动"
+        );
+
+        // 2. Numeric input backspace & typing (e.g. "800" -> "80" -> "600") does NOT get stuck at 120
+        state.focus_input(InputId::PinPlainTextMaxWidth);
+        assert_eq!(state.get_input_value(InputId::PinPlainTextMaxWidth), "800");
+        assert!(state.edit_focused_backspace());
+        assert_eq!(state.get_input_value(InputId::PinPlainTextMaxWidth), "80");
+        assert!(state.edit_focused_select_all());
+        assert!(state.edit_focused_paste("600"));
+        state.blur_input();
+        assert_eq!(state.config.pin.plain_text_max_width, 600);
+
+        // 3. CSV ignore apps preserves trailing comma and spaces while typing
+        state.focus_input(InputId::GlobalMouseIgnoreApps);
+        assert!(state.edit_focused_paste("code.exe, "));
+        assert_eq!(state.get_input_value(InputId::GlobalMouseIgnoreApps), "code.exe, ");
+        assert!(state.edit_focused_paste("notepad.exe"));
+        state.blur_input();
+        assert_eq!(
+            state.config.global_mouse.ignore_apps,
+            vec!["code.exe".to_string(), "notepad.exe".to_string()]
+        );
+
+        // 4. Built-in action display name respects custom rename
+        state.active_tab = SettingsTabId::ShortcutsActions;
+        state.selected_action_idx = 0;
+        state.focus_input(InputId::ActionName);
+        assert!(state.edit_focused_select_all());
+        assert!(state.edit_focused_paste("极速截屏"));
+        state.blur_input();
+        assert_eq!(state.get_input_value(InputId::ActionName), "极速截屏");
+        assert_eq!(state.config.shortcuts.actions[0].name, "极速截屏");
+
+        // 5. Clicking the <kbd> area of HotkeyRecorder triggers HotkeyRecord (and Clear triggers HotkeyClear)
+        let layout0 = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
+        let hk_y = layout0
+            .widgets
+            .iter()
+            .find(|w| matches!(w.kind, WidgetKind::HotkeyRecorder { .. }))
+            .expect("HotkeyRecorder widget exists on ShortcutsActions tab")
+            .ctrl_rect
+            .y;
+        state.scroll_y = (hk_y - 120.0).max(0.0);
+        let layout = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
+        let hk_widget = layout
+            .widgets
+            .iter()
+            .find(|w| matches!(w.kind, WidgetKind::HotkeyRecorder { .. }))
+            .expect("HotkeyRecorder widget exists");
+        let click_x = hk_widget.ctrl_rect.x + 12.0;
+        let click_y = hk_widget.ctrl_rect.y + layout.content_viewport.y - state.scroll_y + 12.0;
+        assert_eq!(
+            hit_test_layout(&state, &layout, click_x, click_y),
+            Some(HitTarget::HotkeyRecord(HotkeyRecordTarget::ActionHotkey))
+        );
+        let clear_x = hk_widget.ctrl_rect.right() - 12.0;
+        assert_eq!(
+            hit_test_layout(&state, &layout, clear_x, click_y),
+            Some(HitTarget::HotkeyClear(HotkeyRecordTarget::ActionHotkey))
+        );
+    }
+}

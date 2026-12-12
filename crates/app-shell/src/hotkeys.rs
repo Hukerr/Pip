@@ -1,0 +1,952 @@
+//! Global Win32 Hotkey Manager (`RegisterHotKey` + lazy `WH_KEYBOARD_LL` fallback for `PrtSc`
+//! and conflicted shortcuts like `Win+Shift+S`), Windows 11 `PrintScreenKeyForSnippingEnabled`
+//! helpers, Wildcard Process Ignore Filter, Fullscreen D3D Game Detection
+//! (`QUNS_RUNNING_D3D_FULL_SCREEN` only), `toggleWindowTopmostUnderMouse`, and Copy-Macro Guard.
+
+use core_types::config::{
+    ActionShortcutEntry, BuiltInShortcutsConfig, ShortcutsAndActionsSettings,
+};
+use crossbeam_channel::bounded;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_VALUE_TYPE,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
+    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, GetWindowThreadProcessId, PeekMessageW, PostMessageW, PostThreadMessageW,
+    SetWindowPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint,
+    GA_ROOT, GWL_EXSTYLE, HHOOK, HWND_NOTOPMOST, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    MSG, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN,
+    WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WS_EX_TOPMOST,
+};
+
+/// Custom window message posted by the lazy `WH_KEYBOARD_LL` fallback hook when a conflicted
+/// hotkey (such as `PrtSc` owned by Windows 11 Snipping Tool or `Win+Shift+S`) is triggered.
+/// `wparam` carries the registered hotkey `id` (same ID space as `WM_HOTKEY`).
+pub const WM_APP_LL_HOTKEY: u32 = WM_APP + 25;
+
+const PRTSC_REG_SUBKEY: &str = r"Control Panel\Keyboard";
+const PRTSC_REG_VALUE: &str = "PrintScreenKeyForSnippingEnabled";
+const VK_SUPPRESS_START_MENU: VIRTUAL_KEY = VIRTUAL_KEY(0xFF);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParsedHotkey {
+    pub modifiers: u32,
+    pub vk: u32,
+}
+
+impl ParsedHotkey {
+    #[inline]
+    pub fn ctrl(&self) -> bool {
+        (self.modifiers & MOD_CONTROL.0) != 0
+    }
+    #[inline]
+    pub fn shift(&self) -> bool {
+        (self.modifiers & MOD_SHIFT.0) != 0
+    }
+    #[inline]
+    pub fn alt(&self) -> bool {
+        (self.modifiers & MOD_ALT.0) != 0
+    }
+    #[inline]
+    pub fn win(&self) -> bool {
+        (self.modifiers & MOD_WIN.0) != 0
+    }
+}
+
+/// Parse global hotkey strings like `"Ctrl+1"`, `"PrtSc"`, `"PrintScreen"`, `"SysRq"`,
+/// `"Win+Shift+S"`, `"Ctrl++"`, `"Ctrl+;"`, `"Ctrl+Numpad0"`, `"Pause"`, `"F12"`.
+///
+/// Rejects invalid tokens (`"Ctrl+Bogus+A"`), duplicate main keys (`"Ctrl+A+B"`), and
+/// modifier-only specs (`"Ctrl"`).
+pub fn parse_hotkey(spec: &str) -> Option<ParsedHotkey> {
+    let chord = BuiltInShortcutsConfig::parse_chord(spec)?;
+    // Global hotkeys require a non-modifier primary key.
+    if matches!(chord.vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+        return None;
+    }
+    let mut mods = MOD_NOREPEAT.0;
+    if chord.ctrl {
+        mods |= MOD_CONTROL.0;
+    }
+    if chord.shift {
+        mods |= MOD_SHIFT.0;
+    }
+    if chord.alt {
+        mods |= MOD_ALT.0;
+    }
+    if chord.win {
+        mods |= MOD_WIN.0;
+    }
+    Some(ParsedHotkey {
+        modifiers: mods,
+        vk: chord.vk as u32,
+    })
+}
+
+/// Query Windows 11 `HKCU\Control Panel\Keyboard\PrintScreenKeyForSnippingEnabled`.
+/// Returns `true` when Windows Snipping Tool is configured to intercept the `PrtSc` key.
+pub fn query_win11_prtsc_snipping_enabled() -> bool {
+    unsafe {
+        let sub_w = to_wide(PRTSC_REG_SUBKEY);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_w.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let val_w = to_wide(PRTSC_REG_VALUE);
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut data = 0u32;
+        let mut data_len = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some((&mut data as *mut u32) as *mut u8),
+            Some(&mut data_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok && reg_type == REG_DWORD && data != 0
+    }
+}
+
+/// Set Windows 11 `HKCU\Control Panel\Keyboard\PrintScreenKeyForSnippingEnabled` (`0` or `1`).
+pub fn set_win11_prtsc_snipping_enabled(enabled: bool) -> Result<(), String> {
+    unsafe {
+        let sub_w = to_wide(PRTSC_REG_SUBKEY);
+        let mut hkey = HKEY::default();
+        let st = RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()), &mut hkey);
+        if st.is_err() {
+            return Err(format!("打开键盘注册表项失败: {st:?}"));
+        }
+        let val_w = to_wide(PRTSC_REG_VALUE);
+        let dword: u32 = if enabled { 1 } else { 0 };
+        let bytes = dword.to_le_bytes();
+        let res = RegSetValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            Some(0),
+            REG_DWORD,
+            Some(&bytes),
+        );
+        let _ = RegCloseKey(hkey);
+        if res.is_err() {
+            Err(format!("写入 PrintScreen 注册表项失败: {res:?}"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Return `(win11_snipping_claims_prtsc, status_zh)` for Settings Tab 9 display.
+pub fn describe_prtsc_status(intercept_enabled: bool, ll_fallback_active: bool) -> (bool, String) {
+    let win_snipping = query_win11_prtsc_snipping_enabled();
+    let msg = if !intercept_enabled {
+        if win_snipping {
+            "系统截图工具当前接管 PrtSc（瞬贴未接管）".to_string()
+        } else {
+            "PrtSc 接管已关闭（仅当快捷键绑定 PrtSc 时生效）".to_string()
+        }
+    } else if win_snipping {
+        if ll_fallback_active {
+            "Windows 11 截图工具占用 PrtSc — 瞬贴已通过低级钩子自动接管".to_string()
+        } else {
+            "检测到 Windows 11 截图工具占用 PrtSc，应用后将自动启用低级钩子接管".to_string()
+        }
+    } else if ll_fallback_active {
+        "PrtSc 已由瞬贴通过低级钩子接管（绕过其他程序冲突）".to_string()
+    } else {
+        "PrtSc 已就绪（瞬贴已原生零开销注册，Windows 截图工具未占用）".to_string()
+    };
+    (win_snipping, msg)
+}
+
+/// Case-insensitive wildcard matcher (`*` and `?`) for process names & full executable paths.
+pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Check whether a process name or full path matches any entry in an ignore list.
+pub fn is_process_ignored(ignore_list: &[String], process_name: &str, full_path: &str) -> bool {
+    ignore_list.iter().any(|raw| {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            return false;
+        }
+        if pat.contains('\\') || pat.contains('/') {
+            wildcard_match_ci(pat, full_path)
+        } else {
+            wildcard_match_ci(pat, process_name)
+                || wildcard_match_ci(&format!("{pat}.exe"), process_name)
+        }
+    })
+}
+
+/// Query `(process_name, full_exe_path)` for a given HWND.
+pub fn query_window_process(hwnd: HWND) -> Option<(String, String)> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            hproc,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(hproc);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = full
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&full)
+            .to_string();
+        Some((name, full))
+    }
+}
+
+/// Returns `true` ONLY when Windows reports an exclusive fullscreen Direct3D game
+/// (`QUNS_RUNNING_D3D_FULL_SCREEN`). Never treats `QUNS_BUSY` (fullscreen browser/video/IDE)
+/// as a game so hotkeys stay responsive everywhere else!
+pub fn is_fullscreen_game_active() -> bool {
+    unsafe {
+        matches!(
+            SHQueryUserNotificationState(),
+            Ok(QUNS_RUNNING_D3D_FULL_SCREEN)
+        )
+    }
+}
+
+/// Toggle `WS_EX_TOPMOST` on the top-level window currently under the mouse cursor
+/// (matching PixPin's `pixpin.toggleWindowTopmostUnderMouse()`).
+pub fn toggle_window_topmost_under_mouse() -> bool {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let child = WindowFromPoint(pt);
+        if child.is_invalid() {
+            return false;
+        }
+        let root = GetAncestor(child, GA_ROOT);
+        let target = if root.is_invalid() { child } else { root };
+        let ex = GetWindowLongPtrW(target, GWL_EXSTYLE) as u32;
+        let is_topmost = (ex & WS_EX_TOPMOST.0) != 0;
+        let insert_after = if is_topmost {
+            HWND_NOTOPMOST
+        } else {
+            HWND_TOPMOST
+        };
+        SetWindowPos(
+            target,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .is_ok()
+    }
+}
+
+// ============================================================================
+// Lazy `WH_KEYBOARD_LL` Fallback Hook (0 threads spawned unless actually needed)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LlHotkeyBinding {
+    pub id: i32,
+    pub parsed: ParsedHotkey,
+}
+
+/// Pure unit-testable matcher used by the `WH_KEYBOARD_LL` hook callback.
+pub fn match_ll_binding(
+    bindings: &[LlHotkeyBinding],
+    vk: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    win: bool,
+) -> Option<LlHotkeyBinding> {
+    bindings.iter().copied().find(|b| {
+        b.parsed.vk == vk
+            && b.parsed.ctrl() == ctrl
+            && b.parsed.shift() == shift
+            && b.parsed.alt() == alt
+            && b.parsed.win() == win
+    })
+}
+
+struct LlHookShared {
+    notify_hwnd: isize,
+    bindings: Vec<LlHotkeyBinding>,
+    disabled: bool,
+    pressed_vks: [bool; 256],
+}
+
+static LL_HOOK_STATE: Mutex<Option<Arc<Mutex<LlHookShared>>>> = Mutex::new(None);
+static LL_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct KeyboardLlFallback {
+    thread_id: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
+    exited_flag: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    shared: Arc<Mutex<LlHookShared>>,
+}
+
+impl KeyboardLlFallback {
+    fn start(
+        notify_hwnd: HWND,
+        bindings: Vec<LlHotkeyBinding>,
+        disabled: bool,
+    ) -> Result<Self, String> {
+        let shared = Arc::new(Mutex::new(LlHookShared {
+            notify_hwnd: notify_hwnd.0 as isize,
+            bindings,
+            disabled,
+            pressed_vks: [false; 256],
+        }));
+        *LL_HOOK_STATE.lock() = Some(Arc::clone(&shared));
+        LL_HOOK_ACTIVE.store(true, Ordering::Release);
+
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let exited_flag = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = bounded::<Result<(), String>>(1);
+
+        let tid_c = Arc::clone(&thread_id);
+        let stop_c = Arc::clone(&stop_flag);
+        let exit_c = Arc::clone(&exited_flag);
+
+        let join = thread::Builder::new()
+            .name("swiftpin-hotkey-ll".into())
+            .spawn(move || {
+                struct ExitGuard(Arc<AtomicBool>);
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        LL_HOOK_ACTIVE.store(false, Ordering::Release);
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _guard = ExitGuard(exit_c);
+
+                unsafe {
+                    let tid = GetCurrentThreadId();
+                    tid_c.store(tid, Ordering::Release);
+
+                    // Allocate thread message queue BEFORE signaling readiness (zero shutdown race!)
+                    let mut msg = MSG::default();
+                    let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+
+                    let hook =
+                        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), None, 0) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(format!("安装低级键盘钩子失败: {e}")));
+                                return;
+                            }
+                        };
+                    let _ = ready_tx.send(Ok(()));
+
+                    while !stop_c.load(Ordering::Acquire) {
+                        let ret = GetMessageW(&mut msg, None, 0, 0).0;
+                        if ret <= 0 {
+                            break;
+                        }
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+            })
+            .map_err(|e| format!("启动低级键盘钩子线程失败: {e}"))?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(Self {
+                thread_id,
+                stop_flag,
+                exited_flag,
+                join: Some(join),
+                shared,
+            }),
+            Ok(Err(e)) => {
+                LL_HOOK_ACTIVE.store(false, Ordering::Release);
+                *LL_HOOK_STATE.lock() = None;
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => {
+                LL_HOOK_ACTIVE.store(false, Ordering::Release);
+                *LL_HOOK_STATE.lock() = None;
+                Err("低级键盘钩子初始化超时".into())
+            }
+        }
+    }
+
+    fn set_disabled(&self, disabled: bool) {
+        self.shared.lock().disabled = disabled;
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        LL_HOOK_ACTIVE.store(false, Ordering::Release);
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            for _ in 0..20 {
+                if self.exited_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+        *LL_HOOK_STATE.lock() = None;
+    }
+}
+
+impl Drop for KeyboardLlFallback {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn suppress_win_start_menu_ll() {
+    let make = |up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_SUPPRESS_START_MENU,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [make(false), make(true)];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+unsafe extern "system" fn keyboard_ll_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && LL_HOOK_ACTIVE.load(Ordering::Relaxed) && lparam.0 != 0 {
+        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        // Ignore injected synthetic events to avoid recursion or swallowing SendInput!
+        if (info.flags.0 & LLKHF_INJECTED.0) == 0 {
+            let vk = info.vkCode;
+            let msg = wparam.0 as u32;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+            if (is_down || is_up) && vk < 256 {
+                if let Some(shared_arc) = LL_HOOK_STATE.lock().as_ref().cloned() {
+                    let mut st = shared_arc.lock();
+                    if is_up {
+                        if st.pressed_vks[vk as usize] {
+                            st.pressed_vks[vk as usize] = false;
+                            // Swallow paired keyup for a key we swallowed on keydown!
+                            return LRESULT(1);
+                        }
+                    } else if is_down && !st.disabled {
+                        let down =
+                            |k: i32| unsafe { (GetAsyncKeyState(k) as u16 & 0x8000) != 0 };
+                        let ctrl = down(VK_CONTROL.0 as i32);
+                        let shift = down(VK_SHIFT.0 as i32);
+                        let alt = down(VK_MENU.0 as i32);
+                        let win = down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32);
+
+                        if let Some(binding) = match_ll_binding(&st.bindings, vk, ctrl, shift, alt, win)
+                        {
+                            let already_held = st.pressed_vks[vk as usize];
+                            st.pressed_vks[vk as usize] = true;
+                            if !already_held {
+                                if binding.parsed.win() {
+                                    suppress_win_start_menu_ll();
+                                }
+                                if st.notify_hwnd != 0 {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(st.notify_hwnd as *mut _)),
+                                            WM_APP_LL_HOTKEY,
+                                            WPARAM(binding.id as usize),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            }
+                            // Swallow key so Windows Snipping Tool / Explorer / OneDrive never steals it!
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
+}
+
+// ============================================================================
+// HotkeyManager
+// ============================================================================
+
+/// Returns `true` when a hotkey that failed `RegisterHotKey` should fall back to the lazy
+/// `WH_KEYBOARD_LL` hook (`PrtSc` when takeover is enabled, or `Win+Shift+S`).
+/// Regular user shortcuts (e.g. `Ctrl+1`) return `false` so genuine conflicts surface cleanly!
+pub fn is_ll_fallback_eligible(parsed: ParsedHotkey, intercept_print_screen: bool) -> bool {
+    let is_prtsc = parsed.vk == VK_SNAPSHOT.0 as u32;
+    (is_prtsc && intercept_print_screen)
+        || (parsed.win() && parsed.shift() && parsed.vk == b'S' as u32)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HotkeyRegistrationReport {
+    pub registered: usize,
+    pub ll_fallback_count: usize,
+    pub conflicts: Vec<(String, String)>, // (action_id, hotkey_spec)
+}
+
+/// Manages Win32 `RegisterHotKey` + automatic lazy `WH_KEYBOARD_LL` fallback lifecycle.
+pub struct HotkeyManager {
+    hwnd: HWND,
+    id_to_action: HashMap<i32, ActionShortcutEntry>,
+    register_ids: Vec<i32>,
+    ll_fallback: Option<KeyboardLlFallback>,
+    next_id: i32,
+    pub disabled: bool,
+}
+
+impl HotkeyManager {
+    pub fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            id_to_action: HashMap::new(),
+            register_ids: Vec::new(),
+            ll_fallback: None,
+            next_id: 100,
+            disabled: false,
+        }
+    }
+
+    pub fn is_ll_fallback_active(&self) -> bool {
+        self.ll_fallback.is_some()
+    }
+
+    pub fn hotkey_id_for_action(&self, action_id: &str) -> Option<i32> {
+        self.id_to_action
+            .iter()
+            .find_map(|(&id, entry)| (entry.id == action_id).then_some(id))
+    }
+
+    pub fn set_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
+        if let Some(ref ll) = self.ll_fallback {
+            ll.set_disabled(disabled);
+        }
+    }
+
+    pub fn unregister_all(&mut self) {
+        self.ll_fallback = None;
+        for id in self.register_ids.drain(..) {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), id);
+            }
+        }
+        self.id_to_action.clear();
+        // Reset hotkey ID counter so repeated reloads never exceed Win32's 0xBFFF limit!
+        self.next_id = 100;
+    }
+
+    pub fn reload(&mut self, settings: &ShortcutsAndActionsSettings) -> HotkeyRegistrationReport {
+        self.unregister_all();
+        let mut report = HotkeyRegistrationReport::default();
+        let mut ll_candidates: Vec<(LlHotkeyBinding, ActionShortcutEntry, String)> = Vec::new();
+        let win11_claims_prtsc = query_win11_prtsc_snipping_enabled();
+
+        for action in &settings.actions {
+            if action.id == "capture_prtsc" && !settings.intercept_print_screen {
+                continue;
+            }
+            let Some(hk_str) = action.hotkey.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(parsed) = parse_hotkey(hk_str) else {
+                report
+                    .conflicts
+                    .push((action.id.clone(), format!("{hk_str} (无效快捷键)")));
+                continue;
+            };
+
+            let id = self.next_id;
+            self.next_id += 1;
+
+            let is_prtsc = parsed.vk == VK_SNAPSHOT.0 as u32;
+            let force_ll_for_prtsc =
+                is_prtsc && settings.intercept_print_screen && win11_claims_prtsc;
+
+            if !force_ll_for_prtsc {
+                let ok = unsafe {
+                    RegisterHotKey(
+                        Some(self.hwnd),
+                        id,
+                        HOT_KEY_MODIFIERS(parsed.modifiers),
+                        parsed.vk,
+                    )
+                    .is_ok()
+                };
+                if ok {
+                    self.register_ids.push(id);
+                    self.id_to_action.insert(id, action.clone());
+                    report.registered += 1;
+                    continue;
+                }
+            }
+
+            // `RegisterHotKey` failed (or Windows 11 Snipping Tool claims PrtSc):
+            // queue ONLY PrtSc (when takeover enabled) and Win+Shift+S for lazy `WH_KEYBOARD_LL`
+            // fallback; all other genuine conflicts (e.g. Ctrl+1) surface in `report.conflicts`!
+            let eligible_for_ll = !self.hwnd.is_invalid()
+                && is_ll_fallback_eligible(parsed, settings.intercept_print_screen);
+            if eligible_for_ll {
+                ll_candidates.push((
+                    LlHotkeyBinding { id, parsed },
+                    action.clone(),
+                    hk_str.to_string(),
+                ));
+            } else {
+                report.conflicts.push((action.id.clone(), hk_str.to_string()));
+            }
+        }
+
+        if !ll_candidates.is_empty() {
+            let bindings: Vec<LlHotkeyBinding> = ll_candidates.iter().map(|(b, _, _)| *b).collect();
+            match KeyboardLlFallback::start(self.hwnd, bindings, self.disabled) {
+                Ok(hook) => {
+                    self.ll_fallback = Some(hook);
+                    for (binding, action, _) in ll_candidates {
+                        self.id_to_action.insert(binding.id, action);
+                        report.registered += 1;
+                        report.ll_fallback_count += 1;
+                    }
+                }
+                Err(_) => {
+                    for (_, action, spec) in ll_candidates {
+                        report.conflicts.push((action.id, spec));
+                    }
+                }
+            }
+        }
+
+        report
+    }
+
+    /// Resolve a `WM_HOTKEY` or `WM_APP_LL_HOTKEY` id while enforcing disable state,
+    /// exclusive fullscreen D3D game suppression, and global/per-action process ignore lists.
+    pub fn resolve_triggered(
+        &self,
+        hotkey_id: i32,
+        settings: &ShortcutsAndActionsSettings,
+    ) -> Option<&ActionShortcutEntry> {
+        let entry = self.id_to_action.get(&hotkey_id)?;
+        // Always allow the "disable_hotkeys" toggle itself to re-enable shortcuts!
+        if self.disabled && entry.id != "disable_hotkeys" {
+            return None;
+        }
+        if settings.disable_in_fullscreen_games
+            && entry.id != "disable_hotkeys"
+            && is_fullscreen_game_active()
+        {
+            return None;
+        }
+        if !settings.global_ignore_apps.is_empty() || !entry.ignore_apps.is_empty() {
+            let fg = unsafe { GetForegroundWindow() };
+            if let Some((proc_name, full_path)) = query_window_process(fg) {
+                if is_process_ignored(&settings.global_ignore_apps, &proc_name, &full_path)
+                    || is_process_ignored(&entry.ignore_apps, &proc_name, &full_path)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(entry)
+    }
+}
+
+impl Drop for HotkeyManager {
+    fn drop(&mut self) {
+        self.unregister_all();
+    }
+}
+
+/// Map built-in action IDs to their idiomatic Simplified Chinese display names.
+pub fn builtin_action_display_name(action_id: &str) -> Option<&'static str> {
+    match action_id {
+        "screenshot" => Some("截图"),
+        "capture_prtsc" => Some("快速截图 (PrtSc)"),
+        "custom_delay_shot" => Some("自定义 / 延时截图"),
+        "shot_and_copy" => Some("截图并复制"),
+        "toggle_record" => Some("开始/停止录屏"),
+        "pause_record" => Some("暂停/继续录屏"),
+        "pin_clipboard" => Some("贴图"),
+        "restore_pin" => Some("恢复上次关闭的贴图"),
+        "switch_pin_group" => Some("切换贴图分组"),
+        "close_all_pins" => Some("关闭所有贴图"),
+        "toggle_hide_all_pins" => Some("隐藏/显示所有贴图"),
+        "toggle_hide_other_pins" => Some("隐藏/显示选中以外的贴图"),
+        "pin_selected_file" => Some("贴图当前选中文件"),
+        "toggle_click_through" => Some("开启/关闭鼠标穿透"),
+        "disable_hotkeys" => Some("禁用全局快捷键"),
+        _ => None,
+    }
+}
+
+/// Format hotkey registration conflicts into a concise Simplified Chinese summary.
+pub fn format_hotkey_conflicts(
+    report: &HotkeyRegistrationReport,
+    settings: &ShortcutsAndActionsSettings,
+) -> String {
+    report
+        .conflicts
+        .iter()
+        .map(|(id, spec)| {
+            let label = settings
+                .actions
+                .iter()
+                .find(|a| a.id == *id)
+                .map(|a| a.name.as_str())
+                .or_else(|| builtin_action_display_name(id))
+                .unwrap_or(id.as_str());
+            format!("{label} ({spec})")
+        })
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+/// Filters synthetic `Ctrl+C` macros emitted immediately after mouse-up by selection translators.
+#[derive(Debug, Default)]
+pub struct CopyMacroGuard {
+    last_mouse_up: Option<Instant>,
+}
+
+impl CopyMacroGuard {
+    pub fn record_mouse_up(&mut self, now: Instant) {
+        self.last_mouse_up = Some(now);
+    }
+
+    pub fn should_ignore_synthetic_copy(&self, enabled: bool, now: Instant) -> bool {
+        if !enabled {
+            return false;
+        }
+        self.last_mouse_up
+            .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(180))
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_parser_handles_prtsc_oem_numpad_and_rejects_invalid() {
+        for spec in ["PrtSc", "PrintScreen", "Print", "SysRq", "PrtScr", "PrtScn"] {
+            let h = parse_hotkey(spec).unwrap_or_else(|| panic!("should parse {spec}"));
+            assert_eq!(h.vk, VK_SNAPSHOT.0 as u32);
+        }
+
+        let plus = parse_hotkey("Ctrl++").unwrap();
+        assert_eq!(plus.vk, 0xBB);
+        assert!(plus.ctrl());
+
+        let pause = parse_hotkey("Pause").unwrap();
+        assert_eq!(pause.vk, 0x13);
+
+        let semi = parse_hotkey("Ctrl+;").unwrap();
+        assert_eq!(semi.vk, 0xBA);
+        let slash = parse_hotkey("Ctrl+/").unwrap();
+        assert_eq!(slash.vk, 0xBF);
+        let bslash = parse_hotkey(r"Ctrl+\").unwrap();
+        assert_eq!(bslash.vk, 0xDC);
+        let quote = parse_hotkey("Ctrl+'").unwrap();
+        assert_eq!(quote.vk, 0xDE);
+
+        let num0 = parse_hotkey("Ctrl+Numpad0").unwrap();
+        assert_eq!(num0.vk, 0x60);
+        let num9 = parse_hotkey("Numpad9").unwrap();
+        assert_eq!(num9.vk, 0x69);
+        let f24 = parse_hotkey("F24").unwrap();
+        assert_eq!(f24.vk, 0x87);
+
+        let wss = parse_hotkey("Win+Shift+S").unwrap();
+        assert_eq!(wss.vk, b'S' as u32);
+        assert!(wss.win() && wss.shift());
+
+        // Reject invalid / duplicate / modifier-only tokens (no silent overwrite!)
+        assert!(parse_hotkey("Ctrl+Bogus+A").is_none());
+        assert!(parse_hotkey("Ctrl+A+B").is_none());
+        assert!(parse_hotkey("Ctrl").is_none());
+        assert!(parse_hotkey("").is_none());
+    }
+
+    #[test]
+    fn ll_fallback_matcher_and_id_reset() {
+        let prtsc = parse_hotkey("PrtSc").unwrap();
+        let wss = parse_hotkey("Win+Shift+S").unwrap();
+        let bindings = vec![
+            LlHotkeyBinding {
+                id: 100,
+                parsed: prtsc,
+            },
+            LlHotkeyBinding {
+                id: 101,
+                parsed: wss,
+            },
+        ];
+        assert_eq!(
+            match_ll_binding(&bindings, VK_SNAPSHOT.0 as u32, false, false, false, false)
+                .map(|b| b.id),
+            Some(100)
+        );
+        assert_eq!(
+            match_ll_binding(&bindings, b'S' as u32, false, true, false, true).map(|b| b.id),
+            Some(101)
+        );
+        assert!(
+            match_ll_binding(&bindings, b'S' as u32, true, false, false, false).is_none()
+        );
+
+        let mut mgr = HotkeyManager::new(HWND::default());
+        mgr.next_id = 40000;
+        mgr.unregister_all();
+        assert_eq!(mgr.next_id, 100);
+        assert!(!mgr.is_ll_fallback_active());
+
+        // Verify LL fallback eligibility: PrtSc (when enabled) & Win+Shift+S only — never Ctrl+1!
+        let ctrl1 = parse_hotkey("Ctrl+1").unwrap();
+        assert!(is_ll_fallback_eligible(prtsc, true));
+        assert!(!is_ll_fallback_eligible(prtsc, false));
+        assert!(is_ll_fallback_eligible(wss, true));
+        assert!(is_ll_fallback_eligible(wss, false));
+        assert!(!is_ll_fallback_eligible(ctrl1, true));
+    }
+
+    #[test]
+    fn wildcard_process_ignore_list_matching() {
+        let list = vec![
+            "notepad".into(),
+            "*\\Steam\\steamapps\\*".into(),
+            "League*.exe".into(),
+        ];
+        assert!(is_process_ignored(
+            &list,
+            "notepad.exe",
+            r"C:\Windows\notepad.exe"
+        ));
+        assert!(is_process_ignored(
+            &list,
+            "game.exe",
+            r"D:\Games\Steam\steamapps\common\App\game.exe"
+        ));
+        assert!(is_process_ignored(
+            &list,
+            "LeagueClient.exe",
+            r"C:\Riot\LeagueClient.exe"
+        ));
+        assert!(!is_process_ignored(
+            &list,
+            "code.exe",
+            r"C:\VSCode\code.exe"
+        ));
+    }
+
+    #[test]
+    fn copy_macro_guard_window() {
+        let mut guard = CopyMacroGuard::default();
+        let t0 = Instant::now();
+        guard.record_mouse_up(t0);
+        assert!(guard.should_ignore_synthetic_copy(true, t0 + Duration::from_millis(50)));
+        assert!(!guard.should_ignore_synthetic_copy(false, t0 + Duration::from_millis(50)));
+        assert!(!guard.should_ignore_synthetic_copy(true, t0 + Duration::from_millis(300)));
+    }
+}

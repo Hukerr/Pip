@@ -1,0 +1,70 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core-types",
+    "crates/capture-engine",
+    "crates/render-canvas",
+    "crates/pin-manager",
+    "crates/ocr-barcode",
+    "crates/screen-recorder",
+    "crates/app-shell",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["SwiftPin Contributors"]
+description = "SwiftPin (瞬贴) — Ultra-low-memory, high-performance Windows native screenshot, pin, annotation, OCR, and screen recording suite"
+
+[workspace.dependencies]
+core-types = { path = "crates/core-types" }
+capture-engine = { path = "crates/capture-engine" }
+render-canvas = { path = "crates/render-canvas" }
+pin-manager = { path = "crates/pin-manager" }
+ocr-barcode = { path = "crates/ocr-barcode" }
+screen-recorder = { path = "crates/screen-recorder" }
+
+# Core Windows bindings (pinned to 0.62 across workspace; verified against rustc 1.93.1 + Win11 SDK 10.0.26100.0)
+windows = "0.62"
+windows-core = "0.62"
+
+# Serialization, time, IDs, errors, concurrency
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+uuid = { version = "1.29", features = ["v4", "v7", "serde"] }
+thiserror = "2.0"
+tracing = "0.1"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+regex = "1.11"
+
+# Pure-Rust media, image, quantization, resize, QR & barcode codecs (zero external FFmpeg/Qt runtime)
+gif = "0.14"
+color_quant = "2.0"
+quantette = "0.6"
+png = "0.18"
+image-webp = "0.2"
+fast_image_resize = "6.2"
+rqrr = "0.11"
+rxing = "0.9"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# Keep hot pixel-processing, stitching, OCR, and encoding crates at max SIMD throughput
+[profile.release.package.capture-engine]
+opt-level = 3
+
+[profile.release.package.screen-recorder]
+opt-level = 3
+
+[profile.release.package.ocr-barcode]
+opt-level = 3

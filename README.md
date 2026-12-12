@@ -1,0 +1,442 @@
+<div align="center">
+
+<h1>⚡ SwiftPin（瞬贴）</h1>
+
+<p>
+  <strong>极低内存（&lt; 2 MB）、原生极速的 Windows 全能截图 · 贴图 · 标注 · 长截图 · 离线 OCR · 录屏工具</strong><br />
+  <sub>Ultra-Low-Memory, High-Performance Windows Native Screenshot, Pin, Annotation, Long-Shot, Offline OCR &amp; Screen Recorder Suite</sub>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/Rust-2024%20Edition-f97316?style=flat-square&labelColor=0f1624" alt="Rust 2024" />
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20Native-0078d4?style=flat-square&labelColor=0f1624" alt="Windows 10/11 Native" />
+  <img src="https://img.shields.io/badge/Idle%20RAM-1.94%20MB%20(172%20KB%20WS)-0ea5e9?style=flat-square&labelColor=0f1624" alt="Idle RAM < 2 MB" />
+  <img src="https://img.shields.io/badge/Cold%20Start-~12%20ms-22c55e?style=flat-square&labelColor=0f1624" alt="Cold Start ~12 ms" />
+  <img src="https://img.shields.io/badge/Idle%20Heavy%20DLLs-0-6366f1?style=flat-square&labelColor=0f1624" alt="0 Heavy DLLs at Idle" />
+  <img src="https://img.shields.io/badge/Tests-147%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="147 Tests Passed" />
+  <a href="./LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-475569?style=flat-square&labelColor=0f1624" alt="License MIT/Apache-2.0" /></a>
+</p>
+
+<p>
+  <strong>
+    <a href="#features">✨ 特性亮点</a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
+    <a href="#preview">📸 界面预览</a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
+    <a href="#benchmarks">⚡ 性能实测</a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
+    <a href="#shortcuts">⌨️ 快捷键</a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
+    <a href="#quickstart">🚀 编译与使用</a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
+    <a href="#architecture">🏗️ 架构设计</a>
+  </strong>
+</p>
+
+</div>
+
+<br />
+
+> **单个原生 `.exe`（`9.61 MB`），零 Qt / 零 Electron / 零 WebView2 / 零外部 FFmpeg 依赖。**  
+> 基于 **Rust 2024 + Win32 / Direct3D 11 / DXGI / Direct2D 1.1 / DirectWrite / DirectComposition / Media Foundation / WASAPI / WinRT OCR** 深度构建，日常驻留系统托盘仅占 **`172 KB` 工作集 / `1.94 MB` 私有内存**，冷启动 **`9–13 ms`**，**100% 开源免费**解锁截图、13 种矢量标注、7 种桌面贴图、长截图拼图、离线 OCR/条码/公式/表格/文档/TTS、硬件加速录屏与自有后端云同步等全部高级能力。
+
+<br />
+
+<div align="center">
+  <a href="#preview">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/settings-dark.png" />
+      <source media="(prefers-color-scheme: light)" srcset="./docs/assets/settings-light.png" />
+      <img src="./docs/assets/settings-dark.png" alt="SwiftPin 液态玻璃原生设置中心（Direct2D 1.1 + DirectWrite）" width="96%" />
+    </picture>
+  </a>
+  <p><sub><strong>液态玻璃（Liquid Glass）原生设置中心</strong> — 上图自动随 GitHub 深/浅色模式切换。全套 13 个设置分组完全由 <strong>Direct2D 1.1 + DirectWrite + DirectComposition</strong> 原生绘制，零 WebView2 / 零传统灰色控件，关闭窗口即刻彻底释放所有 GPU/COM 资源归零。</sub></p>
+</div>
+
+---
+
+<a id="preview"></a>
+## 📸 界面预览
+
+SwiftPin 设置中心采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境底色**，内置 **浅色玻璃** 与 **3 套深色玻璃氛围**（`深空暮蓝 Dusk` · `烟熏钛金 Titanium` · `暖夜曜石 Warm`）、13 枚手绘矢量渐变圆角图标、全局跨页实时搜索与 `PrintScreen` 一键接管：
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/assets/settings-dark.png">
+        <img src="./docs/assets/settings-dark.png" alt="SwiftPin 深空暮蓝液态玻璃 — 系统设置" width="100%" />
+      </a>
+      <p><strong>🌙 深空暮蓝（Dark Dusk）· 系统与集成</strong><br />
+      <sub>150% HiDPI 实机渲染（<code>1530×1050</code>）。支持开机静默托盘自启、资源管理器右键直接贴图、管理员模式穿透 UAC 截屏、防划词软件复制宏干扰与桌面悬浮球控制。</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/assets/settings-light.png">
+        <img src="./docs/assets/settings-light.png" alt="SwiftPin 浅色液态玻璃 — 外观主题" width="100%" />
+      </a>
+      <p><strong>☀️ 浅色液态玻璃（Light Glass）· 外观定制</strong><br />
+      <sub>实时同步 Win11 深/浅色极性，一键切换 <code>Dusk / Titanium / Warm</code> 环境光、主题强调色、字体、托盘图标与选区边框样式，修改即刻生效。</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <a href="./docs/assets/settings-hotkeys.png">
+        <img src="./docs/assets/settings-hotkeys.png" alt="SwiftPin 快捷键与 PrintScreen 一键接管" width="100%" />
+      </a>
+      <p><strong>⚡ 快捷键 / 自定义动作与 Win11 <code>PrtSc</code> 一键无缝接管</strong><br />
+      <sub>支持自动释放 Win11 系统截图工具对 <code>PrintScreen</code> 的占用（被系统锁定时自动启用低级键盘钩子兜底，并可一键恢复），支持按键胶囊实时录制与绑定自定义 JavaScript 自动化工作流。</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+<a id="benchmarks"></a>
+## ⚡ 极致轻量化与性能实测
+
+> 测试环境：Windows 11 x64 / 多显卡 5 屏混合 DPI（含 `3840×2160@150%` 4K 主屏、副 GPU 屏幕及负坐标显示器）  
+> 实测命令：`.\target\release\swiftpin.exe --bench-idle`（真实托盘驻留 500 ms 后自动输出 JSON 内存与 DLL 遥测）
+
+| 实测指标 | SwiftPin（瞬贴）实测 | 设计目标 | 工程对比说明 |
+| :--- | :--- | :--- | :--- |
+| **独立单文件体积 (`swiftpin.exe`)** | **`9.61 MB`** (`10,075,136` bytes) | 单文件免安装 | 零外部运行时，内嵌 Per-Monitor DPI v2 清单与矢量图标 |
+| **冷启动初始化耗时 (`--bench-idle`)** | **`9.26 – 13.24 ms`** | `< 25 ms` | 静态链接 + 惰性按需初始化，几乎零感知启动 |
+| **常驻休眠工作集 (Idle Working Set)** | **`172 KB` (`0.17 MB`)**（修剪前 `12.0 MB`） | `< 500 KB` | 4 状态内存回收器 + `EmptyWorkingSet` 自动修剪 |
+| **常驻私有内存 (Private Commit)** | **`1.94 MB`** (`1,984 KB`) | `< 5 MB` | 仅为典型 Qt 工具的 **1/30**、Electron 工具的 **1/80** |
+| **空闲态加载的重型 DLL 数量** | **`0`** (`loaded_heavy_dlls: []`) | 严禁预加载 | 11 枚重型图形/媒体/UIA/网络 DLL 全部 `/DELAYLOAD` |
+| **4K (`3840×2160`) 画面 GPU→CPU 读回** | **`4.22 ms`**（DXGI Desktop Duplication） | `< 16 ms` | 较传统 GDI `BitBlt` (`111.98 ms`) 提速 **26.5×** |
+| **全工作区自动化测试** | **`147 / 147` 全部通过（`0` warnings）** | 零警告全绿 | 覆盖 7 个 Crate 的单元测试与真实 Win32 集成测试 |
+
+### 横向资源占用对比
+
+| 维度 | ⚡ SwiftPin（Rust 原生） | 典型 Qt / C++ 截图工具 | 典型 Electron / WebView2 工具 |
+| :--- | :---: | :---: | :---: |
+| **后台托盘私有内存** | **`~1.94 MB`（WS `172 KB`）** | `45 – 90 MB` | `150 – 320 MB` |
+| **冷启动响应速度** | **`~12 ms`** | `150 – 400 ms` | `600 – 1,800 ms` |
+| **安装包 / 分发形态** | **单个 `9.61 MB` 绿色 `.exe`** | `60 – 150 MB`（数十个 Qt DLL） | `120 – 250 MB`（Chromium + Node） |
+| **空闲态 GPU / 显存占用** | **`0 MB`（未加载 `d3d11/dxgi/d2d1`）** | 常驻渲染上下文 | 常驻 GPU 进程 + 合成器 |
+
+### 为什么能做到 `< 2 MB` 极低驻留？
+
+1. **全链路 MSVC `/DELAYLOAD` 隔离**：`build.rs` 将 `d3d11.dll`、`dxgi.dll`、`d2d1.dll`、`dwrite.dll`、`dcomp.dll`、`mfplat.dll`、`mfreadwrite.dll`、`mf.dll`、`UIAutomationCore.dll`、`dwmapi.dll`、`winhttp.dll` 全部标记延迟加载，WinRT OCR / TTS 亦完全按需动态激活。常驻托盘时主线程纯 Win32 `GetMessageW` 阻塞零轮询，不触发任何重型 DLL 映射。
+2. **4 状态内存回收器（`MemoryReaper`）**：
+   - `DormantTray`（休眠托盘）：0 活跃会话、0 贴图、0 定时器、0 GPU 上下文，内存维持 `~1.94 MB`。
+   - `ActiveSession`（截图/长截图/录屏/设置）：按需初始化 D3D11/DXGI/D2D1/UIA/MF。
+   - `PinsActive`（桌面存在贴图）：会话一结束立刻释放截屏独占的 DXGI Duplication 与 UIA（避免影响全屏游戏 MPO）。
+   - `WarmGraceTtl`（热待命宽限期，默认 `60s`）：保留轻量 D3D11/D2D1 便于连续截屏 `< 10 ms` 瞬开；到期后一键释放全部 COM/GPU 上下文并调用 `EmptyWorkingSet` 回归 `DormantTray`（也可切换为 `HotStandby` 模式）。
+
+---
+
+<a id="features"></a>
+## ✨ 全功能清单（100% 开源免费）
+
+SwiftPin 完整内置并解锁了现代截图生产力工具的全部核心能力与全部 **16 项 Pro 级高级特性**，无登录弹窗、无会员限制、无功能阉割：
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🎯 智能截图与全色彩取色</h3>
+      <ul>
+        <li><strong>4 种选区模式</strong>：矩形、自由套索、圆角折线、多窗口 + 布尔增减选区，支持选区圆角、阴影与边框修饰。</li>
+        <li><strong>UI Automation 元素检测</strong>：智能识别窗口与控件边界，滚轮顺滑切换父/子 UI 层级，一键精准框选按钮/面板。</li>
+        <li><strong>多 GPU 混合 DPI + HDR 原生支持</strong>：实测通过 5 屏多显卡 + 负坐标桌面，DXGI Desktop Duplication 主通道 + WGC + GDI 三级自动回退，内置 HDR 色调映射滤镜。</li>
+        <li><strong>1–100× 像素放大镜与全空间取色</strong>：支持 12 种色彩空间（HEX / RGB / HSL / HSV / CMYK / OKLCH 等）与自定义输出模板，一键复制坐标与色值。</li>
+        <li><strong>延时 / 自定义尺寸 &amp; 历史回溯</strong>：预设分辨率/倒计时截屏；100 条磁盘压缩截图历史（完整保留可二次编辑的矢量标注场景）+ 100 条选区历史。</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>✏️ 13 种矢量标注工具（支持二次编辑）</h3>
+      <ul>
+        <li><strong>图形与线条</strong>：几何（矩形圆角 / 椭圆 / 扇形 / 圆环）、折线（曲线 / 波浪线 / 6 种端点）、箭头（10 种形态 / 贝塞尔弯曲 / 行内注释）、铅笔（角度吸附与平滑）、荧光笔（正片叠底 / 半透明）。</li>
+        <li><strong>序号与文本</strong>：序号标注（5 种编号形式 / 5 种外观 / 全局自增与自动补号）、矢量文本（描边 / 背景色 / 指向箭头 / RTL 排版）。</li>
+        <li><strong>离线智能擦除 &amp; 自动隐私马赛克</strong>：马赛克工具集成像素化、高斯模糊、纯色填充与 <strong>100% 本地离线 Telea FMM 智能擦除</strong>；自动马赛克可离线检测手机号、邮箱、IP、URL、二维码与头像并一键脱敏。</li>
+        <li><strong>聚焦与版权</strong>：多区域并集聚光灯、局部放大镜标注、支持时间变量模板的动态水印、橡皮擦、完整撤销/重做与非破坏性二次编辑。</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>📌 7 种桌面贴图与多维管理</h3>
+      <ul>
+        <li><strong>图片贴图 + 贴图内 OCR 划选标记</strong>：缩放、透明度、旋转翻转、灰度反色、亮度、永久裁剪、<code>Space</code> 二次标注；贴图内可直接划选 OCR 文字并弹出 <strong>5 色高亮 / 波浪线 / 下划线 / 删除线</strong> 快捷标记。</li>
+        <li><strong>文本 / 颜色 / 文件启动器</strong>：富文本 &amp; HTML 卡片、色块卡片（点击取色）、多文件悬浮启动器贴图。</li>
+        <li><strong>动图 &amp; 实时窗口画中画 &amp; 公式</strong>：GIF / APNG / WebP 动图贴图（<code>0.1–8×</code> 倍速与逐帧步进）；<strong>DWM 实时窗口画中画</strong>（原窗口被遮挡仍实时刷新 + 一键定格转图）；矢量 LaTeX 公式贴图。</li>
+        <li><strong>工作流增强</strong>：鼠标穿透与悬浮控制条、缩略图 ROI 局部监视模式、贴图分组、最近关闭历史恢复、<code>Ctrl</code> 多选自动对齐、快速摇晃贴图隐藏其他贴图。</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>📜 长截图、多图拼接与现代保存</h3>
+      <ul>
+        <li><strong>纵 / 横双向滚动长截图</strong>：支持手动滚动、自动滚动（<code>A</code>）与扫描仪拖动补全，内置 <strong>反向回滚自动裁剪</strong>（滚过头往回拉自动截去多余尾部）与 <code>J</code>/<code>K</code> / 中间区块删除。</li>
+        <li><strong>超长图无损保存</strong>：突破常规高度限制（<code>&gt; 29,000 px</code> 自动切换超长模式，PNG 最高支持 200 万像素）。</li>
+        <li><strong>独立多图拼接画布</strong>：支持纵向拼接、横向拼接与自由排版画布，自定义间距、圆角与背景。</li>
+        <li><strong>8 格式现代保存 + 实时体积预览</strong>：支持 PNG / JPG / BMP / WebP / AVIF / TIFF / SVG / <strong>原生多页 PDF</strong>；调节压缩质量或分辨率时实时预览编码文件体积，内置 EXIF 与完整文件名/路径变量模板引擎。</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🔍 离线 OCR、20+ 条码与 AI 套件</h3>
+      <ul>
+        <li><strong>离线 WinRT OCR</strong>：调用 Windows 系统原生离线文字识别，支持智能分段、合并换行、中英标点规范化与竖排文本顺序。</li>
+        <li><strong>QR + 20+ 种工业条码（100% 离线）</strong>：纯 Rust <code>rqrr</code> + <code>rxing</code> 识别 Code128 / 39 / 93、EAN-8/13、UPC-A/E、ITF、Codabar、DataMatrix、PDF417、Aztec 等（自动支持 90° 旋转）。</li>
+        <li><strong>AI 翻译与表格 / 公式 / 文档识别</strong>：
+          <ul>
+            <li><strong>翻译</strong>：17+ 语言、图文对照与原位图到图渲染（同步缩放），开箱即用或自配 OpenAI / Ollama / 有道 / 百度。</li>
+            <li><strong>表格识别 (<code>Shift+Q</code>)</strong>：可编辑网格（合并/拆分/排序），导出原生 <code>.xlsx</code> / <code>.csv</code>。</li>
+            <li><strong>公式识别 (<code>Shift+F</code>)</strong>：多公式提取，7 种定界符 × 7 种复制格式（LaTeX / 纯文本 / 图像 / MathML / AsciiMath / Typst / Word OMML）与 DOCX / SVG / PNG 导出。</li>
+            <li><strong>文档识别 (<code>Shift+E</code>)</strong>：双栏版面还原，导出 <code>.docx</code> / <code>.pdf</code> / <code>.tex</code> / <code>.md</code>。</li>
+            <li><strong>离线 TTS 朗读</strong>：WinRT <code>SpeechSynthesizer</code> 离线语音播报与 WAV 音频导出。</li>
+          </ul>
+        </li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎥 硬件加速录屏、脚本与自由云同步</h3>
+      <ul>
+        <li><strong>Media Foundation 硬件录屏</strong>：自动探测并启用 NVENC / Intel QSV / DX12 H.264 + AAC 硬件编码直出 MP4，或导出纯 Rust 编码的 GIF / 动态 WebP / APNG。</li>
+        <li><strong>专业录制增强</strong>：WASAPI 系统音频 + 麦克风双轨混音、回放时间轴剪辑（Trim）与倍速/空间裁剪、实时键鼠按键与点击动画 HUD、双摄像头画中画（矩形/圆形/镜像/旋转/边框）、边录边标注与异常崩溃自动恢复。</li>
+        <li><strong>全局鼠标手势 &amp; 桌面悬浮球</strong>：10 项全局鼠标动作（仅在启用时才按需挂钩，关闭零开销）与支持拖放贴图的轻量桌面悬浮球。</li>
+        <li><strong>轻量 JS 脚本引擎 &amp; 自由云同步</strong>：内置纯 Rust JS 引擎（兼容 35+ <code>pixpin.*</code> / <code>swiftpin.*</code> API），支持 <code>-r</code> / <code>-f</code> CLI 与 <code>swiftpin://</code> 协议唤醒；支持 <strong>SyncFolder / WebDAV / S3 / Custom HTTP</strong> 4 种自有后端双向增量配置同步，零厂商锁定。</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><strong>📋 点击展开：全部 16 项 Pro 级高级能力内置实现对照表（100% 开源免费，零付费墙）</strong></summary>
+
+<br />
+
+| # | 高级能力 | SwiftPin 原生实现方式 | 运行方式 |
+| :-: | :--- | :--- | :--- |
+| 1 | **AI 截图 / 贴图翻译** | 17+ 目标语言、备用语言、图文对照与原位图到图渲染，支持 OpenAI 兼容 / 本地 Ollama / 有道 / 百度 | 本地模型或 BYO API |
+| 2 | **文档版面识别 (`Shift+E`)** | OCR 结构化版面还原，双栏编辑并导出 `.docx` / `.pdf` / `.tex` / `.md` | **100% 本地离线** |
+| 3 | **表格识别 (`Shift+Q`)** | 可编辑网格（合并/拆分/增删行列/排序/撤销），导出原生 `.xlsx` / `.csv` | **100% 本地离线** |
+| 4 | **多公式识别 (`Shift+F`)** | 7 定界符 × 7 复制格式（LaTeX / 纯文本 / 图像 / MathML / AsciiMath / Typst / Word OMML）与 DOCX/SVG/PNG | 本地离线 / 可选自定义端点 |
+| 5 | **20+ 工业条码识别** | 纯 Rust `rxing` 支持 Code128/39/93、EAN/UPC、ITF、Codabar、DataMatrix、PDF417、Aztec（含 90° 旋转） | **100% 本地离线** |
+| 6 | **文字转语音（TTS）朗读与导出** | Windows 原生 WinRT `SpeechSynthesizer` 离线朗读与 `.wav` 音频保存 | **100% 本地离线** |
+| 7 | **智能擦除（Smart Erase）** | 马赛克工具内置纯 Rust Telea FMM + 谐波松弛 + 纹理残差背景补全 | **100% 本地离线** |
+| 8 | **长截图反向回滚自动裁剪** | 滚动过头往回拉时自动识别重叠并裁去多余尾部 | **100% 本地离线** |
+| 9 | **录屏时间轴剪辑（Trim）** | 回放窗口非破坏性起止毫秒剪辑、倍速与空间裁剪导出 | **100% 本地离线** |
+| 10 | **录屏键鼠动画 HUD** | 录制时瞬态钩子采集按键与左/右/中键/滚轮，回放自由调节样式 | **100% 本地离线** |
+| 11 | **双摄像头画中画叠加** | 最多 2 路 Media Foundation 摄像头，支持矩形/圆形（圈内构图）、旋转、镜像、边框 | **100% 本地离线** |
+| 12 | **直接保存为多页 PDF** | 原生 PDF 1.4 编码器，支持页边距与超长图自动多页分页 | **100% 本地离线** |
+| 13 | **保存窗口体积与画质实时预览** | 拖动压缩质量或缩放比例时实时编码测算最终字节大小 | **100% 本地离线** |
+| 14 | **图片贴图划选 OCR 快捷标记** | 划选贴图文字后即时弹出 5 色高亮 / 波浪线 / 下划线 / 删除线标记条 | **100% 本地离线** |
+| 15 | **全局鼠标手势（10 项动作）** | 仅启用至少一项手势时才挂载轻量 `WH_MOUSE_LL` 钩子，关闭零驻留 | **100% 本地离线** |
+| 16 | **多设备双向配置云同步** | 按配置键时间戳智能合并，支持 SyncFolder / WebDAV / S3 (SigV4) / Custom HTTP | 用户自有存储，零厂商锁定 |
+
+</details>
+
+---
+
+<a id="shortcuts"></a>
+## ⌨️ 默认快捷键速查
+
+### 全局快捷键（可在「设置 → 快捷键 / 动作」自由录制与绑定脚本）
+
+| 快捷键 | 功能说明 | 快捷键 | 功能说明 |
+| :--- | :--- | :--- | :--- |
+| <kbd>PrtSc</kbd> | 快速智能截图（自动接管 Win11 系统键） | <kbd>Ctrl</kbd> + <kbd>1</kbd> | 启动智能截图 |
+| <kbd>Alt</kbd> + <kbd>1</kbd> | 自定义尺寸 / 延时截图 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>1</kbd> | 截图并立即复制到剪贴板 |
+| <kbd>Ctrl</kbd> + <kbd>2</kbd> | 剪贴板智能贴图（图/动图/文本/颜色/公式/文件） | <kbd>Ctrl</kbd> + <kbd>3</kbd> | 恢复当前分组最近关闭的贴图 |
+| <kbd>Ctrl</kbd> + <kbd>`</kbd> | 切换贴图分组 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>2</kbd> | 隐藏 / 显示所有贴图 |
+| <kbd>Alt</kbd> + <kbd>2</kbd> | 关闭所有贴图 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> | 开始 / 停止屏幕录制 |
+
+### 截图选区与标注工具栏快捷键
+
+| 快捷键 | 功能说明 | 快捷键 | 功能说明 |
+| :--- | :--- | :--- | :--- |
+| <kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Tab</kbd> | 切换窗口元素检测 / 切换 4 种截图模式 | <kbd>Alt</kbd> / <kbd>C</kbd> / <kbd>Shift</kbd> | 放大镜十字辅助线 / 取色 / 切换色值格式 |
+| <kbd>Shift</kbd> + <kbd>1</kbd>..<kbd>0</kbd> / <kbd>-</kbd> / <kbd>=</kbd> / <kbd>[</kbd> | 快速切换全部 13 种矢量标注工具 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd> / <kbd>Shift</kbd>+<kbd>Z</kbd> | 撤销 / 重做 / 清空标注 |
+| <kbd>L</kbd> / <kbd>G</kbd> | 长截图（`A` 自动滚动、`J`/`K` 裁剪）/ 屏幕录制 | <kbd>Shift</kbd>+<kbd>C</kbd> / <kbd>Q</kbd> / <kbd>Ctrl</kbd>+<kbd>Q</kbd> | 离线 OCR / 二维码条码 / AI 截图翻译 |
+| <kbd>Shift</kbd>+<kbd>Q</kbd> / <kbd>F</kbd> / <kbd>E</kbd> | 表格识别 / 公式识别 / 文档识别 | <kbd>Alt</kbd>+<kbd>W</kbd> / <kbd>Alt</kbd>+<kbd>D</kbd> | 实时窗口画中画贴图 / 多图拼接窗口 |
+| <kbd>Ctrl</kbd>+<kbd>T</kbd> / <kbd>Enter</kbd> | 贴图到桌面 / 复制并完成 | <kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | 现代保存窗口 / 快速保存 |
+| <kbd>F5</kbd> / <kbd>`</kbd> / <kbd>Space</kbd> | 刷新画面 / 显隐鼠标指针 / 显隐工具栏 | <kbd>,</kbd> / <kbd>.</kbd> / <kbd>R</kbd> | 截图历史前后回溯 / 选区历史恢复 |
+
+### 贴图交互 & 全局鼠标手势
+
+- **贴图窗口操作**：滚轮缩放 · <kbd>Alt</kbd>+滚轮 精细缩放 · <kbd>Ctrl</kbd>+滚轮 调透明度 · 中键重置 · <kbd>1</kbd>–<kbd>8</kbd>/<kbd>0</kbd> 旋转/翻转/灰度/反色/亮度 · <kbd>Space</kbd> 二次标注 · <kbd>R</kbd> 缩略图 ROI 模式 · <kbd>L</kbd> 锁定 · <kbd>T</kbd> 置顶 · <kbd>E</kbd> 切换划选 OCR 文字 · <kbd>Ctrl</kbd>+<kbd>D</kbd> 永久销毁 · <kbd>Ctrl</kbd>+单击 多选自动对齐 · 快速摇晃隐藏其他贴图。
+- **全局鼠标手势**（默认启用 3 组，支持独立忽略应用列表与 10 项动作自定义）：
+  - <kbd>Win</kbd> + **左键拖动**：框选并直接**贴图**
+  - <kbd>Win</kbd> + **中键拖动**：框选并直接**复制**
+  - <kbd>Win</kbd> + **右键拖动**：框选并**离线 OCR 识别复制文字**
+
+---
+
+<a id="quickstart"></a>
+## 🚀 安装、构建与进阶配置
+
+### 1. 从源码编译与运行
+
+前置环境：**Windows 10 / 11 (x64)**、**Rust `1.85+`**（已验证 `rustc 1.93.1`）、**Visual Studio Build Tools 2022 (MSVC)** + **Windows 10/11 SDK**。
+
+```powershell
+# 克隆仓库
+git clone https://github.com/Hukerr/SwiftPin.git
+cd SwiftPin
+
+# 1. 运行全部 7 个 Crate 的 147 项单元测试与集成测试（强制 0 警告）
+$env:RUSTFLAGS = "-D warnings"
+cargo test --workspace --locked
+
+# 2. 构建发布版独立单文件（fat LTO + opt-level="z" + strip + /DELAYLOAD + 资源内嵌）
+cargo build --release --locked -p app-shell
+
+# 3. 直接启动（无黑窗，静默驻留系统托盘）
+.\target\release\swiftpin.exe
+```
+
+> **便携模式 vs 标准模式**：在 `swiftpin.exe` 同目录放置空文件 `portable.flag` 或 `config.toml` 即自动切换为**绿色便携模式**，所有配置与历史写入程序目录；否则默认保存在 `%LOCALAPPDATA%\SwiftPin\`。
+
+### 2. 命令行（CLI）与 `swiftpin://` 协议唤醒
+
+已存在运行实例时，CLI 与协议指令会自动经命名管道（`\\.\pipe\SwiftPin_IPC_v1`）秒级转发至常驻实例：
+
+```powershell
+swiftpin.exe --version                                           # 打印版本号
+swiftpin.exe --help                                              # 打印命令行帮助
+swiftpin.exe --bench-idle                                        # 运行 500ms 托盘休眠实测，输出启动耗时/内存/DLL JSON 报告
+swiftpin.exe --preview-settings out.png dark 0                   # 离线无头渲染液态玻璃设置预览图 (dark|light, tab 0..12)
+swiftpin.exe -r "pixpin.screenShotAndCopy()"                     # 在常驻实例中执行内联 JS 脚本（兼容 pixpin.* / swiftpin.*）
+swiftpin.exe -f "C:\scripts\workflow.js"                         # 执行 UTF-8（支持 BOM）JS 脚本文件
+swiftpin.exe --pin-file "C:\images\demo.png"                     # 直接将指定图片/动图/文件贴图到桌面
+swiftpin.exe --record-mp4                                        # 直接唤起硬件加速快速录屏 (MP4)
+swiftpin.exe --url "swiftpin://capture"                          # 协议唤醒（capture/copy/pin/ocr/translate/longshot/record/custom/stitch/settings/script/quit）
+```
+
+### 3. 自带 AI 翻译 API（OpenAI 兼容 / 本地 Ollama / 有道 / 百度）
+
+在 **设置 → 系统 → 翻译** 中直接配置，或编辑 `%LOCALAPPDATA%\SwiftPin\config.toml`：
+
+```toml
+# 方式 A：任意 OpenAI 兼容接口（或本地零成本 Ollama：http://127.0.0.1:11434/v1/chat/completions）
+[system.translation.provider.OpenAiCompatible]
+endpoint = "https://api.openai.com/v1/chat/completions"
+api_key = "sk-..."
+model = "gpt-4o-mini"
+
+# 方式 B：有道翻译开放平台
+# [system.translation.provider.Youdao]
+# app_id = "your_app_id"
+# app_secret = "your_app_secret"
+
+# 方式 C：百度翻译开放平台
+# [system.translation.provider.Baidu]
+# app_id = "your_app_id"
+# app_secret = "your_app_secret"
+```
+
+### 4. 自由多设备双向云同步（零云端账号绑定）
+
+在 **设置 → 导出/导入与同步** 或 `config.toml` 的 `[sync]` 中选择任意自有后端（自动过滤本机路径、代理、自启项与 API 密钥等隐私敏感字段）：
+
+```toml
+[sync]
+auto_sync = true
+sync_interval_mins = 15
+
+# 方式 1（零配置推荐）：指向 OneDrive / Dropbox / iCloud / Syncthing / NAS 同步文件夹
+[sync.backend.SyncFolder]
+folder_path = "C:\\Users\\YourName\\OneDrive\\SwiftPinSync"
+
+# 方式 2：坚果云 / Nextcloud / OwnCloud 标准 WebDAV
+# [sync.backend.WebDav]
+# url = "https://dav.example.com/swiftpin/config_sync.json"
+# username = "user"
+# password = "app-password"
+
+# 方式 3：S3 兼容对象存储（AWS S3 / Cloudflare R2 / MinIO，内置 AWS SigV4 签名）
+# [sync.backend.S3]
+# endpoint = "https://s3.us-east-1.amazonaws.com"
+# bucket = "my-bucket"
+# region = "us-east-1"
+# access_key = "AKIA..."
+# secret_key = "..."
+# object_key = "swiftpin/sync.json"
+
+# 方式 4：自建轻量 HTTP 服务（GET / PUT + Bearer Token）
+# [sync.backend.CustomHttp]
+# endpoint = "https://sync.mydomain.com/swiftpin"
+# bearer_token = "secret-token"
+```
+
+---
+
+<a id="architecture"></a>
+## 🏗️ 7-Crate 原生架构与零驻留状态机
+
+SwiftPin 采用清晰解耦的 **7-Crate Cargo Workspace** 架构：主壳层 `app-shell` 保持极简事件编排，5 大引擎按需惰性拉起，所有共享数据模型沉淀在零 GUI 依赖的 `core-types` 中。热路径引擎（`capture-engine` / `screen-recorder` / `ocr-barcode`）使用 `opt-level = 3` 释放 SIMD 极限吞吐，其余模块以 `opt-level = "z" + fat LTO + strip` 压缩二进制体积。
+
+```mermaid
+flowchart TB
+    Shell["app-shell (swiftpin.exe) — 托盘 / 热键与PrtSc / 鼠标手势 / 悬浮球 / 液态玻璃设置 / JS脚本 / 云同步 / MemoryReaper"]
+
+    subgraph Engines["5 大按需惰性子系统 (/DELAYLOAD + 零空闲常驻)"]
+        direction LR
+        Cap["capture-engine — 多GPU DXGI / WGC / GDI / UIA / 滚动长截图"]
+        Ren["render-canvas — D3D11/D2D1.1/DComp / 13标注 / Telea擦除 / 拼图 / 8格式导出"]
+        Pin["pin-manager — 7种贴图 / 划选OCR标记 / DWM实时PiP / 分组ROI穿透"]
+        Ocr["ocr-barcode — WinRT OCR / 20+条码 / 自动马赛克 / 表格公式文档 / TTS"]
+        Rec["screen-recorder — MF硬件H.264+AAC / WASAPI混音 / GIF·WebP·APNG / 双摄PiP"]
+    end
+
+    Core["core-types — 零 GUI 依赖契约层 / 多屏负坐标几何 / 12色空间 / 变量模板 / 全量序列化配置"]
+
+    Shell --> Cap
+    Shell --> Ren
+    Shell --> Pin
+    Shell --> Ocr
+    Shell --> Rec
+    Cap --> Core
+    Ren --> Core
+    Pin --> Core
+    Ocr --> Core
+    Rec --> Core
+```
+
+### 4 状态零负担内存生命周期（`MemoryReaper`）
+
+```mermaid
+stateDiagram-v2
+    [*] --> DormantTray : 冷启动 ~12 ms / 0 Heavy DLLs / WS 172 KB
+    DormantTray --> ActiveSession : 触发截图 / 长截图 / 录屏 / 设置
+    ActiveSession --> PinsActive : 会话结束且存在贴图 (立即释放 DXGI 与 UIA)
+    ActiveSession --> WarmGraceTtl : 会话结束且无贴图 (释放捕获上下文, 保留 D2D 热待命)
+    PinsActive --> ActiveSession : 再次触发新会话
+    PinsActive --> WarmGraceTtl : 关闭最后一张贴图
+    WarmGraceTtl --> ActiveSession : TTL 内再次截屏 (< 10 ms 瞬开)
+    WarmGraceTtl --> DormantTray : TTL 到期 (释放全部 GPU/COM + EmptyWorkingSet)
+```
+
+### 仓库目录结构
+
+```text
+SwiftPin/
+├── Cargo.toml                  # 7-Crate Rust 2024 Workspace、共享依赖锁与 LTO/SIMD 分级优化
+├── Cargo.lock                  # 锁定依赖版本，支持开箱即用 --locked 可复现构建
+├── LICENSE-MIT / LICENSE-APACHE
+├── docs/assets/                # 150% HiDPI 实机渲染的液态玻璃界面截图
+└── crates/
+    ├── core-types/             # 共享数据契约（负坐标几何、帧缓存、12 色空间、变量模板、标注/贴图/OCR/录屏/13 页配置）
+    ├── capture-engine/         # 多 GPU DXGI Desktop Duplication、WGC、GDI 回退、UIA 异步检测、纵/横滚动长截图与回滚裁剪
+    ├── render-canvas/          # 惰性 D3D11/D2D1.1/DWrite/DComp 渲染器、放大镜选区、13 标注合成、Telea 智能擦除、拼图画布、8 格式导出
+    ├── pin-manager/            # 7 种桌面贴图、分组与历史、鼠标穿透控制条、缩略图 ROI、DWM 实时画中画、划选 OCR 与 5 色标记
+    ├── ocr-barcode/            # 离线 WinRT OCR、纯 Rust QR + 20+ 条码、离线隐私检测、表格 XLSX/文档 DOCX/公式 7 格式、翻译与离线 TTS
+    ├── screen-recorder/        # Media Foundation 硬件 H.264/AAC MP4、WASAPI 双轨混音、GIF/WebP/APNG、键鼠 HUD、双摄 PiP、剪辑恢复
+    └── app-shell/              # 单文件 swiftpin.exe（/DELAYLOAD、托盘、热键/PrtSc、鼠标手势、悬浮球、JS 引擎、云同步、液态玻璃设置、回收器）
+```
+
+---
+
+## 📄 开源协议与致谢
+
+- **开源协议**：本项目采用 **[MIT](./LICENSE-MIT)** 或 **[Apache-2.0](./LICENSE-APACHE)** 双重开源协议，您可任选其一使用。
+- **技术与设计致谢**：
+  - 感谢 Rust Windows 原生生态（`windows-rs`、`rqrr`、`rxing`、`fast_image_resize`、`quantette`、`image-webp`、`gif`、`png`）提供零外部运行时的强大底层支撑。
+  - 液态玻璃视觉体系灵感汲取自 [WinDeck](https://github.com/Hukerr/windeck) 的原生 Win11 美学实践，功能交互工作流致敬优秀桌面效率工具 [PixPin](https://pixpinapp.com/)。
+
+<div align="center">
+  <br />
+  <sub>如果 <strong>SwiftPin（瞬贴）</strong> 让你的 Windows 桌面更轻盈高效，欢迎点一颗 ⭐ <strong>Star</strong> 支持！</sub>
+</div>

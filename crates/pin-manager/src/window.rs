@@ -1,0 +1,2772 @@
+//! Native Win32 + Layered/DWM Topmost Floating Pin Windows, Click-Through Companion Mini Strip,
+//! Live Window PiP (`DwmRegisterThumbnail` + `PrintWindow`/GDI fallback), and Pure-Logic Physics.
+//!
+//! Zero-idle-overhead design:
+//! - No Win32 window class, HWND, DWM thumbnail, or GDI surface is allocated until a pin is created.
+//! - Every native HWND, DWM thumbnail, and companion toolbar is destroyed immediately on close/destroy/`Drop`.
+//! - `PinRuntimeMode::Headless` executes 100% of physics, transforms, ROI/thumbnail math, click-through
+//!   opacity & mini-strip geometry, and live-window state machine without creating Win32 HWNDs.
+
+use crate::cards::{
+    draw_rect_outline_bgra, fill_rect_blend_bgra, render_text_lines_onto_bgra, ColorCopyKind,
+    FilePinAction,
+};
+use crate::error::PinError;
+use core_types::{
+    AnnotationScene, BgraFrame, ImageTransform, PhysicalPoint, PhysicalRect, PinGroupId, PinId,
+    PinThumbnailState, PointF, RectF, RgbaColor, TextMarkup, ThumbnailScaleMode,
+    TransparencyHitMode, ZoomAnchor,
+};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Alignment pattern for multi-selected pins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinAlignMode {
+    RowRight,
+    ColumnDown,
+    AlignLeftEdges,
+    AlignTopEdges,
+    Grid { max_cols: usize },
+}
+
+/// Trigger source for close/destroy operations so Lock restrictions (`L`) and confirmation
+/// policies are enforced accurately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinCloseTrigger {
+    Api,
+    Keyboard,
+    Mouse,
+}
+
+/// Controls whether `PinManager` allocates real Win32 HWNDs or runs pure in-memory headless logic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PinRuntimeMode {
+    /// Real frameless topmost Win32 layered/DWM windows (created lazily when pins exist).
+    #[default]
+    NativeWin32,
+    /// Pure-logic headless mode (zero HWNDs; deterministic for tests & offscreen services).
+    Headless,
+}
+
+/// Modifier key flags passed to keyboard & mouse handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyModifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// Logical keyboard shortcuts supported on floating Pin windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinKey {
+    Escape,
+    Tab,
+    Space,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    F2,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Minus,
+    Equal,
+    BracketLeft,
+    BracketRight,
+    CharA,
+    CharB,
+    CharC,
+    CharD,
+    CharE,
+    CharF,
+    CharG,
+    CharH,
+    CharL,
+    CharP,
+    CharQ,
+    CharR,
+    CharS,
+    CharT,
+    CharV,
+    CharW,
+    CharY,
+}
+
+impl PinKey {
+    /// Map a logical [`PinKey`] to its standard Win32 Virtual-Key code (`VK_*`).
+    pub const fn to_vk(self) -> u16 {
+        match self {
+            Self::Escape => 0x1B,
+            Self::Tab => 0x09,
+            Self::Space => 0x20,
+            Self::ArrowLeft => 0x25,
+            Self::ArrowUp => 0x26,
+            Self::ArrowRight => 0x27,
+            Self::ArrowDown => 0x28,
+            Self::F2 => 0x71,
+            Self::Digit0 => 0x30,
+            Self::Digit1 => 0x31,
+            Self::Digit2 => 0x32,
+            Self::Digit3 => 0x33,
+            Self::Digit4 => 0x34,
+            Self::Digit5 => 0x35,
+            Self::Digit6 => 0x36,
+            Self::Digit7 => 0x37,
+            Self::Digit8 => 0x38,
+            Self::Digit9 => 0x39,
+            Self::Minus => 0xBD,
+            Self::Equal => 0xBB,
+            Self::BracketLeft => 0xDB,
+            Self::BracketRight => 0xDD,
+            Self::CharA => 0x41,
+            Self::CharB => 0x42,
+            Self::CharC => 0x43,
+            Self::CharD => 0x44,
+            Self::CharE => 0x45,
+            Self::CharF => 0x46,
+            Self::CharG => 0x47,
+            Self::CharH => 0x48,
+            Self::CharL => 0x4C,
+            Self::CharP => 0x50,
+            Self::CharQ => 0x51,
+            Self::CharR => 0x52,
+            Self::CharS => 0x53,
+            Self::CharT => 0x54,
+            Self::CharV => 0x56,
+            Self::CharW => 0x57,
+            Self::CharY => 0x59,
+        }
+    }
+}
+
+/// Image Pin real-time transform operations (`1`..`8`, `0` reset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageTransformOp {
+    /// `1`: clockwise 90°
+    RotateCw,
+    /// `2`: counter-clockwise 90°
+    RotateCcw,
+    /// `3`: horizontal flip
+    FlipH,
+    /// `4`: vertical flip
+    FlipV,
+    /// `5`: grayscale toggle
+    ToggleGrayscale,
+    /// `6`: invert colors toggle
+    ToggleInvert,
+    /// `7`: brightness +10%
+    BrightnessUp,
+    /// `8`: brightness -10%
+    BrightnessDown,
+    /// `0`: reset all transforms
+    Reset,
+}
+
+impl ImageTransformOp {
+    /// Idiomatic Simplified Chinese label for the Pin `图像处理` context submenu.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::RotateCw => "顺时针旋转 90°",
+            Self::RotateCcw => "逆时针旋转 90°",
+            Self::FlipH => "水平翻转",
+            Self::FlipV => "垂直翻转",
+            Self::ToggleGrayscale => "灰度",
+            Self::ToggleInvert => "反色",
+            Self::BrightnessUp => "增加亮度",
+            Self::BrightnessDown => "降低亮度",
+            Self::Reset => "重置处理",
+        }
+    }
+}
+
+/// Semantic actions exposed by a Pin window's Simplified Chinese right-click context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinContextAction {
+    CopyImage,
+    CopyOriginalImage,
+    SaveAs,
+    QuickSave,
+    Print,
+    Ocr,
+    Translate,
+    TableOcr,
+    FormulaOcr,
+    DocOcr,
+    QrCode,
+    Stitch,
+    Annotate,
+    ToggleHideAnnotations,
+    Rename,
+    ToggleTopmost,
+    ToggleLock,
+    ToggleClickThrough,
+    ToggleThumbnail,
+    CropPermanently,
+    ResetZoom100,
+    SetTransparencyMode(TransparencyHitMode),
+    Transform(ImageTransformOp),
+    MoveToGroup(PinGroupId),
+    MoveToNewGroup,
+    AutoAlign,
+    AutoAlignMode(PinAlignMode),
+    HideOthers,
+    Close,
+    Destroy,
+    CopyColor(ColorCopyKind),
+    FileAction(FilePinAction),
+    DynamicPlayPause,
+    DynamicPrevFrame,
+    DynamicNextFrame,
+    DynamicSpeedUp,
+    DynamicSpeedDown,
+    DynamicResetSpeed,
+    FormulaCopyLatex,
+    FormulaCopyMathMl,
+    FormulaSaveSvg,
+    FormulaOpenWord,
+    TextCopyPlain,
+    TextCopyHtml,
+    TextToggleIgnoreHtml,
+    TextToggleSelectable,
+    LiveFreezeToImage,
+}
+
+/// Structured descriptor for a right-click Pin context menu entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinMenuEntry {
+    Separator,
+    Item {
+        label: String,
+        action: Option<PinContextAction>,
+        checked: bool,
+        enabled: bool,
+    },
+    Submenu {
+        label: String,
+        items: Vec<PinMenuEntry>,
+    },
+}
+
+/// Display a native Win32 popup context menu built from `items` at `screen_pos` and return
+/// the selected [`PinContextAction`], if any.
+pub fn show_pin_context_menu_win32(
+    hwnd_raw: Option<isize>,
+    screen_pos: PhysicalPoint,
+    items: &[PinMenuEntry],
+) -> Option<PinContextAction> {
+    if items.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenuEx,
+            HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY,
+            TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        };
+
+        fn populate_menu(
+            hmenu: HMENU,
+            entries: &[PinMenuEntry],
+            actions: &mut Vec<PinContextAction>,
+        ) {
+            for entry in entries {
+                match entry {
+                    PinMenuEntry::Separator => unsafe {
+                        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                    },
+                    PinMenuEntry::Item {
+                        label,
+                        action,
+                        checked,
+                        enabled,
+                    } => {
+                        let cmd_id = if let Some(act) = *action {
+                            actions.push(act);
+                            actions.len()
+                        } else {
+                            0
+                        };
+                        let mut flags = MF_STRING;
+                        if *checked {
+                            flags |= MF_CHECKED;
+                        }
+                        if !*enabled || action.is_none() {
+                            flags |= MF_GRAYED;
+                        }
+                        let wide: Vec<u16> =
+                            label.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            let _ = AppendMenuW(hmenu, flags, cmd_id, PCWSTR(wide.as_ptr()));
+                        }
+                    }
+                    PinMenuEntry::Submenu { label, items } => unsafe {
+                        if let Ok(sub) = CreatePopupMenu() {
+                            populate_menu(sub, items, actions);
+                            let wide: Vec<u16> =
+                                label.encode_utf16().chain(std::iter::once(0)).collect();
+                            let _ = AppendMenuW(
+                                hmenu,
+                                MF_POPUP,
+                                sub.0 as usize,
+                                PCWSTR(wide.as_ptr()),
+                            );
+                        }
+                    },
+                }
+            }
+        }
+
+        let hwnd = hwnd_raw
+            .map(|r| HWND(r as *mut core::ffi::c_void))
+            .unwrap_or_default();
+        unsafe {
+            let Ok(hmenu) = CreatePopupMenu() else {
+                return None;
+            };
+            let mut actions = Vec::new();
+            populate_menu(hmenu, items, &mut actions);
+            if !hwnd.0.is_null() {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let chosen = TrackPopupMenuEx(
+                hmenu,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0,
+                screen_pos.x,
+                screen_pos.y,
+                hwnd,
+                None,
+            );
+            let _ = DestroyMenu(hmenu);
+            let idx = chosen.0 as usize;
+            if idx >= 1 && idx <= actions.len() {
+                Some(actions[idx - 1])
+            } else {
+                None
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, screen_pos);
+        None
+    }
+}
+
+/// Events emitted by pin interactions for `app-shell` / caller integration.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PinEvent {
+    RequestAnnotationEditor(PinId),
+    CopyPlainText { id: PinId, text: String },
+    CopyHtml { id: PinId, html: String },
+    CopyImage(PinId),
+    CopyFiles(Vec<PathBuf>),
+    RequestContextMenu { id: PinId, screen_pos: PhysicalPoint },
+    RequestTitleEdit(PinId),
+    RequestRename { id: PinId, current_title: Option<String> },
+    RequestMoveToNewGroup(PinId),
+    RequestPasteReplace(PinId),
+    RequestSave { id: PinId, quick: bool },
+    RequestPrint(PinId),
+    RequestOcr(PinId),
+    RequestTranslate(PinId),
+    RequestDocOcr(PinId),
+    RequestTableOcr(PinId),
+    RequestFormulaOcr(PinId),
+    RequestQrScan(PinId),
+    RequestStitch(Vec<PinId>),
+    RequestOpenSettings,
+    RequestConfirmClose {
+        ids: Vec<PinId>,
+        destroy: bool,
+        trigger: PinCloseTrigger,
+    },
+    RequestDragOut(PinId),
+    FrozenLiveWindowToImage { old_live_id: PinId, new_image_id: PinId },
+    ShakeToggledOthers { hidden: bool },
+}
+
+/// Saved snapshot allowing middle-click to toggle 100% reset <-> previous state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PinResetSnapshot {
+    pub window_rect: PhysicalRect,
+    pub scale: f32,
+    pub opacity: f32,
+}
+
+/// Saved full-view geometry before entering Thumbnail / ROI mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SavedFullView {
+    pub window_rect: PhysicalRect,
+    pub scale: f32,
+}
+
+// ============================================================================
+// Pure-Logic Zoom, Thumbnail/ROI, Permanent Crop & Shake-to-Hide Physics
+// ============================================================================
+
+/// Compute the zoomed `PhysicalRect` preserving `anchor` stationary in signed virtual coordinates.
+pub fn compute_zoomed_rect(
+    current: PhysicalRect,
+    base_width: u32,
+    base_height: u32,
+    new_scale: f32,
+    anchor: ZoomAnchor,
+    cursor: PhysicalPoint,
+) -> PhysicalRect {
+    if anchor == ZoomAnchor::Disabled {
+        return current;
+    }
+    let scale = new_scale.clamp(0.05, 20.0) as f64;
+    let new_w = ((base_width.max(1) as f64) * scale).round().max(24.0) as u32;
+    let new_h = ((base_height.max(1) as f64) * scale).round().max(24.0) as u32;
+
+    let old_w = current.width.max(1) as f64;
+    let old_h = current.height.max(1) as f64;
+    let nw = new_w as f64;
+    let nh = new_h as f64;
+
+    let (nx, ny) = match anchor {
+        ZoomAnchor::TopLeft => (current.x as f64, current.y as f64),
+        ZoomAnchor::Center => {
+            let cx = current.x as f64 + old_w * 0.5;
+            let cy = current.y as f64 + old_h * 0.5;
+            (cx - nw * 0.5, cy - nh * 0.5)
+        }
+        ZoomAnchor::Cursor => {
+            let rel_x = ((cursor.x as f64) - (current.x as f64)) / old_w;
+            let rel_y = ((cursor.y as f64) - (current.y as f64)) / old_h;
+            let rx = rel_x.clamp(0.0, 1.0);
+            let ry = rel_y.clamp(0.0, 1.0);
+            ((cursor.x as f64) - rx * nw, (cursor.y as f64) - ry * nh)
+        }
+        ZoomAnchor::NearestCorner => {
+            let cx = current.x as f64 + old_w * 0.5;
+            let cy = current.y as f64 + old_h * 0.5;
+            let nx = if (cursor.x as f64) <= cx {
+                current.x as f64
+            } else {
+                (current.right() as f64) - nw
+            };
+            let ny = if (cursor.y as f64) <= cy {
+                current.y as f64
+            } else {
+                (current.bottom() as f64) - nh
+            };
+            (nx, ny)
+        }
+        ZoomAnchor::Disabled => (current.x as f64, current.y as f64),
+    };
+
+    PhysicalRect::new(nx.round() as i32, ny.round() as i32, new_w, new_h)
+}
+
+/// Apply `ImageTransformOp` (`1`..`8`, `0`) to an `ImageTransform`.
+pub fn apply_transform_op(tf: &mut ImageTransform, op: ImageTransformOp) {
+    match op {
+        ImageTransformOp::RotateCw => tf.rotate_cw(),
+        ImageTransformOp::RotateCcw => tf.rotate_ccw(),
+        ImageTransformOp::FlipH => tf.toggle_flip_h(),
+        ImageTransformOp::FlipV => tf.toggle_flip_v(),
+        ImageTransformOp::ToggleGrayscale => tf.toggle_grayscale(),
+        ImageTransformOp::ToggleInvert => tf.toggle_invert(),
+        ImageTransformOp::BrightnessUp => tf.adjust_brightness(10),
+        ImageTransformOp::BrightnessDown => tf.adjust_brightness(-10),
+        ImageTransformOp::Reset => tf.reset(),
+    }
+}
+
+/// Compute effective displayed image dimensions after clockwise 90° rotation.
+pub fn transformed_dimensions(base_w: u32, base_h: u32, tf: &ImageTransform) -> (u32, u32) {
+    if tf.rotation_steps % 2 == 1 {
+        (base_h.max(1), base_w.max(1))
+    } else {
+        (base_w.max(1), base_h.max(1))
+    }
+}
+
+/// Clamp ROI rect & pan scroll offset inside `[0..img_w, 0..img_h]`.
+pub fn clamp_thumbnail_roi(thumbnail: &mut PinThumbnailState, img_w: u32, img_h: u32) {
+    let fw = img_w.max(1) as f32;
+    let fh = img_h.max(1) as f32;
+    if let Some(ref mut roi) = thumbnail.roi_rect {
+        roi.width = roi.width.clamp(16.0_f32.min(fw), fw);
+        roi.height = roi.height.clamp(16.0_f32.min(fh), fh);
+        roi.x = roi.x.clamp(0.0, (fw - roi.width).max(0.0));
+        roi.y = roi.y.clamp(0.0, (fh - roi.height).max(0.0));
+        let max_sx = (fw - roi.right()).max(0.0);
+        let min_sx = -roi.x;
+        let max_sy = (fh - roi.bottom()).max(0.0);
+        let min_sy = -roi.y;
+        thumbnail.scroll_offset.x = thumbnail.scroll_offset.x.clamp(min_sx, max_sx);
+        thumbnail.scroll_offset.y = thumbnail.scroll_offset.y.clamp(min_sy, max_sy);
+    } else {
+        thumbnail.scroll_offset.x = thumbnail.scroll_offset.x.clamp(0.0, fw);
+        thumbnail.scroll_offset.y = thumbnail.scroll_offset.y.clamp(0.0, fh);
+    }
+}
+
+/// Compute the effective visible ROI rectangle (combining `roi_rect` + `scroll_offset`) in image coordinates.
+pub fn effective_thumbnail_roi(thumbnail: &PinThumbnailState, img_w: u32, img_h: u32) -> RectF {
+    let fw = img_w.max(1) as f32;
+    let fh = img_h.max(1) as f32;
+    if let Some(roi) = thumbnail.roi_rect {
+        let x = (roi.x + thumbnail.scroll_offset.x).clamp(0.0, (fw - roi.width).max(0.0));
+        let y = (roi.y + thumbnail.scroll_offset.y).clamp(0.0, (fh - roi.height).max(0.0));
+        RectF::new(x, y, roi.width.min(fw - x).max(1.0), roi.height.min(fh - y).max(1.0))
+    } else {
+        RectF::new(0.0, 0.0, fw, fh)
+    }
+}
+
+/// Slice a surface to the Thumbnail/ROI viewport if thumbnail mode is active.
+pub fn apply_thumbnail_viewport_bgra(
+    surface: &BgraFrame,
+    thumbnail: &PinThumbnailState,
+) -> BgraFrame {
+    if !thumbnail.active {
+        return surface.clone();
+    }
+    let roi = effective_thumbnail_roi(thumbnail, surface.width, surface.height);
+    let crop_rect = roi.to_physical_round();
+    surface.crop(crop_rect).unwrap_or_else(|| surface.clone())
+}
+
+/// Permanently crop an Image Pin's base pixels, vector annotations, and OCR text markups to `roi`.
+pub fn apply_permanent_crop(
+    base: &BgraFrame,
+    roi: RectF,
+    scene: &mut AnnotationScene,
+    markups: &mut Vec<TextMarkup>,
+) -> Option<BgraFrame> {
+    let crop_rect = roi.to_physical_round();
+    let cropped = base.crop(crop_rect)?;
+    let dx = -(crop_rect.x as f32);
+    let dy = -(crop_rect.y as f32);
+    let new_bounds = RectF::new(0.0, 0.0, cropped.width as f32, cropped.height as f32);
+
+    // Shift annotations into cropped coordinate space and keep those intersecting the crop.
+    for item in &mut scene.items {
+        item.translate(dx, dy);
+    }
+    scene.items.retain(|item| {
+        let b = item.bounding_box();
+        b.width == 0.0
+            || b.height == 0.0
+            || (b.right() >= new_bounds.x
+                && b.x <= new_bounds.right()
+                && b.bottom() >= new_bounds.y
+                && b.y <= new_bounds.bottom())
+    });
+
+    // Shift and clip OCR markups into cropped coordinate space.
+    for markup in markups.iter_mut() {
+        markup.word_rects.retain_mut(|r| {
+            r.x += dx;
+            r.y += dy;
+            let x0 = r.x.max(0.0);
+            let y0 = r.y.max(0.0);
+            let x1 = r.right().min(new_bounds.width);
+            let y1 = r.bottom().min(new_bounds.height);
+            if x1 > x0 && y1 > y0 {
+                *r = RectF::new(x0, y0, x1 - x0, y1 - y0);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    markups.retain(|m| !m.word_rects.is_empty());
+
+    Some(cropped)
+}
+
+/// Apply wheel zoom in Thumbnail mode respecting `ThumbnailScaleMode`.
+pub fn zoom_thumbnail_state(
+    window_rect: &mut PhysicalRect,
+    thumbnail: &mut PinThumbnailState,
+    img_w: u32,
+    img_h: u32,
+    step_factor: f32,
+    anchor: ZoomAnchor,
+    cursor: PhysicalPoint,
+) {
+    let old_scale = thumbnail.scale.max(0.05);
+    let new_scale = (old_scale * step_factor).clamp(0.1, 10.0);
+    thumbnail.scale = new_scale;
+
+    match thumbnail.scale_mode {
+        ThumbnailScaleMode::WholeWindowAndContent => {
+            let ratio = new_scale / old_scale;
+            let target_w = ((window_rect.width as f32) * ratio).round().max(32.0) as u32;
+            let target_h = ((window_rect.height as f32) * ratio).round().max(32.0) as u32;
+            *window_rect = compute_zoomed_rect(
+                *window_rect,
+                target_w,
+                target_h,
+                1.0,
+                anchor,
+                cursor,
+            );
+        }
+        ThumbnailScaleMode::ContentOnlyFixedWindow => {
+            // Window stays fixed size while ROI shrinks (zoom in) or expands (zoom out) around its center!
+            let current_roi = effective_thumbnail_roi(thumbnail, img_w, img_h);
+            let ratio = old_scale / new_scale; // zoom in -> smaller source ROI
+            let cx = current_roi.center().x;
+            let cy = current_roi.center().y;
+            let nw = (current_roi.width * ratio).clamp(16.0, img_w.max(1) as f32);
+            let nh = (current_roi.height * ratio).clamp(16.0, img_h.max(1) as f32);
+            thumbnail.roi_rect = Some(RectF::new(cx - nw * 0.5, cy - nh * 0.5, nw, nh));
+            thumbnail.scroll_offset = PointF::default();
+            clamp_thumbnail_roi(thumbnail, img_w, img_h);
+        }
+    }
+}
+
+// ============================================================================
+// Shake-to-Hide Gesture Detector
+// ============================================================================
+
+/// Velocity & direction-reversal detector for PixPin's Shake-to-Hide gesture.
+#[derive(Debug, Clone)]
+pub struct ShakeDetector {
+    samples: VecDeque<(PhysicalPoint, u64)>,
+    window_ms: u64,
+    min_excursion_px: i32,
+    required_reversals: usize,
+    min_velocity_px_per_ms: f32,
+    cooldown_ms: u64,
+    last_trigger_ms: Option<u64>,
+}
+
+impl Default for ShakeDetector {
+    fn default() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(64),
+            window_ms: 650,
+            min_excursion_px: 20,
+            required_reversals: 3,
+            min_velocity_px_per_ms: 0.22,
+            cooldown_ms: 450,
+            last_trigger_ms: None,
+        }
+    }
+}
+
+impl ShakeDetector {
+    pub fn reset(&mut self) {
+        self.samples.clear();
+    }
+
+    /// Feed a drag position sample `(pos, timestamp_ms)`. Returns `true` when a shake gesture triggers.
+    pub fn push_sample(&mut self, pos: PhysicalPoint, timestamp_ms: u64) -> bool {
+        if let Some(last) = self.last_trigger_ms
+            && timestamp_ms.saturating_sub(last) < self.cooldown_ms
+        {
+            return false;
+        }
+        self.samples.push_back((pos, timestamp_ms));
+        while let Some(&(_, ts)) = self.samples.front() {
+            if timestamp_ms.saturating_sub(ts) > self.window_ms {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.samples.len() < 4 {
+            return false;
+        }
+
+        // Track reversals along both X and Y axes independently and accept whichever shakes strongly.
+        let triggered = self.detect_axis_shake(|p| p.x) || self.detect_axis_shake(|p| p.y);
+        if triggered {
+            self.last_trigger_ms = Some(timestamp_ms);
+            self.samples.clear();
+        }
+        triggered
+    }
+
+    fn detect_axis_shake<F: Fn(PhysicalPoint) -> i32>(&self, coord: F) -> bool {
+        let mut reversals = 0usize;
+        let mut last_dir: i32 = 0; // -1 or +1
+        let mut anchor_val = coord(self.samples[0].0);
+        let mut total_travel: f32 = 0.0;
+        let first_ts = self.samples.front().map_or(0, |s| s.1);
+        let last_ts = self.samples.back().map_or(0, |s| s.1);
+        let dt = last_ts.saturating_sub(first_ts).max(1) as f32;
+
+        let mut prev_val = anchor_val;
+        for &(pt, _) in self.samples.iter().skip(1) {
+            let v = coord(pt);
+            total_travel += (v - prev_val).abs() as f32;
+            prev_val = v;
+
+            let delta = v - anchor_val;
+            if delta.abs() >= self.min_excursion_px {
+                let dir = delta.signum();
+                if last_dir != 0 && dir != last_dir {
+                    reversals += 1;
+                }
+                last_dir = dir;
+                anchor_val = v;
+            }
+        }
+
+        let avg_velocity = total_travel / dt;
+        reversals >= self.required_reversals && avg_velocity >= self.min_velocity_px_per_ms
+    }
+}
+
+// ============================================================================
+// Click-Through Hoverable Mini Control Strip
+// ============================================================================
+
+/// Action triggered by clicking the hoverable Click-Through Mini Control Strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClickThroughStripAction {
+    DecreaseOpacity,
+    IncreaseOpacity,
+    ExitClickThrough,
+    DragStrip,
+}
+
+/// Companion floating control strip shown when hovering a Mouse Click-Through pin.
+#[derive(Debug)]
+pub struct ClickThroughMiniStrip {
+    pub bounds: PhysicalRect,
+    pub visible: bool,
+    pub user_offset: PhysicalPoint,
+    pub opacity_percent: u8,
+    pin_id: PinId,
+    #[allow(dead_code)]
+    events: Option<Arc<Mutex<VecDeque<NativeWindowInput>>>>,
+    #[cfg(target_os = "windows")]
+    native_hwnd: Option<isize>,
+    #[cfg(target_os = "windows")]
+    user_data_ptr: Option<*mut NativeWndUserData>,
+    #[cfg(target_os = "windows")]
+    last_presented: Option<(PhysicalRect, u8)>,
+}
+
+// SAFETY: `ClickThroughMiniStrip` owns its boxed user data pointer exclusively and only mutates
+// its Win32 HWND from `&mut self` methods.
+unsafe impl Send for ClickThroughMiniStrip {}
+
+impl Clone for ClickThroughMiniStrip {
+    /// Clones a non-owning snapshot of the strip state (`native_hwnd` and `user_data_ptr` are
+    /// never duplicated, preventing premature or double `DestroyWindow` / free when dropped).
+    fn clone(&self) -> Self {
+        Self {
+            bounds: self.bounds,
+            visible: self.visible,
+            user_offset: self.user_offset,
+            opacity_percent: self.opacity_percent,
+            pin_id: self.pin_id,
+            events: None,
+            #[cfg(target_os = "windows")]
+            native_hwnd: None,
+            #[cfg(target_os = "windows")]
+            user_data_ptr: None,
+            #[cfg(target_os = "windows")]
+            last_presented: None,
+        }
+    }
+}
+
+impl ClickThroughMiniStrip {
+    pub const STRIP_WIDTH: u32 = 196;
+    pub const STRIP_HEIGHT: u32 = 34;
+
+    pub fn new(pin_rect: PhysicalRect, opacity_percent: u8) -> Self {
+        let x = pin_rect.x + (pin_rect.width as i32 - Self::STRIP_WIDTH as i32) / 2;
+        let y = pin_rect.y.saturating_sub(Self::STRIP_HEIGHT as i32 + 6);
+        Self {
+            bounds: PhysicalRect::new(x, y, Self::STRIP_WIDTH, Self::STRIP_HEIGHT),
+            visible: false,
+            user_offset: PhysicalPoint::default(),
+            opacity_percent,
+            pin_id: 0,
+            events: None,
+            #[cfg(target_os = "windows")]
+            native_hwnd: None,
+            #[cfg(target_os = "windows")]
+            user_data_ptr: None,
+            #[cfg(target_os = "windows")]
+            last_presented: None,
+        }
+    }
+
+    pub fn new_for_pin(
+        pin_id: PinId,
+        pin_rect: PhysicalRect,
+        opacity_percent: u8,
+        events: Arc<Mutex<VecDeque<NativeWindowInput>>>,
+    ) -> Self {
+        let mut s = Self::new(pin_rect, opacity_percent);
+        s.pin_id = pin_id;
+        s.events = Some(events);
+        s
+    }
+
+    pub fn hwnd_raw(&self) -> Option<isize> {
+        #[cfg(target_os = "windows")]
+        {
+            self.native_hwnd
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    pub fn reposition_for_pin(&mut self, pin_rect: PhysicalRect) {
+        let base_x = pin_rect.x + (pin_rect.width as i32 - Self::STRIP_WIDTH as i32) / 2;
+        let base_y = pin_rect.y.saturating_sub(Self::STRIP_HEIGHT as i32 + 6);
+        self.bounds = PhysicalRect::new(
+            base_x.saturating_add(self.user_offset.x),
+            base_y.saturating_add(self.user_offset.y),
+            Self::STRIP_WIDTH,
+            Self::STRIP_HEIGHT,
+        );
+    }
+
+    /// Drag the mini control strip to a custom offset relative to the pin.
+    pub fn drag_by(&mut self, dx: i32, dy: i32) {
+        self.user_offset = self.user_offset.offset(dx, dy);
+        self.bounds = self.bounds.translate(dx, dy);
+    }
+
+    /// Hit-test a screen point against the mini strip's `-`, `+`, and `Exit` buttons.
+    pub fn hit_test(&self, screen_pt: PhysicalPoint) -> Option<ClickThroughStripAction> {
+        if !self.visible || !self.bounds.contains(screen_pt) {
+            return None;
+        }
+        let lx = screen_pt.x - self.bounds.x;
+        if lx < 32 {
+            Some(ClickThroughStripAction::DecreaseOpacity)
+        } else if (32..82).contains(&lx) {
+            Some(ClickThroughStripAction::DragStrip)
+        } else if (82..114).contains(&lx) {
+            Some(ClickThroughStripAction::IncreaseOpacity)
+        } else {
+            Some(ClickThroughStripAction::ExitClickThrough)
+        }
+    }
+
+    /// Render the mini strip surface (green-accented pill showing `穿透中`, `透明度`, `-`, `+`, `退出穿透`).
+    pub fn render_bgra(&self) -> BgraFrame {
+        let w = self.bounds.width;
+        let h = self.bounds.height;
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        fill_rect_blend_bgra(
+            &mut pixels,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            RgbaColor::rgba(26, 34, 28, 242),
+        );
+        draw_rect_outline_bgra(
+            &mut pixels,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            1,
+            RgbaColor::rgba(76, 175, 80, 225),
+        );
+        // Subtle button frames for `-`, `+`, and `退出穿透`
+        fill_rect_blend_bgra(&mut pixels, w, h, 4, 5, 24, 24, RgbaColor::rgba(255, 255, 255, 24));
+        fill_rect_blend_bgra(&mut pixels, w, h, 84, 5, 24, 24, RgbaColor::rgba(255, 255, 255, 24));
+        fill_rect_blend_bgra(&mut pixels, w, h, 114, 5, 78, 24, RgbaColor::rgba(239, 68, 68, 56));
+        draw_rect_outline_bgra(&mut pixels, w, h, 114, 5, 78, 24, 1, RgbaColor::rgba(248, 113, 113, 140));
+
+        render_text_lines_onto_bgra(
+            &mut pixels,
+            w,
+            h,
+            "Microsoft YaHei UI",
+            &[
+                (12, 8, "-".into(), 14, true, false, RgbaColor::WHITE),
+                (
+                    38,
+                    3,
+                    "穿透中".into(),
+                    10,
+                    true,
+                    false,
+                    RgbaColor::rgb(134, 239, 172),
+                ),
+                (
+                    38,
+                    16,
+                    format!("{}%", self.opacity_percent),
+                    10,
+                    false,
+                    false,
+                    RgbaColor::rgb(210, 248, 218),
+                ),
+                (92, 8, "+".into(), 14, true, false, RgbaColor::WHITE),
+                (
+                    124,
+                    9,
+                    "退出穿透".into(),
+                    12,
+                    true,
+                    false,
+                    RgbaColor::rgb(255, 195, 185),
+                ),
+            ],
+        );
+        BgraFrame::from_vec(w, h, w * 4, pixels)
+            .unwrap_or_else(|| BgraFrame::new_solid(w, h, RgbaColor::rgb(28, 36, 30)))
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn sync_native(&mut self, mode: PinRuntimeMode) {
+        if mode == PinRuntimeMode::Headless {
+            return;
+        }
+        if !self.visible {
+            self.destroy_native();
+            return;
+        }
+        if self.native_hwnd.is_none()
+            && let Ok((hwnd, ud_ptr)) =
+                create_aux_layered_hwnd(self.bounds, self.pin_id, self.events.clone())
+        {
+            self.native_hwnd = Some(hwnd);
+            self.user_data_ptr = ud_ptr;
+            self.last_presented = None;
+        }
+        if let Some(hwnd) = self.native_hwnd {
+            let key = (self.bounds, self.opacity_percent);
+            if self.last_presented != Some(key) {
+                let frame = self.render_bgra();
+                if present_layered_bgra(hwnd, &frame, self.bounds, 1.0, false).is_ok() {
+                    self.last_presented = Some(key);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn sync_native(&mut self, _mode: PinRuntimeMode) {}
+
+    #[cfg(target_os = "windows")]
+    pub fn destroy_native(&mut self) {
+        if let Some(raw) = self.native_hwnd.take() {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_USERDATA};
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            destroy_hwnd_raw(raw);
+        }
+        if let Some(ptr) = self.user_data_ptr.take() {
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+        self.last_presented = None;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn destroy_native(&mut self) {}
+}
+
+impl Drop for ClickThroughMiniStrip {
+    fn drop(&mut self) {
+        self.destroy_native();
+    }
+}
+
+// ============================================================================
+// Live Window PiP Bridge (DWM Thumbnail + PrintWindow/GDI Fallback)
+// ============================================================================
+
+/// Liveness snapshot of a Live Window Pin's source HWND.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveSourceStatus {
+    pub exists: bool,
+    pub minimized: bool,
+    pub visible: bool,
+}
+
+/// Manages a single Live Window Pin's DWM Thumbnail binding & optional source-window hiding.
+#[derive(Debug)]
+pub struct LiveWindowBridge {
+    pub source_hwnd: u64,
+    pub source_crop: PhysicalRect,
+    pub hide_source_window: bool,
+    did_hide_source: bool,
+    dwm_thumbnail: Option<isize>,
+}
+
+impl LiveWindowBridge {
+    pub fn new(source_hwnd: u64, source_crop: PhysicalRect, hide_source_window: bool) -> Self {
+        Self {
+            source_hwnd,
+            source_crop,
+            hide_source_window,
+            did_hide_source: false,
+            dwm_thumbnail: None,
+        }
+    }
+
+    /// Bind DWM Thumbnail to `dest_hwnd` and optionally hide the source window (`live_window_hide_source`).
+    pub fn attach_to_hwnd(&mut self, dest_hwnd: Option<isize>, mode: PinRuntimeMode) {
+        if mode == PinRuntimeMode::Headless {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::Graphics::Dwm::DwmRegisterThumbnail;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IsWindow, IsWindowVisible, ShowWindow, SW_HIDE,
+            };
+
+            let src = HWND(self.source_hwnd as usize as *mut core::ffi::c_void);
+            if src.0.is_null() || !unsafe { IsWindow(Some(src)).as_bool() } {
+                return;
+            }
+            if let Some(dest_raw) = dest_hwnd {
+                let dst = HWND(dest_raw as *mut core::ffi::c_void);
+                if self.dwm_thumbnail.is_none()
+                    && let Ok(thumb) = unsafe { DwmRegisterThumbnail(dst, src) }
+                {
+                    self.dwm_thumbnail = Some(thumb);
+                }
+            }
+            if self.hide_source_window
+                && !self.did_hide_source
+                && unsafe { IsWindowVisible(src).as_bool() }
+            {
+                unsafe {
+                    let _ = ShowWindow(src, SW_HIDE);
+                }
+                self.did_hide_source = true;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = dest_hwnd;
+        }
+    }
+
+    pub fn has_dwm_thumbnail(&self) -> bool {
+        self.dwm_thumbnail.is_some()
+    }
+
+    /// Update DWM Thumbnail destination rect, crop rect, opacity, and visibility.
+    pub fn update_dwm_properties(&self, dest_size: (u32, u32), opacity: f32, visible: bool) -> bool {
+        let Some(thumb) = self.dwm_thumbnail else {
+            return false;
+        };
+        #[cfg(target_os = "windows")]
+        {
+            use windows::core::BOOL;
+            use windows::Win32::Foundation::RECT;
+            use windows::Win32::Graphics::Dwm::{
+                DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+                DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_VISIBLE,
+            };
+
+            let src_rect = RECT {
+                left: self.source_crop.left(),
+                top: self.source_crop.top(),
+                right: self.source_crop.right(),
+                bottom: self.source_crop.bottom(),
+            };
+            let dst_rect = RECT {
+                left: 0,
+                top: 0,
+                right: dest_size.0 as i32,
+                bottom: dest_size.1 as i32,
+            };
+            let mut flags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
+            if !self.source_crop.is_empty() {
+                flags |= DWM_TNP_RECTSOURCE;
+            }
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: flags,
+                rcDestination: dst_rect,
+                rcSource: src_rect,
+                opacity: (opacity.clamp(0.1, 1.0) * 255.0).round() as u8,
+                fVisible: BOOL(i32::from(visible)),
+                fSourceClientAreaOnly: BOOL(0),
+            };
+            unsafe { DwmUpdateThumbnailProperties(thumb, &props).is_ok() }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (thumb, dest_size, opacity, visible);
+            false
+        }
+    }
+
+    /// Query source window status (`exists`, `minimized`, `visible`).
+    pub fn query_source_status(&self, mode: PinRuntimeMode) -> LiveSourceStatus {
+        if mode == PinRuntimeMode::Headless || self.source_hwnd == 0 {
+            return LiveSourceStatus {
+                exists: self.source_hwnd != 0,
+                minimized: false,
+                visible: true,
+            };
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
+            let src = HWND(self.source_hwnd as usize as *mut core::ffi::c_void);
+            let exists = unsafe { IsWindow(Some(src)).as_bool() };
+            let minimized = exists && unsafe { IsIconic(src).as_bool() };
+            let visible = exists && unsafe { IsWindowVisible(src).as_bool() };
+            LiveSourceStatus {
+                exists,
+                minimized,
+                visible,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            LiveSourceStatus {
+                exists: true,
+                minimized: false,
+                visible: true,
+            }
+        }
+    }
+
+    /// Capture a static BGRA snapshot of the source window via `PrintWindow(PW_RENDERFULLCONTENT)`
+    /// with `GetWindowDC`/`BitBlt` fallback (used for occluded fallback, rotated live PiP, and `P` freeze!).
+    pub fn capture_snapshot_bgra(&self) -> Result<BgraFrame, PinError> {
+        #[cfg(target_os = "windows")]
+        {
+            capture_hwnd_bgra(self.source_hwnd, self.source_crop)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let w = self.source_crop.width.max(64);
+            let h = self.source_crop.height.max(64);
+            Ok(BgraFrame::new_solid(w, h, RgbaColor::rgb(32, 38, 48)))
+        }
+    }
+
+    /// Explicitly detach DWM thumbnail and restore source window visibility if we hid it.
+    pub fn detach(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail;
+            use windows::Win32::UI::WindowsAndMessaging::{IsWindow, ShowWindow, SW_SHOW};
+
+            if let Some(thumb) = self.dwm_thumbnail.take() {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(thumb);
+                }
+            }
+            if self.did_hide_source {
+                let src = HWND(self.source_hwnd as usize as *mut core::ffi::c_void);
+                if !src.0.is_null() && unsafe { IsWindow(Some(src)).as_bool() } {
+                    unsafe {
+                        let _ = ShowWindow(src, SW_SHOW);
+                    }
+                }
+                self.did_hide_source = false;
+            }
+        }
+    }
+}
+
+impl Drop for LiveWindowBridge {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_hwnd_bgra(source_hwnd: u64, crop: PhysicalRect) -> Result<BgraFrame, PinError> {
+    use windows::core::PCSTR;
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetWindowDC,
+        ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    };
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+
+    let src = HWND(source_hwnd as usize as *mut core::ffi::c_void);
+    if src.0.is_null() || !unsafe { IsWindow(Some(src)).as_bool() } {
+        return Err(PinError::LiveCapture(format!(
+            "source window 0x{source_hwnd:X} is not valid"
+        )));
+    }
+
+    let mut wr = RECT::default();
+    unsafe { GetWindowRect(src, &mut wr) }
+        .map_err(|e| PinError::LiveCapture(format!("GetWindowRect failed: {e}")))?;
+    let full_w = (wr.right - wr.left).max(1) as u32;
+    let full_h = (wr.bottom - wr.top).max(1) as u32;
+
+    unsafe {
+        let hdc_mem = CreateCompatibleDC(None);
+        if hdc_mem.is_invalid() {
+            return Err(PinError::LiveCapture("CreateCompatibleDC failed".into()));
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: full_w as i32,
+                biHeight: -(full_h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbm = match CreateDIBSection(Some(hdc_mem), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        {
+            Ok(bm) if !bm.is_invalid() && !bits_ptr.is_null() => bm,
+            _ => {
+                let _ = DeleteDC(hdc_mem);
+                return Err(PinError::LiveCapture("CreateDIBSection failed".into()));
+            }
+        };
+        let old_bm = SelectObject(hdc_mem, hbm.into());
+
+        // Prefer PrintWindow(PW_RENDERFULLCONTENT = 2) so occluded/DWM windows render cleanly!
+        let mut captured = false;
+        if let Ok(user32) = GetModuleHandleA(PCSTR(c"user32.dll".as_ptr() as *const u8))
+            && let Some(proc_fn) = GetProcAddress(user32, PCSTR(c"PrintWindow".as_ptr() as *const u8))
+        {
+            type PrintWindowFn = unsafe extern "system" fn(
+                HWND,
+                windows::Win32::Graphics::Gdi::HDC,
+                u32,
+            ) -> i32;
+            let print_window: PrintWindowFn = std::mem::transmute(proc_fn);
+            const PW_RENDERFULLCONTENT: u32 = 2;
+            if print_window(src, hdc_mem, PW_RENDERFULLCONTENT) != 0 || print_window(src, hdc_mem, 0) != 0 {
+                captured = true;
+            }
+        }
+
+        // Fallback to GetWindowDC + BitBlt if PrintWindow returned 0
+        if !captured {
+            let hdc_src = GetWindowDC(Some(src));
+            if !hdc_src.is_invalid() {
+                let _ = BitBlt(
+                    hdc_mem,
+                    0,
+                    0,
+                    full_w as i32,
+                    full_h as i32,
+                    Some(hdc_src),
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+                let _ = ReleaseDC(Some(src), hdc_src);
+            }
+        }
+
+        let byte_len = (full_w as usize) * (full_h as usize) * 4;
+        let mut pixels = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len).to_vec();
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+
+        let _ = SelectObject(hdc_mem, old_bm);
+        let _ = DeleteObject(hbm.into());
+        let _ = DeleteDC(hdc_mem);
+
+        let full_frame = BgraFrame::from_vec(full_w, full_h, full_w * 4, pixels)
+            .ok_or_else(|| PinError::LiveCapture("invalid captured frame buffer".into()))?;
+        if !crop.is_empty() {
+            Ok(full_frame.crop(crop).unwrap_or(full_frame))
+        } else {
+            Ok(full_frame)
+        }
+    }
+}
+
+// ============================================================================
+// Native Win32 Frameless Floating Pin HWND Wrapper
+// ============================================================================
+
+/// Inbound native Win32 UI event queued by `pin_wnd_proc` for processing in `PinManager`.
+#[derive(Debug, Clone)]
+pub enum NativeWindowInput {
+    KeyDown {
+        pin_id: PinId,
+        key: Option<PinKey>,
+        vk: u16,
+        is_numpad: bool,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    Wheel {
+        pin_id: PinId,
+        delta: i32,
+        cursor: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    MiddleClick {
+        pin_id: PinId,
+        client_pt: PointF,
+        cursor: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    MiddleButtonUp {
+        pin_id: PinId,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    MiddleDoubleClick {
+        pin_id: PinId,
+        client_pt: PointF,
+        cursor: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    PointerDown {
+        pin_id: PinId,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    PointerMove {
+        pin_id: PinId,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    PointerUp {
+        pin_id: PinId,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    DoubleClick {
+        pin_id: PinId,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    RightButtonDown {
+        pin_id: PinId,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    RightButtonUp {
+        pin_id: PinId,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    RightDoubleClick {
+        pin_id: PinId,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    XButtonDown {
+        pin_id: PinId,
+        button: u16,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    XButtonUp {
+        pin_id: PinId,
+        button: u16,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    CaptureLost {
+        pin_id: PinId,
+    },
+    StripPointerDown {
+        pin_id: PinId,
+        screen_pt: PhysicalPoint,
+    },
+    StripPointerMove {
+        pin_id: PinId,
+        screen_pt: PhysicalPoint,
+    },
+    StripPointerUp {
+        pin_id: PinId,
+        screen_pt: PhysicalPoint,
+    },
+    StripCaptureLost {
+        pin_id: PinId,
+    },
+    ContextMenu {
+        pin_id: PinId,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+    },
+    Moved {
+        pin_id: PinId,
+        new_rect: PhysicalRect,
+    },
+    TimerTick {
+        pin_id: PinId,
+        timer_id: usize,
+        dt_ms: u32,
+    },
+    CloseRequested {
+        pin_id: PinId,
+    },
+}
+
+/// Per-HWND shared state accessed from `pin_wnd_proc`.
+#[cfg(target_os = "windows")]
+struct NativeWndUserData {
+    pin_id: PinId,
+    is_click_through_strip: bool,
+    click_through: bool,
+    allow_border_resize: bool,
+    transparency_mode: TransparencyHitMode,
+    /// Alpha mask matching the current presented surface for `IgnoreMouse` transparent hit-testing.
+    alpha_mask_dims: (u32, u32),
+    alpha_mask: Vec<u8>,
+    last_timer_ms: std::sync::atomic::AtomicU64,
+    events: Arc<Mutex<VecDeque<NativeWindowInput>>>,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayeredPresentMode {
+    None,
+    UpdateLayered,
+    Attributes,
+}
+
+/// Manages a single floating pin's optional native Win32 HWND.
+#[derive(Debug)]
+pub struct NativePinWindow {
+    pin_id: PinId,
+    mode: PinRuntimeMode,
+    hwnd: Option<isize>,
+    #[cfg(target_os = "windows")]
+    user_data_ptr: Option<*mut NativeWndUserData>,
+    #[cfg(target_os = "windows")]
+    layered_mode: LayeredPresentMode,
+    #[allow(dead_code)]
+    events: Arc<Mutex<VecDeque<NativeWindowInput>>>,
+    uses_dwm_thumbnail: bool,
+}
+
+// SAFETY: `NativePinWindow` owns its boxed user data pointer exclusively and only mutates Win32
+// HWNDs from `&mut self` methods.
+unsafe impl Send for NativePinWindow {}
+
+impl NativePinWindow {
+    pub fn create(
+        pin_id: PinId,
+        rect: PhysicalRect,
+        topmost: bool,
+        show_taskbar_when_unpinned: bool,
+        allow_border_resize: bool,
+        transparency_mode: TransparencyHitMode,
+        uses_dwm_thumbnail: bool,
+        mode: PinRuntimeMode,
+        events: Arc<Mutex<VecDeque<NativeWindowInput>>>,
+    ) -> Result<Self, PinError> {
+        if mode == PinRuntimeMode::Headless {
+            return Ok(Self {
+                pin_id,
+                mode,
+                hwnd: None,
+                #[cfg(target_os = "windows")]
+                user_data_ptr: None,
+                #[cfg(target_os = "windows")]
+                layered_mode: LayeredPresentMode::None,
+                events,
+                uses_dwm_thumbnail,
+            });
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            ensure_pin_window_class()?;
+            use windows::core::PCWSTR;
+            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, SW_SHOWNOACTIVATE,
+                WINDOW_EX_STYLE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_POPUP,
+            };
+
+            let hinst = unsafe { GetModuleHandleW(None) }
+                .map_err(|e| PinError::WindowCreate(format!("GetModuleHandleW failed: {e}")))?;
+
+            let mut ex_style = WS_EX_LAYERED;
+            if topmost {
+                ex_style |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+            } else if show_taskbar_when_unpinned {
+                ex_style |= WS_EX_APPWINDOW;
+            } else {
+                ex_style |= WS_EX_TOOLWINDOW;
+            }
+
+            let class_name = pin_class_name_wide();
+            let title: Vec<u16> = format!("SwiftPin 瞬贴 #{pin_id}\0").encode_utf16().collect();
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(ex_style.0),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_POPUP,
+                    rect.x,
+                    rect.y,
+                    rect.width.max(1) as i32,
+                    rect.height.max(1) as i32,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+            }
+            .map_err(|e| PinError::WindowCreate(format!("CreateWindowExW failed: {e}")))?;
+
+            let user_data = Box::new(NativeWndUserData {
+                pin_id,
+                is_click_through_strip: false,
+                click_through: false,
+                allow_border_resize,
+                transparency_mode,
+                alpha_mask_dims: (0, 0),
+                alpha_mask: Vec::new(),
+                last_timer_ms: std::sync::atomic::AtomicU64::new(0),
+                events: Arc::clone(&events),
+            });
+            let user_data_ptr = Box::into_raw(user_data);
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_data_ptr as isize);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+
+            Ok(Self {
+                pin_id,
+                mode,
+                hwnd: Some(hwnd.0 as isize),
+                user_data_ptr: Some(user_data_ptr),
+                layered_mode: LayeredPresentMode::None,
+                events,
+                uses_dwm_thumbnail,
+            })
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (
+                rect,
+                topmost,
+                show_taskbar_when_unpinned,
+                allow_border_resize,
+                transparency_mode,
+            );
+            Ok(Self {
+                pin_id,
+                mode,
+                hwnd: None,
+                events,
+                uses_dwm_thumbnail,
+            })
+        }
+    }
+
+    pub fn hwnd_raw(&self) -> Option<isize> {
+        self.hwnd
+    }
+
+    pub fn pin_id(&self) -> PinId {
+        self.pin_id
+    }
+
+    pub fn set_uses_dwm_thumbnail(&mut self, uses_dwm: bool) {
+        self.uses_dwm_thumbnail = uses_dwm;
+    }
+
+    pub fn uses_dwm_thumbnail(&self) -> bool {
+        self.uses_dwm_thumbnail
+    }
+
+    /// Update Win32 window visibility (`ShowWindow`).
+    pub fn set_visible(&self, visible: bool) {
+        if self.mode == PinRuntimeMode::Headless {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(raw) = self.hwnd {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+            };
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+    }
+
+    /// Bring this pin window to the foreground and transfer Win32 keyboard focus to it
+    /// (used by `Tab` focus cycling and pointer clicks so keyboard shortcuts reach the focused pin).
+    pub fn focus(&self) {
+        if self.mode == PinRuntimeMode::Headless {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(raw) = self.hwnd {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                BringWindowToTop, SetForegroundWindow,
+            };
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
+
+    /// Synchronize extended window styles (`WS_EX_TOPMOST`, `WS_EX_TRANSPARENT`,
+    /// `WS_EX_APPWINDOW` vs `WS_EX_TOOLWINDOW`) and bounds with `PinState`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_styles_and_bounds(
+        &mut self,
+        rect: PhysicalRect,
+        topmost: bool,
+        click_through: bool,
+        show_taskbar_when_unpinned: bool,
+        allow_border_resize: bool,
+        transparency_mode: TransparencyHitMode,
+        opacity: f32,
+    ) {
+        if self.mode == PinRuntimeMode::Headless {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(raw) = self.hwnd {
+            use windows::Win32::Foundation::{COLORREF, HWND};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+                GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT,
+            };
+
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            if let Some(ptr) = self.user_data_ptr {
+                unsafe {
+                    (*ptr).click_through = click_through;
+                    (*ptr).allow_border_resize = allow_border_resize;
+                    (*ptr).transparency_mode = transparency_mode;
+                }
+            }
+
+            unsafe {
+                let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                ex |= WS_EX_LAYERED.0;
+                if click_through {
+                    ex |= WS_EX_TRANSPARENT.0;
+                } else {
+                    ex &= !WS_EX_TRANSPARENT.0;
+                }
+                if topmost {
+                    ex |= WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0;
+                    ex &= !WS_EX_APPWINDOW.0;
+                } else {
+                    ex &= !WS_EX_TOPMOST.0;
+                    if show_taskbar_when_unpinned {
+                        ex |= WS_EX_APPWINDOW.0;
+                        ex &= !WS_EX_TOOLWINDOW.0;
+                    } else {
+                        ex |= WS_EX_TOOLWINDOW.0;
+                        ex &= !WS_EX_APPWINDOW.0;
+                    }
+                }
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+
+                let z_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(z_after),
+                    rect.x,
+                    rect.y,
+                    rect.width.max(1) as i32,
+                    rect.height.max(1) as i32,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+
+                if self.uses_dwm_thumbnail {
+                    if self.layered_mode == LayeredPresentMode::UpdateLayered {
+                        // Win32 requires toggling WS_EX_LAYERED off/on when switching between
+                        // UpdateLayeredWindow and SetLayeredWindowAttributes on the same HWND.
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as isize);
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+                    }
+                    let alpha = (opacity.clamp(0.1, 1.0) * 255.0).round() as u8;
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    self.layered_mode = LayeredPresentMode::Attributes;
+                }
+            }
+        }
+    }
+
+    /// Present a BGRA surface with per-pixel alpha & global opacity via `UpdateLayeredWindow`.
+    pub fn present_surface(&mut self, frame: &BgraFrame, rect: PhysicalRect, opacity: f32) {
+        self.present_surface_with_scaling(frame, rect, opacity, true);
+    }
+
+    /// Present a BGRA surface honoring `smooth_scaling` (bilinear vs nearest-neighbor resampling).
+    pub fn present_surface_with_scaling(
+        &mut self,
+        frame: &BgraFrame,
+        rect: PhysicalRect,
+        opacity: f32,
+        smooth_scaling: bool,
+    ) {
+        if self.mode == PinRuntimeMode::Headless || self.uses_dwm_thumbnail {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(raw) = self.hwnd {
+            if self.layered_mode == LayeredPresentMode::Attributes {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED,
+                };
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
+                unsafe {
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as isize);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);
+                }
+            }
+            if let Some(ptr) = self.user_data_ptr {
+                // Build compact alpha mask row-by-row using `frame.stride` so padded BGRA frames
+                // stay aligned for `TransparencyHitMode::IgnoreMouse` HTTRANSPARENT hit-testing.
+                let mut mask =
+                    Vec::with_capacity((frame.width as usize).saturating_mul(frame.height as usize));
+                let row_bytes = (frame.width as usize).saturating_mul(4);
+                for y in 0..frame.height as usize {
+                    let row_start = y.saturating_mul(frame.stride as usize);
+                    if let Some(row) = frame.data.get(row_start..row_start + row_bytes) {
+                        for px in row.chunks_exact(4) {
+                            mask.push(px[3]);
+                        }
+                    }
+                }
+                unsafe {
+                    (*ptr).alpha_mask_dims = (frame.width, frame.height);
+                    (*ptr).alpha_mask = mask;
+                }
+            }
+            if present_layered_bgra(raw, frame, rect, opacity, smooth_scaling).is_ok() {
+                self.layered_mode = LayeredPresentMode::UpdateLayered;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (frame, rect, opacity, smooth_scaling);
+        }
+    }
+
+    /// Query actual Win32 extended styles (`GWL_EXSTYLE`) for runtime verification & tests.
+    pub fn query_ex_style(&self) -> Option<u32> {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE};
+            let raw = self.hwnd?;
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            Some(unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    /// Start or update a Win32 timer on this pin's native HWND (e.g. for Dynamic Pin playback).
+    pub fn set_timer(&self, timer_id: usize, interval_ms: u32) {
+        if self.mode == PinRuntimeMode::Headless {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(raw) = self.hwnd {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = SetTimer(Some(hwnd), timer_id, interval_ms.max(16), None);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (timer_id, interval_ms);
+        }
+    }
+
+    /// Stop a Win32 timer on this pin's native HWND.
+    pub fn kill_timer(&self, timer_id: usize) {
+        if self.mode == PinRuntimeMode::Headless {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(raw) = self.hwnd {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::KillTimer;
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = KillTimer(Some(hwnd), timer_id);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = timer_id;
+        }
+    }
+
+    /// Destroy the native Win32 HWND immediately.
+    pub fn destroy(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(raw) = self.hwnd.take() {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_USERDATA};
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                destroy_hwnd_raw(raw);
+            }
+            if let Some(ptr) = self.user_data_ptr.take() {
+                unsafe {
+                    drop(Box::from_raw(ptr));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for NativePinWindow {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+/// Non-blocking Win32 message pump scoped strictly to owned pin / companion strip HWNDs.
+///
+/// Uses `PeekMessageW(..., Some(hwnd), 0, 0, PM_REMOVE)` per owned HWND so thread-level
+/// `WM_QUIT` and `app-shell`'s `WM_HOTKEY` messages are NEVER pulled or swallowed!
+pub fn pump_pin_hwnds_nonblocking(hwnds: &[isize]) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, IsWindow, PeekMessageW, PostQuitMessage, TranslateMessage, MSG,
+            PM_REMOVE, WM_QUIT,
+        };
+        for &raw in hwnds {
+            if raw == 0 {
+                continue;
+            }
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                continue;
+            }
+            let mut msg = MSG::default();
+            let mut budget = 32u32;
+            while budget > 0 {
+                let has =
+                    unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() };
+                if !has {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    // Win32 `PeekMessageW(Some(hwnd), 0, 0, PM_REMOVE)` can still surface the
+                    // thread-level `WM_QUIT` flag; immediately restore it for `app-shell`'s main
+                    // message loop and stop pumping!
+                    unsafe {
+                        PostQuitMessage(msg.wParam.0 as i32);
+                    }
+                    return;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                budget -= 1;
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnds;
+    }
+}
+
+/// Legacy compatibility stub — intentionally a no-op so `PeekMessageW(None, ...)` can NEVER
+/// swallow `WM_QUIT` or `WM_HOTKEY` belonging to `app-shell`. Use [`pump_pin_hwnds_nonblocking`]
+/// (called automatically by `PinManager::pump_native_messages`).
+pub fn pump_pin_messages_nonblocking() {}
+
+/// Query the current desktop cursor position in physical virtual-screen coordinates.
+pub fn query_cursor_pos() -> Option<PhysicalPoint> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            Some(PhysicalPoint::new(pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pin_class_name_wide() -> Vec<u16> {
+    "SwiftPinFloatingWindowClass\0".encode_utf16().collect()
+}
+
+#[cfg(target_os = "windows")]
+static PIN_CLASS_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn ensure_pin_window_class() -> Result<(), PinError> {
+    use std::sync::atomic::Ordering;
+    if PIN_CLASS_REGISTERED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadCursorW, RegisterClassExW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, WNDCLASSEXW,
+    };
+
+    let hinst = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| PinError::WindowCreate(format!("GetModuleHandleW failed: {e}")))?;
+    let class_name = pin_class_name_wide();
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        lpfnWndProc: Some(pin_wnd_proc),
+        hInstance: hinst.into(),
+        hCursor: cursor,
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom == 0 {
+        // ERROR_CLASS_ALREADY_EXISTS (1410) is benign across parallel test threads.
+        let err = unsafe { windows::Win32::Foundation::GetLastError() };
+        if err.0 != 1410 {
+            return Err(PinError::WindowCreate(format!(
+                "RegisterClassExW failed with Win32 error {}",
+                err.0
+            )));
+        }
+    }
+    PIN_CLASS_REGISTERED.store(true, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn create_aux_layered_hwnd(
+    rect: PhysicalRect,
+    pin_id: PinId,
+    events: Option<Arc<Mutex<VecDeque<NativeWindowInput>>>>,
+) -> Result<(isize, Option<*mut NativeWndUserData>), PinError> {
+    ensure_pin_window_class()?;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, SW_SHOWNOACTIVATE,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    let hinst = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| PinError::WindowCreate(format!("GetModuleHandleW failed: {e}")))?;
+    let class_name = pin_class_name_wide();
+    let title: Vec<u16> = "SwiftPin 瞬贴穿透控制条\0".encode_utf16().collect();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            rect.x,
+            rect.y,
+            rect.width.max(1) as i32,
+            rect.height.max(1) as i32,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+    }
+    .map_err(|e| PinError::WindowCreate(format!("CreateWindowExW (strip) failed: {e}")))?;
+
+    let ud_ptr = events.map(|ev_queue| {
+        let ud = Box::new(NativeWndUserData {
+            pin_id,
+            is_click_through_strip: true,
+            click_through: false,
+            allow_border_resize: false,
+            transparency_mode: TransparencyHitMode::AcceptMouse,
+            alpha_mask_dims: (0, 0),
+            alpha_mask: Vec::new(),
+            last_timer_ms: std::sync::atomic::AtomicU64::new(0),
+            events: ev_queue,
+        });
+        let ptr = Box::into_raw(ud);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        }
+        ptr
+    });
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    Ok((hwnd.0 as isize, ud_ptr))
+}
+
+#[cfg(target_os = "windows")]
+fn destroy_hwnd_raw(raw: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow};
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    if !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn present_layered_bgra(
+    hwnd_raw: isize,
+    frame: &BgraFrame,
+    rect: PhysicalRect,
+    opacity: f32,
+    smooth_scaling: bool,
+) -> Result<(), PinError> {
+    use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        BLENDFUNCTION, DIB_RGB_COLORS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+
+    let w = rect.width.max(1);
+    let h = rect.height.max(1);
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+
+    unsafe {
+        let hdc_screen = GetDC(None);
+        if hdc_screen.is_invalid() {
+            return Err(PinError::Render("GetDC(None) failed".into()));
+        }
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        if hdc_mem.is_invalid() {
+            let _ = ReleaseDC(None, hdc_screen);
+            return Err(PinError::Render("CreateCompatibleDC failed".into()));
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbm = match CreateDIBSection(Some(hdc_mem), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        {
+            Ok(bm) if !bm.is_invalid() && !bits_ptr.is_null() => bm,
+            _ => {
+                let _ = DeleteDC(hdc_mem);
+                let _ = ReleaseDC(None, hdc_screen);
+                return Err(PinError::Render("CreateDIBSection failed".into()));
+            }
+        };
+
+        let old_bm = SelectObject(hdc_mem, hbm.into());
+        let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (w as usize) * (h as usize) * 4);
+
+        // Resample (1:1 fast path / bilinear smooth scaling / nearest) & premultiply BGRA!
+        let sw = frame.width.max(1);
+        let sh = frame.height.max(1);
+        let src_stride = frame.stride as usize;
+        if w == sw && h == sh {
+            for dy in 0..h as usize {
+                let src_row = dy * src_stride;
+                let dst_row = dy * (w as usize) * 4;
+                for dx in 0..w as usize {
+                    let sidx = src_row + dx * 4;
+                    let didx = dst_row + dx * 4;
+                    let b = frame.data[sidx] as u16;
+                    let g = frame.data[sidx + 1] as u16;
+                    let r = frame.data[sidx + 2] as u16;
+                    let a = frame.data[sidx + 3] as u16;
+                    dst[didx] = ((b * a + 127) / 255) as u8;
+                    dst[didx + 1] = ((g * a + 127) / 255) as u8;
+                    dst[didx + 2] = ((r * a + 127) / 255) as u8;
+                    dst[didx + 3] = a as u8;
+                }
+            }
+        } else if smooth_scaling && sw > 1 && sh > 1 {
+            let scale_x = (sw as f32) / (w as f32);
+            let scale_y = (sh as f32) / (h as f32);
+            let max_sx = (sw - 1) as f32;
+            let max_sy = (sh - 1) as f32;
+            for dy in 0..h {
+                let fy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+                let y0 = fy.floor() as usize;
+                let y1 = (y0 + 1).min((sh - 1) as usize);
+                let wy = fy - y0 as f32;
+                let wy0 = 1.0 - wy;
+                let row0 = y0 * src_stride;
+                let row1 = y1 * src_stride;
+                let dst_row = (dy as usize) * (w as usize) * 4;
+                for dx in 0..w {
+                    let fx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+                    let x0 = fx.floor() as usize;
+                    let x1 = (x0 + 1).min((sw - 1) as usize);
+                    let wx = fx - x0 as f32;
+                    let wx0 = 1.0 - wx;
+
+                    let i00 = row0 + x0 * 4;
+                    let i10 = row0 + x1 * 4;
+                    let i01 = row1 + x0 * 4;
+                    let i11 = row1 + x1 * 4;
+
+                    let w00 = wx0 * wy0;
+                    let w10 = wx * wy0;
+                    let w01 = wx0 * wy;
+                    let w11 = wx * wy;
+
+                    let b = frame.data[i00] as f32 * w00
+                        + frame.data[i10] as f32 * w10
+                        + frame.data[i01] as f32 * w01
+                        + frame.data[i11] as f32 * w11;
+                    let g = frame.data[i00 + 1] as f32 * w00
+                        + frame.data[i10 + 1] as f32 * w10
+                        + frame.data[i01 + 1] as f32 * w01
+                        + frame.data[i11 + 1] as f32 * w11;
+                    let r = frame.data[i00 + 2] as f32 * w00
+                        + frame.data[i10 + 2] as f32 * w10
+                        + frame.data[i01 + 2] as f32 * w01
+                        + frame.data[i11 + 2] as f32 * w11;
+                    let a = (frame.data[i00 + 3] as f32 * w00
+                        + frame.data[i10 + 3] as f32 * w10
+                        + frame.data[i01 + 3] as f32 * w01
+                        + frame.data[i11 + 3] as f32 * w11)
+                        .round()
+                        .clamp(0.0, 255.0) as u16;
+
+                    let didx = dst_row + (dx as usize) * 4;
+                    let bu = b.round().clamp(0.0, 255.0) as u16;
+                    let gu = g.round().clamp(0.0, 255.0) as u16;
+                    let ru = r.round().clamp(0.0, 255.0) as u16;
+                    dst[didx] = ((bu * a + 127) / 255) as u8;
+                    dst[didx + 1] = ((gu * a + 127) / 255) as u8;
+                    dst[didx + 2] = ((ru * a + 127) / 255) as u8;
+                    dst[didx + 3] = a as u8;
+                }
+            }
+        } else {
+            for dy in 0..h {
+                let sy = ((dy as u64) * (sh as u64) / (h as u64)).min((sh - 1) as u64) as usize;
+                let src_row = sy * src_stride;
+                let dst_row = (dy as usize) * (w as usize) * 4;
+                for dx in 0..w {
+                    let sx = ((dx as u64) * (sw as u64) / (w as u64)).min((sw - 1) as u64) as usize;
+                    let sidx = src_row + sx * 4;
+                    let didx = dst_row + (dx as usize) * 4;
+                    let b = frame.data[sidx] as u16;
+                    let g = frame.data[sidx + 1] as u16;
+                    let r = frame.data[sidx + 2] as u16;
+                    let a = frame.data[sidx + 3] as u16;
+                    // Premultiply RGB by pixel alpha (required by AC_SRC_ALPHA)
+                    dst[didx] = ((b * a + 127) / 255) as u8;
+                    dst[didx + 1] = ((g * a + 127) / 255) as u8;
+                    dst[didx + 2] = ((r * a + 127) / 255) as u8;
+                    dst[didx + 3] = a as u8;
+                }
+            }
+        }
+
+        let pt_dst = POINT { x: rect.x, y: rect.y };
+        let size = SIZE { cx: w as i32, cy: h as i32 };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: (opacity.clamp(0.1, 1.0) * 255.0).round() as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+        let res = UpdateLayeredWindow(
+            hwnd,
+            Some(hdc_screen),
+            Some(&pt_dst),
+            Some(&size),
+            Some(hdc_mem),
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+
+        let _ = SelectObject(hdc_mem, old_bm);
+        let _ = DeleteObject(hbm.into());
+        let _ = DeleteDC(hdc_mem);
+        let _ = ReleaseDC(None, hdc_screen);
+
+        res.map_err(|e| PinError::Render(format!("UpdateLayeredWindow failed: {e}")))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn monotonic_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn pin_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::{LRESULT, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_F4, VK_LWIN, VK_MENU,
+        VK_RWIN, VK_SHIFT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GetWindowLongPtrW, GetWindowRect, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
+        HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
+        WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_NCHITTEST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER,
+        WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    };
+
+    let ud_raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if ud_raw == 0 {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let ud = unsafe { &*(ud_raw as *const NativeWndUserData) };
+
+    let read_mods = || -> (KeyModifiers, bool) {
+        unsafe {
+            let mods = KeyModifiers {
+                ctrl: (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
+                shift: (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0,
+                alt: (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0,
+            };
+            let win = ((GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
+                || ((GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0);
+            (mods, win)
+        }
+    };
+
+    let decode_client_and_screen = |lp: isize| -> (PointF, PhysicalPoint) {
+        let cx = (lp & 0xFFFF) as i16 as i32;
+        let cy = ((lp >> 16) & 0xFFFF) as i16 as i32;
+        let mut wr = RECT::default();
+        let (sx, sy) = if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() } {
+            (wr.left + cx, wr.top + cy)
+        } else {
+            (cx, cy)
+        };
+        (PointF::new(cx as f32, cy as f32), PhysicalPoint::new(sx, sy))
+    };
+
+    // Dedicated companion ClickThroughMiniStrip HWND handling
+    if ud.is_click_through_strip {
+        return match msg {
+            WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            WM_LBUTTONDOWN => {
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                let (_, screen_pt) = decode_client_and_screen(lparam.0);
+                ud.events.lock().push_back(NativeWindowInput::StripPointerDown {
+                    pin_id: ud.pin_id,
+                    screen_pt,
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (_, screen_pt) = decode_client_and_screen(lparam.0);
+                ud.events.lock().push_back(NativeWindowInput::StripPointerMove {
+                    pin_id: ud.pin_id,
+                    screen_pt,
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                unsafe {
+                    if GetCapture() == hwnd {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                let (_, screen_pt) = decode_client_and_screen(lparam.0);
+                ud.events.lock().push_back(NativeWindowInput::StripPointerUp {
+                    pin_id: ud.pin_id,
+                    screen_pt,
+                });
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                ud.events
+                    .lock()
+                    .push_back(NativeWindowInput::StripCaptureLost { pin_id: ud.pin_id });
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        };
+    }
+
+    match msg {
+        WM_NCHITTEST => {
+            if ud.click_through {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() } {
+                let w = (wr.right - wr.left).max(1);
+                let h = (wr.bottom - wr.top).max(1);
+                let lx = sx - wr.left;
+                let ly = sy - wr.top;
+
+                // Transparent pixel hit-test pass-through for Image Pins with IgnoreMouse
+                if ud.transparency_mode == TransparencyHitMode::IgnoreMouse
+                    && ud.alpha_mask_dims.0 > 0
+                    && ud.alpha_mask_dims.1 > 0
+                    && lx >= 0
+                    && ly >= 0
+                    && lx < w
+                    && ly < h
+                {
+                    let mx = ((lx as u64) * (ud.alpha_mask_dims.0 as u64) / (w as u64))
+                        .min((ud.alpha_mask_dims.0 - 1) as u64) as usize;
+                    let my = ((ly as u64) * (ud.alpha_mask_dims.1 as u64) / (h as u64))
+                        .min((ud.alpha_mask_dims.1 - 1) as u64) as usize;
+                    let idx = my * (ud.alpha_mask_dims.0 as usize) + mx;
+                    if ud.alpha_mask.get(idx).copied().unwrap_or(255) == 0 {
+                        return LRESULT(HTTRANSPARENT as isize);
+                    }
+                }
+
+                if ud.allow_border_resize {
+                    const EDGE: i32 = 6;
+                    let left = lx <= EDGE;
+                    let right = lx >= w - EDGE;
+                    let top = ly <= EDGE;
+                    let bottom = ly >= h - EDGE;
+                    let ht = match (left, right, top, bottom) {
+                        (true, _, true, _) => HTTOPLEFT,
+                        (_, true, true, _) => HTTOPRIGHT,
+                        (true, _, _, true) => HTBOTTOMLEFT,
+                        (_, true, _, true) => HTBOTTOMRIGHT,
+                        (true, _, _, _) => HTLEFT,
+                        (_, true, _, _) => HTRIGHT,
+                        (_, _, true, _) => HTTOP,
+                        (_, _, _, true) => HTBOTTOM,
+                        _ => HTCLIENT,
+                    };
+                    return LRESULT(ht as isize);
+                }
+            }
+            LRESULT(HTCLIENT as isize)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::Wheel {
+                pin_id: ud.pin_id,
+                delta,
+                cursor: PhysicalPoint::new(sx, sy),
+                mods,
+                win,
+            });
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            unsafe {
+                SetCapture(hwnd);
+            }
+            let (client_pt, cursor) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::MiddleClick {
+                pin_id: ud.pin_id,
+                client_pt,
+                cursor,
+                mods,
+                win,
+            });
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::MiddleButtonUp {
+                pin_id: ud.pin_id,
+                client_pt,
+                screen_pt,
+                mods,
+                win,
+            });
+            LRESULT(0)
+        }
+        WM_MBUTTONDBLCLK => {
+            let (client_pt, cursor) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events
+                .lock()
+                .push_back(NativeWindowInput::MiddleDoubleClick {
+                    pin_id: ud.pin_id,
+                    client_pt,
+                    cursor,
+                    mods,
+                    win,
+                });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            unsafe {
+                SetCapture(hwnd);
+            }
+            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::PointerDown {
+                pin_id: ud.pin_id,
+                client_pt,
+                screen_pt,
+                mods,
+                win,
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::PointerMove {
+                pin_id: ud.pin_id,
+                client_pt,
+                screen_pt,
+                mods,
+                win,
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::PointerUp {
+                pin_id: ud.pin_id,
+                client_pt,
+                screen_pt,
+                mods,
+                win,
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::DoubleClick {
+                pin_id: ud.pin_id,
+                client_pt,
+                screen_pt,
+                mods,
+                win,
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            unsafe {
+                SetCapture(hwnd);
+            }
+            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::RightButtonDown {
+                pin_id: ud.pin_id,
+                client_pt,
+                screen_pt,
+                mods,
+                win,
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::RightButtonUp {
+                pin_id: ud.pin_id,
+                client_pt,
+                screen_pt,
+                mods,
+                win,
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONDBLCLK => {
+            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events
+                .lock()
+                .push_back(NativeWindowInput::RightDoubleClick {
+                    pin_id: ud.pin_id,
+                    client_pt,
+                    screen_pt,
+                    mods,
+                    win,
+                });
+            LRESULT(0)
+        }
+        WM_XBUTTONDOWN => {
+            unsafe {
+                SetCapture(hwnd);
+            }
+            let button = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::XButtonDown {
+                pin_id: ud.pin_id,
+                button,
+                client_pt,
+                screen_pt,
+                mods,
+                win,
+            });
+            LRESULT(1)
+        }
+        WM_XBUTTONUP => {
+            unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+            let button = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::XButtonUp {
+                pin_id: ud.pin_id,
+                button,
+                client_pt,
+                screen_pt,
+                mods,
+                win,
+            });
+            LRESULT(1)
+        }
+        WM_CAPTURECHANGED => {
+            ud.events
+                .lock()
+                .push_back(NativeWindowInput::CaptureLost { pin_id: ud.pin_id });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let now = monotonic_ms();
+            let prev = ud.last_timer_ms.swap(now, Ordering::AcqRel);
+            let dt_ms = if prev == 0 {
+                if wparam.0 == 1 { 16 } else { 100 }
+            } else {
+                now.saturating_sub(prev).clamp(1, 100) as u32
+            };
+            ud.events.lock().push_back(NativeWindowInput::TimerTick {
+                pin_id: ud.pin_id,
+                timer_id: wparam.0,
+                dt_ms,
+            });
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            ud.events.lock().push_back(NativeWindowInput::ContextMenu {
+                pin_id: ud.pin_id,
+                client_pt: PointF::new(pt.x as f32, pt.y as f32),
+                screen_pt: PhysicalPoint::new(sx, sy),
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u16;
+            if msg == WM_SYSKEYDOWN && vk == VK_F4.0 {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            let is_numpad = (0x60..=0x6F).contains(&vk);
+            let (mods, win) = read_mods();
+            ud.events.lock().push_back(NativeWindowInput::KeyDown {
+                pin_id: ud.pin_id,
+                key: vk_to_pin_key(vk),
+                vk,
+                is_numpad,
+                mods,
+                win,
+            });
+            LRESULT(0)
+        }
+        WM_WINDOWPOSCHANGED => {
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() } {
+                let rect = PhysicalRect::from_ltrb(wr.left, wr.top, wr.right, wr.bottom);
+                ud.events.lock().push_back(NativeWindowInput::Moved {
+                    pin_id: ud.pin_id,
+                    new_rect: rect,
+                });
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            ud.events.lock().push_back(NativeWindowInput::CloseRequested {
+                pin_id: ud.pin_id,
+            });
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn vk_to_pin_key(vk: u16) -> Option<PinKey> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_DOWN, VK_ESCAPE, VK_F2, VK_LEFT, VK_OEM_4, VK_OEM_6, VK_OEM_MINUS, VK_OEM_PLUS,
+        VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    };
+    match vk {
+        x if x == VK_ESCAPE.0 => Some(PinKey::Escape),
+        x if x == VK_TAB.0 => Some(PinKey::Tab),
+        x if x == VK_SPACE.0 => Some(PinKey::Space),
+        x if x == VK_UP.0 => Some(PinKey::ArrowUp),
+        x if x == VK_DOWN.0 => Some(PinKey::ArrowDown),
+        x if x == VK_LEFT.0 => Some(PinKey::ArrowLeft),
+        x if x == VK_RIGHT.0 => Some(PinKey::ArrowRight),
+        x if x == VK_F2.0 => Some(PinKey::F2),
+        x if x == VK_OEM_4.0 => Some(PinKey::BracketLeft),
+        x if x == VK_OEM_6.0 => Some(PinKey::BracketRight),
+        x if x == VK_OEM_MINUS.0 => Some(PinKey::Minus),
+        x if x == VK_OEM_PLUS.0 => Some(PinKey::Equal),
+        0x30 | 0x60 => Some(PinKey::Digit0),
+        0x31 | 0x61 => Some(PinKey::Digit1),
+        0x32 | 0x62 => Some(PinKey::Digit2),
+        0x33 | 0x63 => Some(PinKey::Digit3),
+        0x34 | 0x64 => Some(PinKey::Digit4),
+        0x35 | 0x65 => Some(PinKey::Digit5),
+        0x36 | 0x66 => Some(PinKey::Digit6),
+        0x37 | 0x67 => Some(PinKey::Digit7),
+        0x38 | 0x68 => Some(PinKey::Digit8),
+        0x39 | 0x69 => Some(PinKey::Digit9),
+        0x41 => Some(PinKey::CharA),
+        0x42 => Some(PinKey::CharB),
+        0x43 => Some(PinKey::CharC),
+        0x44 => Some(PinKey::CharD),
+        0x45 => Some(PinKey::CharE),
+        0x46 => Some(PinKey::CharF),
+        0x47 => Some(PinKey::CharG),
+        0x48 => Some(PinKey::CharH),
+        0x4C => Some(PinKey::CharL),
+        0x50 => Some(PinKey::CharP),
+        0x51 => Some(PinKey::CharQ),
+        0x52 => Some(PinKey::CharR),
+        0x53 => Some(PinKey::CharS),
+        0x54 => Some(PinKey::CharT),
+        0x56 => Some(PinKey::CharV),
+        0x57 => Some(PinKey::CharW),
+        0x59 => Some(PinKey::CharY),
+        _ => None,
+    }
+}
