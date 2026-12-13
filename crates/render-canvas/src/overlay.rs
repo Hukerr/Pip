@@ -86,11 +86,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, ShowWindow, TranslateMessage, WaitMessage, CS_DBLCLKS, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, HCURSOR, HMENU, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, PM_REMOVE, SW_SHOWNA, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const CF_UNICODETEXT_ID: u32 = 13;
@@ -360,27 +360,33 @@ enum DragMode {
         start_local: PointF,
         orig_bounds: RectF,
         orig_scale: f32,
+        orig_snapshot: core_types::AnnotationItem,
     },
     RotatingAnnotation {
         id: u64,
         center: PointF,
         start_angle_deg: f32,
         orig_rotation_deg: f32,
+        orig_snapshot: core_types::AnnotationItem,
     },
     DraggingArrowHandle {
         id: u64,
         kind: ArrowHandleKind,
+        orig_snapshot: core_types::AnnotationItem,
     },
     DraggingSerialArrowTip {
         id: u64,
+        orig_snapshot: core_types::AnnotationItem,
     },
     DraggingMagnifierSource {
         id: u64,
         last_local: PointF,
+        orig_snapshot: core_types::AnnotationItem,
     },
     DraggingMagnifierLens {
         id: u64,
         last_local: PointF,
+        orig_snapshot: core_types::AnnotationItem,
     },
 }
 
@@ -424,6 +430,8 @@ pub struct OverlayState {
     pub hover_hierarchy_depth: usize,
     pub hover_rect: Option<PhysicalRect>,
     pub selected_from_hover: bool,
+    pub hover_suppress_origin: Option<PhysicalPoint>,
+    pub fixed_editor_mode: bool,
     last_uia_query_at: Option<Instant>,
     last_uia_query_pt: PhysicalPoint,
     // Screenshot & Region history recall state (`P0-05`)
@@ -489,6 +497,7 @@ impl OverlayState {
         initial_region: Option<CaptureRegion>,
         initial_scene: Option<AnnotationScene>,
     ) -> Self {
+        let fixed_editor_mode = initial_scene.is_some();
         let tool_style = ActiveToolStyle::from_config(&config);
         let region = initial_region.unwrap_or_default();
         let corner_radius = region.corner_radius;
@@ -560,6 +569,8 @@ impl OverlayState {
             hover_hierarchy_depth: 0,
             hover_rect: None,
             selected_from_hover: false,
+            hover_suppress_origin: None,
+            fixed_editor_mode,
             last_uia_query_at: None,
             last_uia_query_pt: PhysicalPoint::new(i32::MIN, i32::MIN),
             shot_history_idx: None,
@@ -946,6 +957,19 @@ impl OverlayState {
 
     /// Apply async UIA hierarchy pushed via [`WM_APP_UIA_READY`].
     pub fn apply_async_uia(&mut self, rects: Vec<PhysicalRect>) -> bool {
+        if let Some(origin) = self.hover_suppress_origin {
+            if (self.cursor_pos.x - origin.x).abs() < 4
+                && (self.cursor_pos.y - origin.y).abs() < 4
+            {
+                let had = self.hover_rect.is_some() || self.visual_hover_rect.is_some();
+                self.hover_hierarchy.clear();
+                self.hover_hierarchy_depth = 0;
+                self.hover_rect = None;
+                self.visual_hover_rect = None;
+                return had;
+            }
+            self.hover_suppress_origin = None;
+        }
         let is_multi_win = self.region.mode == CaptureShapeMode::MultiWindow;
         if !self.selection_rect().is_empty() && !is_multi_win {
             return false;
@@ -1044,6 +1068,17 @@ impl OverlayState {
         host: &mut dyn OverlayHost,
         throttle: bool,
     ) -> bool {
+        if let Some(origin) = self.hover_suppress_origin {
+            if (pt.x - origin.x).abs() < 4 && (pt.y - origin.y).abs() < 4 {
+                let had = self.hover_rect.is_some() || self.visual_hover_rect.is_some();
+                self.hover_hierarchy.clear();
+                self.hover_hierarchy_depth = 0;
+                self.hover_rect = None;
+                self.visual_hover_rect = None;
+                return had;
+            }
+            self.hover_suppress_origin = None;
+        }
         let is_multi_win = self.region.mode == CaptureShapeMode::MultiWindow;
         let effective_mode = if is_multi_win {
             UiDetectionMode::WindowsOnly
@@ -2282,7 +2317,7 @@ impl OverlayState {
                 return true;
             }
             if !matches!(self.drag, DragMode::None) {
-                self.drag = DragMode::None;
+                self.abort_active_drag(self.cursor_pos);
                 return true;
             }
             if self.qr_banner_visible {
@@ -3642,11 +3677,9 @@ impl OverlayState {
         if let DragMode::PendingHoverOrCreate { anchor, .. } = self.drag {
             if (pt.x - anchor.x).abs() >= 4 || (pt.y - anchor.y).abs() >= 4 {
                 self.drag = DragMode::CreatingRect { anchor };
-                let r = PhysicalRect::from_points(anchor, pt);
-                self.set_rect_selection(r);
+            } else {
                 return true;
             }
-            return true;
         }
 
         // Update hovered resize handle & hovered secondary-editable annotation when idle
@@ -3889,6 +3922,7 @@ impl OverlayState {
                 start_local,
                 orig_bounds,
                 orig_scale,
+                ..
             } => {
                 let local = PointF::new((pt.x - sel.x) as f32, (pt.y - sel.y) as f32);
                 let dx = local.x - start_local.x;
@@ -3928,6 +3962,7 @@ impl OverlayState {
                 center,
                 start_angle_deg,
                 orig_rotation_deg,
+                ..
             } => {
                 let local = PointF::new((pt.x - sel.x) as f32, (pt.y - sel.y) as f32);
                 let cur_angle = (local.y - center.y).atan2(local.x - center.x).to_degrees();
@@ -3955,7 +3990,7 @@ impl OverlayState {
                 }
                 true
             }
-            DragMode::DraggingArrowHandle { id, kind } => {
+            DragMode::DraggingArrowHandle { id, kind, .. } => {
                 let local = PointF::new((pt.x - sel.x) as f32, (pt.y - sel.y) as f32);
                 let target_id = *id;
                 let hkind = *kind;
@@ -3994,7 +4029,7 @@ impl OverlayState {
                 }
                 true
             }
-            DragMode::DraggingSerialArrowTip { id } => {
+            DragMode::DraggingSerialArrowTip { id, .. } => {
                 let local = PointF::new((pt.x - sel.x) as f32, (pt.y - sel.y) as f32);
                 let target_id = *id;
                 if let Some(it) = self.scene.items.iter_mut().find(|it| it.id == target_id) {
@@ -4005,7 +4040,7 @@ impl OverlayState {
                 }
                 true
             }
-            DragMode::DraggingMagnifierSource { id, last_local } => {
+            DragMode::DraggingMagnifierSource { id, last_local, .. } => {
                 let local = PointF::new((pt.x - sel.x) as f32, (pt.y - sel.y) as f32);
                 let dx = local.x - last_local.x;
                 let dy = local.y - last_local.y;
@@ -4020,7 +4055,7 @@ impl OverlayState {
                 }
                 true
             }
-            DragMode::DraggingMagnifierLens { id, last_local } => {
+            DragMode::DraggingMagnifierLens { id, last_local, .. } => {
                 let local = PointF::new((pt.x - sel.x) as f32, (pt.y - sel.y) as f32);
                 let dx = local.x - last_local.x;
                 let dy = local.y - last_local.y;
@@ -4056,6 +4091,7 @@ impl OverlayState {
             DragMode::PendingHoverOrCreate { hover_rect, .. } => {
                 self.set_rect_selection(hover_rect);
                 self.selected_from_hover = true;
+                self.hover_suppress_origin = None;
                 self.maybe_auto_scan_qr_with_host(host, monitor_frames);
                 true
             }
@@ -4131,6 +4167,13 @@ impl OverlayState {
                 true
             }
             DragMode::CreatingRect { anchor } => {
+                if self.region.mode == CaptureShapeMode::Rectangle
+                    && (pt.x - anchor.x).abs() < 2
+                    && (pt.y - anchor.y).abs() < 2
+                {
+                    self.clear_selection_for_reselect(pt);
+                    return true;
+                }
                 if self.region.mode == CaptureShapeMode::MultiWindow {
                     let r = PhysicalRect::from_points(anchor, pt);
                     if r.width >= 4 && r.height >= 4 {
@@ -4142,6 +4185,7 @@ impl OverlayState {
                         self.region.push(op, RegionShape::Rect(r));
                     }
                 }
+                self.hover_suppress_origin = None;
                 self.recompute_toolbar();
                 self.maybe_auto_scan_qr_with_host(host, monitor_frames);
                 true
@@ -4240,6 +4284,124 @@ impl OverlayState {
         false
     }
 
+    pub fn would_right_click_cancel(&self) -> bool {
+        if self.is_inline_text_editing()
+            || !self.active_polyline_verts.is_empty()
+            || !self.active_ann_polyline_verts.is_empty()
+            || !matches!(self.drag, DragMode::None)
+            || self.tool_style.active_tool.is_some()
+        {
+            return false;
+        }
+        if !self.fixed_editor_mode
+            && (!self.region.is_empty() || !self.selection_rect().is_empty())
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn clear_selection_for_reselect(&mut self, pt: PhysicalPoint) {
+        self.region = CaptureRegion {
+            mode: self.region.mode,
+            ops: Vec::new(),
+            corner_radius: self.corner_radius,
+        };
+        self.region_bool_op = RegionBoolOp::Add;
+        self.selected_from_hover = false;
+        self.region_history_idx = None;
+        self.shot_history_idx = None;
+        self.history_base_override = None;
+        self.history_origin_rect = None;
+        self.hovered_resize_handle = None;
+        self.hovered_annotation_id = None;
+        self.pending_close_confirm = false;
+        self.qr_banner_visible = false;
+        self.detected_barcodes.clear();
+        self.last_qr_scanned_rect = PhysicalRect::default();
+        self.auto_mosaic_scanned_rect = PhysicalRect::default();
+        self.pending_smart_erase_ids.clear();
+        self.wheel_undo_coalesce_at = None;
+        self.wheel_undo_coalesce_id = None;
+        self.pending_qr_show_empty = false;
+        self.qr_scan_seq = self.qr_scan_seq.wrapping_add(1);
+        self.space_drag_last_pt = None;
+        self.toolbar_dodge_alpha = 1.0;
+
+        self.scene.clear_all();
+        if self.config.annotation.auto_add_watermark {
+            self.sync_live_watermark_item();
+        }
+        self.scene_rev = self.scene_rev.wrapping_add(1);
+
+        self.hover_rect = None;
+        self.visual_hover_rect = None;
+        self.hover_hierarchy.clear();
+        self.hover_hierarchy_depth = 0;
+        self.hover_suppress_origin = Some(pt);
+        self.last_uia_query_at = None;
+
+        self.recompute_qr_banner_layout();
+        self.recompute_toolbar();
+    }
+
+    pub fn abort_active_drag(&mut self, pt: PhysicalPoint) {
+        let prev = std::mem::replace(&mut self.drag, DragMode::None);
+        match prev {
+            DragMode::None => {}
+            DragMode::PendingHoverOrCreate { .. }
+            | DragMode::CreatingRect { .. }
+            | DragMode::CreatingFreehand { .. } => {
+                self.space_drag_last_pt = None;
+                let sel = self.selection_rect();
+                if self.region.mode == CaptureShapeMode::Rectangle
+                    || self.region.ops.is_empty()
+                    || (sel.width <= 1 && sel.height <= 1)
+                {
+                    self.clear_selection_for_reselect(pt);
+                } else {
+                    self.recompute_toolbar();
+                }
+            }
+            DragMode::MovingSelection { start_rect, .. }
+            | DragMode::ResizingSelection { start_rect, .. } => {
+                self.set_rect_selection(start_rect);
+                self.space_drag_last_pt = None;
+            }
+            DragMode::DrawingAnnotation { .. } => {
+                self.toolbar_dodge_alpha = 1.0;
+            }
+            DragMode::MovingAnnotation {
+                id, orig_snapshot, ..
+            }
+            | DragMode::ResizingAnnotation {
+                id, orig_snapshot, ..
+            }
+            | DragMode::RotatingAnnotation {
+                id, orig_snapshot, ..
+            }
+            | DragMode::DraggingArrowHandle {
+                id, orig_snapshot, ..
+            }
+            | DragMode::DraggingSerialArrowTip {
+                id, orig_snapshot, ..
+            }
+            | DragMode::DraggingMagnifierSource {
+                id, orig_snapshot, ..
+            }
+            | DragMode::DraggingMagnifierLens {
+                id, orig_snapshot, ..
+            } => {
+                if let Some(it) = self.scene.items.iter_mut().find(|it| it.id == id) {
+                    *it = orig_snapshot;
+                    self.scene_rev = self.scene_rev.wrapping_add(1);
+                }
+                self.toolbar_dodge_alpha = 1.0;
+                self.recompute_toolbar();
+            }
+        }
+    }
+
     pub fn handle_right_click(&mut self, pt: PhysicalPoint) -> bool {
         let mut noop = NoopOverlayHost;
         self.handle_right_click_with_host(pt, &mut noop)
@@ -4250,10 +4412,11 @@ impl OverlayState {
         pt: PhysicalPoint,
         host: &mut dyn OverlayHost,
     ) -> bool {
+        // 1. Inline text / dims / watermark / comment / serial-note editing active
         if self.is_inline_text_editing() {
             return self.commit_all_inline_edits();
         }
-        // Right-click closes Polyline capture (>= 3 verts) or clears (< 3 verts)
+        // 2. Right-click closes Polyline capture (>= 3 verts) or clears (< 3 verts)
         if !self.active_polyline_verts.is_empty() {
             if self.active_polyline_verts.len() >= 3 {
                 self.finish_capture_polyline();
@@ -4262,7 +4425,7 @@ impl OverlayState {
             }
             return true;
         }
-        // Right-click closes Polyline annotation (>= 2 verts) or clears
+        // 3. Right-click closes Polyline annotation (>= 2 verts) or clears
         if !self.active_ann_polyline_verts.is_empty() {
             if self.active_ann_polyline_verts.len() >= 2 {
                 self.finish_annotation_polyline();
@@ -4271,8 +4434,14 @@ impl OverlayState {
             }
             return true;
         }
+        // 4. Active drag in progress
+        if !matches!(self.drag, DragMode::None) {
+            self.abort_active_drag(pt);
+            return true;
+        }
 
-        // Right-click quick-annotate UI element (`P0-01`) when an area annotation tool is active!
+        // 5. Right-click quick-annotate UI element (`P0-01`) when an area annotation tool is active,
+        //    otherwise deselect active annotation tool
         if let Some(tool) = self.tool_style.active_tool {
             let sel = self.selection_rect();
             let is_area_tool = matches!(
@@ -4311,6 +4480,16 @@ impl OverlayState {
             self.recompute_toolbar();
             return true;
         }
+
+        // 6. Active capture selection in screenshot capture mode -> clear selection for re-select
+        if !self.fixed_editor_mode
+            && (!self.region.is_empty() || !self.selection_rect().is_empty())
+        {
+            self.clear_selection_for_reselect(pt);
+            return true;
+        }
+
+        // 7. Empty state (or fixed-canvas editor with no drag/tool/inline-edit/polyline) -> cancel
         self.cancelled = true;
         true
     }
@@ -5032,26 +5211,47 @@ impl OverlayState {
                 true
             }
             SecondaryChromeHit::SerialArrowTip => {
-                self.drag = DragMode::DraggingSerialArrowTip { id: sel_id };
-                true
+                if let Some(orig) = self.scene.items.iter().find(|it| it.id == sel_id).cloned() {
+                    self.drag = DragMode::DraggingSerialArrowTip {
+                        id: sel_id,
+                        orig_snapshot: orig,
+                    };
+                    return true;
+                }
+                false
             }
             SecondaryChromeHit::ArrowHandle(kind) => {
-                self.drag = DragMode::DraggingArrowHandle { id: sel_id, kind };
-                true
+                if let Some(orig) = self.scene.items.iter().find(|it| it.id == sel_id).cloned() {
+                    self.drag = DragMode::DraggingArrowHandle {
+                        id: sel_id,
+                        kind,
+                        orig_snapshot: orig,
+                    };
+                    return true;
+                }
+                false
             }
             SecondaryChromeHit::MagnifierSource => {
-                self.drag = DragMode::DraggingMagnifierSource {
-                    id: sel_id,
-                    last_local: local,
-                };
-                true
+                if let Some(orig) = self.scene.items.iter().find(|it| it.id == sel_id).cloned() {
+                    self.drag = DragMode::DraggingMagnifierSource {
+                        id: sel_id,
+                        last_local: local,
+                        orig_snapshot: orig,
+                    };
+                    return true;
+                }
+                false
             }
             SecondaryChromeHit::MagnifierLens => {
-                self.drag = DragMode::DraggingMagnifierLens {
-                    id: sel_id,
-                    last_local: local,
-                };
-                true
+                if let Some(orig) = self.scene.items.iter().find(|it| it.id == sel_id).cloned() {
+                    self.drag = DragMode::DraggingMagnifierLens {
+                        id: sel_id,
+                        last_local: local,
+                        orig_snapshot: orig,
+                    };
+                    return true;
+                }
+                false
             }
             SecondaryChromeHit::Resize(handle) => {
                 if let Some(it) = self.scene.items.iter().find(|it| it.id == sel_id) {
@@ -5060,12 +5260,14 @@ impl OverlayState {
                         AnnotationKind::Text(t) => t.scale,
                         _ => 1.0,
                     };
+                    let orig_snapshot = it.clone();
                     self.drag = DragMode::ResizingAnnotation {
                         id: sel_id,
                         handle,
                         start_local: local,
                         orig_bounds,
                         orig_scale,
+                        orig_snapshot,
                     };
                     return true;
                 }
@@ -5084,11 +5286,13 @@ impl OverlayState {
                         _ => 0.0,
                     };
                     let start_angle = (local.y - center.y).atan2(local.x - center.x).to_degrees();
+                    let orig_snapshot = it.clone();
                     self.drag = DragMode::RotatingAnnotation {
                         id: sel_id,
                         center,
                         start_angle_deg: start_angle,
                         orig_rotation_deg: orig_rot,
+                        orig_snapshot,
                     };
                     return true;
                 }
@@ -5717,6 +5921,9 @@ struct ActiveModalSession<'a> {
     prev_shortcut_hints: bool,
     cursors: CachedOverlayCursors,
     last_cursor_kind: u8,
+    lbutton_down: bool,
+    rbutton_down: bool,
+    rbutton_pending_cancel: bool,
     completed_inpaint_patches: Arc<Mutex<Vec<(AnnotationId, D2D_RECT_F, RgbaFrame)>>>,
 }
 
@@ -5829,6 +6036,9 @@ impl CaptureOverlay {
             prev_shortcut_hints: false,
             cursors: CachedOverlayCursors::load(),
             last_cursor_kind: 0,
+            lbutton_down: false,
+            rbutton_down: false,
+            rbutton_pending_cancel: false,
             completed_inpaint_patches: Arc::new(Mutex::new(Vec::new())),
         });
 
@@ -5981,6 +6191,9 @@ impl CaptureOverlay {
             }
 
             disarm_all_timers(&mut session);
+            for win in &session.windows {
+                SetWindowLongPtrW(win.hwnd_guard.hwnd(), GWLP_USERDATA, 0);
+            }
             let _ = ReleaseCapture();
             session.host.on_overlay_windows_destroyed();
             session.windows.clear();
@@ -6683,10 +6896,9 @@ unsafe extern "system" fn overlay_wnd_proc(
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let session = unsafe { &mut *ptr };
 
     let mut need_redraw = false;
-    let prev_refresh_cnt = session.state.refresh_requested;
+    let prev_refresh_cnt = unsafe { (*ptr).state.refresh_requested };
 
     match msg {
         WM_PAINT => {
@@ -6695,12 +6907,15 @@ unsafe extern "system" fn overlay_wnd_proc(
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
             }
-            if let Some(idx) = session
-                .windows
-                .iter()
-                .position(|w| w.hwnd_guard.hwnd() == hwnd)
             {
-                render_monitor_by_index(session, idx);
+                let session = unsafe { &mut *ptr };
+                if let Some(idx) = session
+                    .windows
+                    .iter()
+                    .position(|w| w.hwnd_guard.hwnd() == hwnd)
+                {
+                    render_monitor_by_index(session, idx);
+                }
             }
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
@@ -6708,6 +6923,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             return LRESULT(0);
         }
         WM_TIMER => {
+            let session = unsafe { &mut *ptr };
             let now = Instant::now();
             match wparam.0 {
                 ANIM_TICK_TIMER_ID => {
@@ -6752,6 +6968,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
         }
         WM_APP_UIA_READY => {
+            let session = unsafe { &mut *ptr };
             if let Some(rects) = session
                 .host
                 .poll_async_uia(session.state.cursor_pos, session.state.ui_detect_mode)
@@ -6760,11 +6977,13 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
         }
         WM_APP_QR_READY => {
+            let session = unsafe { &mut *ptr };
             if let Some((seq, results)) = session.host.poll_async_barcodes() {
                 need_redraw = session.state.apply_async_barcodes(seq, results);
             }
         }
         WM_APP_INPAINT_READY => {
+            let session = unsafe { &mut *ptr };
             let patches: Vec<_> = {
                 let mut guard = session.completed_inpaint_patches.lock();
                 guard.drain(..).collect()
@@ -6787,6 +7006,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
+            let session = unsafe { &mut *ptr };
             let pt = virtual_point_from_lparam(hwnd, lparam, session);
             need_redraw = session
                 .state
@@ -6794,37 +7014,53 @@ unsafe extern "system" fn overlay_wnd_proc(
             update_overlay_cursor(session);
         }
         WM_LBUTTONDOWN => {
-            let pt = virtual_point_from_lparam(hwnd, lparam, session);
             unsafe {
                 let _ = SetCapture(hwnd);
             }
-            need_redraw = session.state.handle_mouse_down_with_host(
-                pt,
-                query_current_mods(),
-                session.host,
-                &mut session.monitor_frames,
-                true,
-                true,
-            );
-            update_overlay_cursor(session);
-            if session.state.is_inline_text_editing() {
-                sync_ime_composition_window(hwnd, session);
+            {
+                let session = unsafe { &mut *ptr };
+                let pt = virtual_point_from_lparam(hwnd, lparam, session);
+                session.lbutton_down = true;
+                session.rbutton_pending_cancel = false;
+                need_redraw = session.state.handle_mouse_down_with_host(
+                    pt,
+                    query_current_mods(),
+                    session.host,
+                    &mut session.monitor_frames,
+                    true,
+                    true,
+                );
+                update_overlay_cursor(session);
+                if session.state.is_inline_text_editing() {
+                    sync_ime_composition_window(hwnd, session);
+                }
             }
         }
         WM_LBUTTONUP => {
-            let pt = virtual_point_from_lparam(hwnd, lparam, session);
-            unsafe {
-                let _ = ReleaseCapture();
+            let should_release = {
+                let session = unsafe { &mut *ptr };
+                let pt = virtual_point_from_lparam(hwnd, lparam, session);
+                session.lbutton_down = false;
+                need_redraw = session.state.handle_mouse_up_with_host(
+                    pt,
+                    query_current_mods(),
+                    session.host,
+                    &session.monitor_frames,
+                );
+                !session.rbutton_down
+            };
+            if should_release {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
             }
-            need_redraw = session.state.handle_mouse_up_with_host(
-                pt,
-                query_current_mods(),
-                session.host,
-                &session.monitor_frames,
-            );
-            update_overlay_cursor(session);
+            {
+                let session = unsafe { &mut *ptr };
+                update_overlay_cursor(session);
+            }
         }
         WM_LBUTTONDBLCLK => {
+            let session = unsafe { &mut *ptr };
             let pt = virtual_point_from_lparam(hwnd, lparam, session);
             need_redraw = session.state.handle_mouse_dblclick_with_host(
                 pt,
@@ -6836,15 +7072,64 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
         }
         WM_MBUTTONDOWN => {
+            let session = unsafe { &mut *ptr };
             let pt = virtual_point_from_lparam(hwnd, lparam, session);
             need_redraw = session.state.handle_middle_click(pt);
         }
         WM_RBUTTONDOWN => {
-            let pt = virtual_point_from_lparam(hwnd, lparam, session);
-            need_redraw = session.state.handle_right_click_with_host(pt, session.host);
+            unsafe {
+                let _ = SetCapture(hwnd);
+            }
+            {
+                let session = unsafe { &mut *ptr };
+                let pt = virtual_point_from_lparam(hwnd, lparam, session);
+                session.rbutton_down = true;
+                if session.state.would_right_click_cancel() {
+                    session.rbutton_pending_cancel = true;
+                } else {
+                    need_redraw = session.state.handle_right_click_with_host(pt, session.host);
+                    session.rbutton_pending_cancel = false;
+                }
+                update_overlay_cursor(session);
+            }
+        }
+        WM_RBUTTONUP => {
+            let (pt, pending_cancel, should_release) = {
+                let session = unsafe { &mut *ptr };
+                let pt = virtual_point_from_lparam(hwnd, lparam, session);
+                session.rbutton_down = false;
+                let pending_cancel = std::mem::take(&mut session.rbutton_pending_cancel);
+                let should_release =
+                    !session.lbutton_down && matches!(session.state.drag, DragMode::None);
+                (pt, pending_cancel, should_release)
+            };
+            if should_release {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            {
+                let session = unsafe { &mut *ptr };
+                if pending_cancel {
+                    need_redraw = session.state.handle_right_click_with_host(pt, session.host);
+                }
+                update_overlay_cursor(session);
+            }
+        }
+        WM_CAPTURECHANGED => {
+            let session = unsafe { &mut *ptr };
+            session.lbutton_down = false;
+            session.rbutton_down = false;
+            session.rbutton_pending_cancel = false;
+            if !matches!(session.state.drag, DragMode::None) {
+                session.state.abort_active_drag(session.state.cursor_pos);
+                need_redraw = true;
+            }
+            update_overlay_cursor(session);
         }
         WM_MOUSEWHEEL => {
             // Precision sub-detent 120-unit accumulator supporting both notched wheels AND precision touchpads!
+            let session = unsafe { &mut *ptr };
             let raw_delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             need_redraw = session.state.handle_raw_wheel_delta(
                 raw_delta,
@@ -6853,78 +7138,102 @@ unsafe extern "system" fn overlay_wnd_proc(
             );
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let vk = VIRTUAL_KEY(wparam.0 as u16).0;
-            let is_extended = ((lparam.0 >> 24) & 1) != 0;
-            let is_numpad = matches!(vk, 0x60..=0x6F) || (vk == VK_RETURN.0 && is_extended);
-            let old_pos = session.state.cursor_pos;
-            need_redraw = session.state.handle_key_down_with_host(
-                vk,
-                query_current_mods(),
-                is_numpad,
-                &mut session.monitor_frames,
-                true,
-                session.host,
-            );
-            if session.state.cursor_pos != old_pos {
-                unsafe {
-                    let _ = SetCursorPos(session.state.cursor_pos.x, session.state.cursor_pos.y);
+            let new_cursor_pos = {
+                let session = unsafe { &mut *ptr };
+                session.rbutton_pending_cancel = false;
+                let vk = VIRTUAL_KEY(wparam.0 as u16).0;
+                let is_extended = ((lparam.0 >> 24) & 1) != 0;
+                let is_numpad = matches!(vk, 0x60..=0x6F) || (vk == VK_RETURN.0 && is_extended);
+                let old_pos = session.state.cursor_pos;
+                need_redraw = session.state.handle_key_down_with_host(
+                    vk,
+                    query_current_mods(),
+                    is_numpad,
+                    &mut session.monitor_frames,
+                    true,
+                    session.host,
+                );
+                if session.state.is_inline_text_editing() {
+                    sync_ime_composition_window(hwnd, session);
                 }
-            }
-            if session.state.is_inline_text_editing() {
-                sync_ime_composition_window(hwnd, session);
+                (session.state.cursor_pos != old_pos).then_some(session.state.cursor_pos)
+            };
+            if let Some(pos) = new_cursor_pos {
+                unsafe {
+                    let _ = SetCursorPos(pos.x, pos.y);
+                }
             }
         }
         WM_CHAR => {
+            let session = unsafe { &mut *ptr };
             need_redraw = session.state.handle_utf16_code_unit(wparam.0 as u16);
             if session.state.is_inline_text_editing() {
                 sync_ime_composition_window(hwnd, session);
             }
         }
         WM_IME_STARTCOMPOSITION => {
-            if session.state.is_inline_text_editing() {
-                sync_ime_composition_window(hwnd, session);
+            {
+                let session = unsafe { &mut *ptr };
+                if session.state.is_inline_text_editing() {
+                    sync_ime_composition_window(hwnd, session);
+                }
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_IME_COMPOSITION => {
-            if session.state.is_inline_text_editing() {
-                let flags = lparam.0 as u32;
-                unsafe {
-                    let himc = ImmGetContext(hwnd);
-                    if !himc.is_invalid() {
-                        if (flags & GCS_COMPSTR.0) != 0 {
-                            let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
-                            if bytes > 0 {
-                                let mut buf = vec![0u16; (bytes as usize) / 2];
-                                let read = ImmGetCompositionStringW(
-                                    himc,
-                                    GCS_COMPSTR,
-                                    Some(buf.as_mut_ptr().cast()),
-                                    bytes as u32,
-                                );
-                                if read > 0 {
-                                    buf.truncate((read as usize) / 2);
-                                    session.state.ime_comp_str = String::from_utf16_lossy(&buf);
+            {
+                let session = unsafe { &mut *ptr };
+                if session.state.is_inline_text_editing() {
+                    let flags = lparam.0 as u32;
+                    unsafe {
+                        let himc = ImmGetContext(hwnd);
+                        if !himc.is_invalid() {
+                            if (flags & GCS_COMPSTR.0) != 0 {
+                                let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+                                if bytes > 0 {
+                                    let mut buf = vec![0u16; (bytes as usize) / 2];
+                                    let read = ImmGetCompositionStringW(
+                                        himc,
+                                        GCS_COMPSTR,
+                                        Some(buf.as_mut_ptr().cast()),
+                                        bytes as u32,
+                                    );
+                                    if read > 0 {
+                                        buf.truncate((read as usize) / 2);
+                                        session.state.ime_comp_str = String::from_utf16_lossy(&buf);
+                                    }
+                                } else {
+                                    session.state.ime_comp_str.clear();
                                 }
-                            } else {
+                            }
+                            if (flags & GCS_CURSORPOS.0) != 0 {
+                                let pos = ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0);
+                                if pos >= 0 {
+                                    session.state.ime_comp_cursor = (pos as usize) & 0xFFFF;
+                                }
+                            }
+                            // GCS_RESULTSTR (0x0800): committed text arrives via WM_CHAR right after DefWindowProcW!
+                            if (flags & 0x0800) != 0 {
                                 session.state.ime_comp_str.clear();
+                                session.state.ime_comp_cursor = 0;
                             }
+                            let _ = ImmReleaseContext(hwnd, himc);
                         }
-                        if (flags & GCS_CURSORPOS.0) != 0 {
-                            let pos = ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0);
-                            if pos >= 0 {
-                                session.state.ime_comp_cursor = (pos as usize) & 0xFFFF;
-                            }
-                        }
-                        // GCS_RESULTSTR (0x0800): committed text arrives via WM_CHAR right after DefWindowProcW!
-                        if (flags & 0x0800) != 0 {
-                            session.state.ime_comp_str.clear();
-                            session.state.ime_comp_cursor = 0;
-                        }
-                        let _ = ImmReleaseContext(hwnd, himc);
+                    }
+                    sync_ime_composition_window(hwnd, session);
+                    let sel = session.state.selection_rect();
+                    if !sel.is_empty() {
+                        session.dirty.mark_rect(&session.monitor_bounds, sel);
                     }
                 }
-                sync_ime_composition_window(hwnd, session);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_IME_ENDCOMPOSITION => {
+            {
+                let session = unsafe { &mut *ptr };
+                session.state.ime_comp_str.clear();
+                session.state.ime_comp_cursor = 0;
                 let sel = session.state.selection_rect();
                 if !sel.is_empty() {
                     session.dirty.mark_rect(&session.monitor_bounds, sel);
@@ -6932,37 +7241,33 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        WM_IME_ENDCOMPOSITION => {
-            session.state.ime_comp_str.clear();
-            session.state.ime_comp_cursor = 0;
-            let sel = session.state.selection_rect();
-            if !sel.is_empty() {
-                session.dirty.mark_rect(&session.monitor_bounds, sel);
-            }
-            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-        }
         WM_KEYUP | WM_SYSKEYUP => {
+            let session = unsafe { &mut *ptr };
             let vk = VIRTUAL_KEY(wparam.0 as u16).0;
             need_redraw = session.state.handle_key_up(vk);
         }
         WM_CLOSE => {
+            let session = unsafe { &mut *ptr };
             session.state.cancelled = true;
             return LRESULT(0);
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 
-    if session.state.refresh_requested != prev_refresh_cnt {
-        reupload_monitor_bitmaps(session);
-        need_redraw = true;
-    }
+    {
+        let session = unsafe { &mut *ptr };
+        if session.state.refresh_requested != prev_refresh_cnt {
+            reupload_monitor_bitmaps(session);
+            need_redraw = true;
+        }
 
-    if session.state.is_done() {
-        return LRESULT(0);
-    }
+        if session.state.is_done() {
+            return LRESULT(0);
+        }
 
-    if need_redraw {
-        mark_dirty_monitors_from_state_delta(session, true);
+        if need_redraw {
+            mark_dirty_monitors_from_state_delta(session, true);
+        }
     }
     LRESULT(0)
 }

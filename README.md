@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/Cold%20Start-~11%20ms-22c55e?style=flat-square&labelColor=0f1624" alt="Cold Start ~11 ms" />
   <img src="https://img.shields.io/badge/GPU%20Overlay-0.09--0.14%20ms%2Fframe-8b5cf6?style=flat-square&labelColor=0f1624" alt="GPU Overlay 0.09-0.14 ms/frame" />
   <img src="https://img.shields.io/badge/Idle%20Heavy%20DLLs-0-6366f1?style=flat-square&labelColor=0f1624" alt="0 Heavy DLLs at Idle" />
-  <img src="https://img.shields.io/badge/Tests-170%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="170 Tests Passed" />
+  <img src="https://img.shields.io/badge/Tests-181%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="181 Tests Passed" />
   <a href="./LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-475569?style=flat-square&labelColor=0f1624" alt="License MIT/Apache-2.0" /></a>
 </p>
 
@@ -123,7 +123,7 @@ SwiftPin 采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境�
 | **纯 GPU Direct2D 1.1 标注帧耗时 (`--bench-capture`)** | **`0.09 – 0.14 ms/帧`** | `< 1 ms/帧` | 较旧版 CPU 合成（`150–600 ms`）提速 **> 1,000×**；多屏脏位掩码 + `Present(0)` 锁满 144–240 Hz，空闲 **0% GPU** |
 | **1080p `Enter` 极速复制耗时 (`fast_dibv5_copy_prep_ms`)** | **`1.63 – 1.93 ms`**（后台 PNG 编码 `5.53 – 6.02 ms`） | `< 5 ms` | 主线程零拷贝行写入 `CF_DIBV5`，历史与自动保存单次 `Compression::Fast` 编码全异步落盘 |
 | **5 屏捕获停泊释放 (`park_warm`) 与暖态重捕** | **`1.93 – 2.10 ms`** 释放帧缓冲；二次 5 屏暖态 **`104.64 ms`** | `< 5 ms` 释放 | 立刻释放 DXGI Duplication 与 `~65 MiB` 桌面帧缓冲，保留热 D3D11 设备 + 复写 Staging 纹理 |
-| **全工作区自动化测试** | **`170 / 170` 全部通过（`0` warnings）** | 零警告全绿 | 覆盖 7 个 Crate 的单元测试、GPU 13 工具烟测与真实 Win32 集成测试 |
+| **全工作区自动化测试** | **`181 / 181` 全部通过（`0` warnings）** | 零警告全绿 | 覆盖 7 个 Crate 的单元测试、GPU 13 工具烟测与真实 Win32 集成测试 |
 
 ### 横向资源占用对比
 
@@ -297,7 +297,7 @@ SwiftPin 完整内置并解锁了现代截图生产力工具的全部核心能�
 git clone https://github.com/Hukerr/SwiftPin.git
 cd SwiftPin
 
-# 1. 运行全部 7 个 Crate 的 170 项单元测试与集成测试（强制 0 警告）
+# 1. 运行全部 7 个 Crate 的 181 项单元测试与集成测试（强制 0 警告）
 $env:RUSTFLAGS = "-D warnings"
 cargo test --workspace --locked
 

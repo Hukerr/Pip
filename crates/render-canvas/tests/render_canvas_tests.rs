@@ -2815,3 +2815,729 @@ fn gpu_annot_math_ink_smoothing_loupe_hysteresis_and_liquid_glass_toolbar() {
         .iter()
         .any(|b| b.command == ToolbarCommand::PrimaryParamPill));
 }
+
+// ============================================================================
+// 19. Clean Start, Right-Click Selection Reset / Drag Abort & Cursor-Anchored Range Control
+// ============================================================================
+
+#[test]
+fn clean_start_and_cursor_anchored_range_control_ignore_centered_hover() {
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let mut host = MockOverlayHost::new();
+    // Simulate a large centered window returned by UIA/Window detector
+    let centered_win = PhysicalRect::new(560, 240, 800, 600);
+    host.ui_hierarchy = vec![centered_win];
+
+    let mut st = OverlayState::new(AppConfig::default(), desktop, None, None);
+    assert!(st.selection_rect().is_empty());
+    assert!(st.would_right_click_cancel());
+
+    // Even if centered hover was previously populated, dragging from cursor (120, 90) -> (420, 310)
+    // must transition PendingHoverOrCreate -> CreatingRect anchored strictly at (120, 90), never centered.
+    st.update_hover_detection_with_host(PhysicalPoint::new(960, 540), &mut host, false);
+    assert_eq!(st.hover_rect, Some(centered_win));
+
+    // Move cursor to arbitrary start position (120, 90); centered hover is still active,
+    // yet dragging >= 4px transitions PendingHoverOrCreate -> CreatingRect anchored at (120, 90).
+    st.handle_mouse_move_with_host(
+        PhysicalPoint::new(120, 90),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    assert_eq!(st.hover_rect, Some(centered_win));
+    st.handle_mouse_down_with_host(
+        PhysicalPoint::new(120, 90),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    st.handle_mouse_move_with_host(
+        PhysicalPoint::new(420, 310),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    st.handle_mouse_up_with_host(
+        PhysicalPoint::new(420, 310),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert_eq!(st.selection_rect(), PhysicalRect::new(120, 90, 300, 220));
+    assert!(!st.cancelled);
+}
+
+#[test]
+fn right_click_clears_active_selection_suppresses_hover_and_restores_cursor_drag() {
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let mut host = MockOverlayHost::new();
+    let centered_win = PhysicalRect::new(560, 240, 800, 600);
+    host.ui_hierarchy = vec![centered_win];
+
+    // Case 1: Pre-populated initial_region (e.g., centered rect) with click_outside_to_expand = true
+    let mut cfg = AppConfig::default();
+    cfg.screenshot.click_outside_to_expand = true;
+    cfg.screenshot.qr_detect_mode = QrDetectMode::Auto;
+    let mut st = OverlayState::new(
+        cfg.clone(),
+        desktop.clone(),
+        Some(CaptureRegion::from_rect(centered_win)),
+        None,
+    );
+    st.qr_banner_visible = true;
+    st.detected_barcodes = host.barcodes.clone();
+    assert!(!st.would_right_click_cancel());
+
+    let rclick_pt = PhysicalPoint::new(80, 60);
+    assert!(st.handle_right_click_with_host(rclick_pt, &mut host));
+    assert!(!st.cancelled, "Right-click with active selection must clear, not exit");
+    assert!(st.selection_rect().is_empty());
+    assert_eq!(st.hover_rect, None);
+    assert_eq!(st.visual_hover_rect, None);
+    assert!(!st.selected_from_hover);
+    assert!(!st.qr_banner_visible);
+    assert!(st.detected_barcodes.is_empty());
+
+    // Hover suppression must hold at rclick_pt and < 4px jitter (both sync and async UIA)
+    assert!(!st.update_hover_detection_with_host(rclick_pt, &mut host, false));
+    assert_eq!(st.hover_rect, None);
+    st.handle_mouse_move_with_host(
+        rclick_pt.offset(2, -2),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    assert_eq!(st.hover_rect, None);
+    assert!(!st.apply_async_uia(vec![centered_win]));
+    assert_eq!(st.hover_rect, None);
+
+    // Immediate left-drag from (80, 60) -> (260, 200) must create new rect rather than expanding centered_win!
+    st.handle_mouse_down_with_host(
+        PhysicalPoint::new(80, 60),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    st.handle_mouse_move_with_host(
+        PhysicalPoint::new(260, 200),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    st.handle_mouse_up_with_host(
+        PhysicalPoint::new(260, 200),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert_eq!(st.selection_rect(), PhysicalRect::new(80, 60, 180, 140));
+
+    // Case 2: Selection created via clicked UIA hover rect, then cleared via right-click,
+    // and verify hover resumes once cursor moves >= 4px away from right-click point.
+    let mut st2 = OverlayState::new(cfg, desktop, None, None);
+    st2.handle_mouse_move_with_host(
+        PhysicalPoint::new(700, 400),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    assert_eq!(st2.hover_rect, Some(centered_win));
+    st2.handle_mouse_down_with_host(
+        PhysicalPoint::new(700, 400),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    st2.handle_mouse_up_with_host(
+        PhysicalPoint::new(700, 400),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert_eq!(st2.selection_rect(), centered_win);
+    assert!(st2.selected_from_hover);
+
+    let rpt2 = PhysicalPoint::new(700, 400);
+    assert!(st2.handle_right_click_with_host(rpt2, &mut host));
+    assert!(!st2.cancelled);
+    assert!(st2.selection_rect().is_empty());
+    assert_eq!(st2.hover_rect, None);
+
+    // Moving >= 4px lifts hover suppression and resumes live UIA hover detection
+    st2.handle_mouse_move_with_host(
+        rpt2.offset(5, 0),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    assert_eq!(st2.hover_rect, Some(centered_win));
+}
+
+#[test]
+fn right_click_aborts_inflight_drag_without_exiting() {
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let mut host = MockOverlayHost::new();
+
+    // 1. CreatingRect aborted by right-click
+    let mut st = OverlayState::new(AppConfig::default(), desktop.clone(), None, None);
+    st.handle_mouse_down_with_host(
+        PhysicalPoint::new(100, 100),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    st.handle_mouse_move_with_host(
+        PhysicalPoint::new(300, 260),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    assert!(!st.would_right_click_cancel());
+    assert!(st.handle_right_click_with_host(PhysicalPoint::new(300, 260), &mut host));
+    assert!(!st.cancelled);
+    assert!(st.selection_rect().is_empty());
+
+    // 2. PendingHoverOrCreate aborted by right-click
+    st.handle_mouse_move_with_host(
+        PhysicalPoint::new(260, 235),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    assert!(st.hover_rect.is_some());
+    st.handle_mouse_down_with_host(
+        PhysicalPoint::new(260, 235),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    assert!(!st.would_right_click_cancel());
+    assert!(st.handle_right_click_with_host(PhysicalPoint::new(260, 235), &mut host));
+    assert!(!st.cancelled);
+    assert!(st.selection_rect().is_empty());
+    assert_eq!(st.hover_rect, None);
+
+    // 3. MultiWindow CreatingRect with prior committed window keeps prior ops intact!
+    let mut mw = OverlayState::new(AppConfig::default(), desktop.clone(), None, None);
+    mw.region.mode = CaptureShapeMode::MultiWindow;
+    mw.handle_mouse_down_with_host(
+        PhysicalPoint::new(150, 150),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    assert_eq!(mw.region.ops.len(), 1);
+    // Click empty spot outside windows (1700, 900) where host returns no window -> CreatingRect fallback
+    let mut empty_host = NoopOverlayHost;
+    mw.handle_mouse_move_with_host(
+        PhysicalPoint::new(1700, 900),
+        KeyMods::default(),
+        &mut empty_host,
+        false,
+    );
+    mw.handle_mouse_down_with_host(
+        PhysicalPoint::new(1700, 900),
+        KeyMods::default(),
+        &mut empty_host,
+        &mut frames,
+        true,
+        false,
+    );
+    mw.handle_mouse_move_with_host(
+        PhysicalPoint::new(1800, 980),
+        KeyMods::default(),
+        &mut empty_host,
+        false,
+    );
+    assert!(mw.handle_right_click_with_host(PhysicalPoint::new(1800, 980), &mut empty_host));
+    assert!(!mw.cancelled);
+    assert_eq!(
+        mw.region.ops.len(),
+        1,
+        "Aborting in-flight MultiWindow sub-drag must preserve prior committed windows"
+    );
+
+    // 4. MovingSelection & ResizingSelection restore start_rect
+    let orig_sel = PhysicalRect::new(100, 100, 500, 400);
+    let mut sel_st = OverlayState::new(
+        AppConfig::default(),
+        desktop.clone(),
+        Some(CaptureRegion::from_rect(orig_sel)),
+        None,
+    );
+    // Interior move from (300, 300) -> (380, 360), then right-click abort
+    sel_st.handle_mouse_down(PhysicalPoint::new(300, 300), KeyMods::default());
+    sel_st.handle_mouse_move(PhysicalPoint::new(380, 360), KeyMods::default());
+    assert_ne!(sel_st.selection_rect(), orig_sel);
+    assert!(sel_st.handle_right_click(PhysicalPoint::new(380, 360)));
+    assert!(!sel_st.cancelled);
+    assert_eq!(sel_st.selection_rect(), orig_sel);
+
+    // BottomRight handle resize from (600, 500) -> (720, 620), then right-click abort
+    sel_st.handle_mouse_down(PhysicalPoint::new(600, 500), KeyMods::default());
+    sel_st.handle_mouse_move(PhysicalPoint::new(720, 620), KeyMods::default());
+    assert_ne!(sel_st.selection_rect(), orig_sel);
+    assert!(sel_st.handle_right_click(PhysicalPoint::new(720, 620)));
+    assert!(!sel_st.cancelled);
+    assert_eq!(sel_st.selection_rect(), orig_sel);
+
+    // 5. DrawingAnnotation & all annotation secondary edit drags restore original item without cancelling
+    let mut ann_st = OverlayState::new(
+        AppConfig::default(),
+        desktop,
+        Some(CaptureRegion::from_rect(PhysicalRect::new(100, 100, 600, 400))),
+        None,
+    );
+    ann_st.select_tool(AnnotationToolKind::Geometry);
+    // 5a. DrawingAnnotation abort
+    ann_st.handle_mouse_down(PhysicalPoint::new(150, 150), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(260, 260), KeyMods::default());
+    assert!(!ann_st.would_right_click_cancel());
+    assert!(ann_st.handle_right_click(PhysicalPoint::new(260, 260)));
+    assert!(!ann_st.cancelled);
+    assert!(ann_st.scene.items.is_empty());
+    assert_eq!(ann_st.tool_style.active_tool, Some(AnnotationToolKind::Geometry));
+
+    // Commit a Geometry box at local (50, 50, 100, 100) -> world (150..250, 150..250)
+    ann_st.handle_mouse_down(PhysicalPoint::new(150, 150), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(250, 250), KeyMods::default());
+    ann_st.handle_mouse_up(PhysicalPoint::new(250, 250), KeyMods::default());
+    let geo_id = ann_st.scene.selected_id.unwrap();
+    let geo_before = ann_st.scene.items.iter().find(|i| i.id == geo_id).unwrap().clone();
+
+    // 5b. MovingAnnotation (hit top stroke away from corners/midpoint at world (175, 150))
+    ann_st.handle_mouse_down(PhysicalPoint::new(175, 150), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(225, 200), KeyMods::default());
+    assert!(ann_st.handle_right_click(PhysicalPoint::new(225, 200)));
+    assert!(!ann_st.cancelled);
+    assert_eq!(ann_st.scene.items.iter().find(|i| i.id == geo_id).unwrap(), &geo_before);
+
+    // 5c. ResizingAnnotation (BottomRight handle at world (250, 250))
+    ann_st.handle_mouse_down(PhysicalPoint::new(250, 250), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(310, 310), KeyMods::default());
+    assert!(ann_st.handle_right_click(PhysicalPoint::new(310, 310)));
+    assert!(!ann_st.cancelled);
+    assert_eq!(ann_st.scene.items.iter().find(|i| i.id == geo_id).unwrap(), &geo_before);
+
+    // 5d. RotatingAnnotation (top-center rotation handle at local (100, 28) -> world (200, 128))
+    ann_st.handle_mouse_down(PhysicalPoint::new(200, 128), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(260, 180), KeyMods::default());
+    assert!(ann_st.handle_right_click(PhysicalPoint::new(260, 180)));
+    assert!(!ann_st.cancelled);
+    assert_eq!(ann_st.scene.items.iter().find(|i| i.id == geo_id).unwrap(), &geo_before);
+
+    // 5e. DraggingArrowHandle (bend midpoint at world (300, 300))
+    ann_st.select_tool(AnnotationToolKind::Arrow);
+    ann_st.handle_mouse_down(PhysicalPoint::new(200, 300), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(400, 300), KeyMods::default());
+    ann_st.handle_mouse_up(PhysicalPoint::new(400, 300), KeyMods::default());
+    let arr_id = ann_st.scene.selected_id.unwrap();
+    let arr_before = ann_st.scene.items.iter().find(|i| i.id == arr_id).unwrap().clone();
+    ann_st.handle_mouse_down(PhysicalPoint::new(300, 300), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(300, 240), KeyMods::default());
+    assert!(ann_st.handle_right_click(PhysicalPoint::new(300, 240)));
+    assert!(!ann_st.cancelled);
+    assert_eq!(ann_st.scene.items.iter().find(|i| i.id == arr_id).unwrap(), &arr_before);
+
+    // 5f. DraggingSerialArrowTip
+    ann_st.select_tool(AnnotationToolKind::SerialNumber);
+    ann_st.handle_mouse_down(PhysicalPoint::new(450, 250), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(520, 290), KeyMods::default());
+    ann_st.handle_mouse_up(PhysicalPoint::new(520, 290), KeyMods::default());
+    let sn_id = ann_st.scene.selected_id.unwrap();
+    let sn_before = ann_st.scene.items.iter().find(|i| i.id == sn_id).unwrap().clone();
+    ann_st.handle_mouse_down(PhysicalPoint::new(520, 290), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(560, 330), KeyMods::default());
+    assert!(ann_st.handle_right_click(PhysicalPoint::new(560, 330)));
+    assert!(!ann_st.cancelled);
+    assert_eq!(ann_st.scene.items.iter().find(|i| i.id == sn_id).unwrap(), &sn_before);
+
+    // 5g. DraggingMagnifierSource & DraggingMagnifierLens
+    ann_st.select_tool(AnnotationToolKind::MagnifierCallout);
+    ann_st.handle_mouse_down(PhysicalPoint::new(200, 220), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(340, 220), KeyMods::default());
+    ann_st.handle_mouse_up(PhysicalPoint::new(340, 220), KeyMods::default());
+    let mc_id = ann_st.scene.selected_id.unwrap();
+    let mc_before = ann_st.scene.items.iter().find(|i| i.id == mc_id).unwrap().clone();
+    // Drag source box at (200, 220)
+    ann_st.handle_mouse_down(PhysicalPoint::new(200, 220), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(230, 240), KeyMods::default());
+    assert!(ann_st.handle_right_click(PhysicalPoint::new(230, 240)));
+    assert!(!ann_st.cancelled);
+    assert_eq!(ann_st.scene.items.iter().find(|i| i.id == mc_id).unwrap(), &mc_before);
+    // Drag lens at (340, 220)
+    ann_st.handle_mouse_down(PhysicalPoint::new(340, 220), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(370, 260), KeyMods::default());
+    assert!(ann_st.handle_right_click(PhysicalPoint::new(370, 260)));
+    assert!(!ann_st.cancelled);
+    assert_eq!(ann_st.scene.items.iter().find(|i| i.id == mc_id).unwrap(), &mc_before);
+}
+
+#[test]
+fn zero_drag_1x1_click_release_resets_selection() {
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let mut host = NoopOverlayHost;
+    let mut cfg = AppConfig::default();
+    cfg.screenshot.click_outside_to_expand = true;
+    cfg.screenshot.ui_detect_mode = UiDetectionMode::Disabled;
+
+    let mut st = OverlayState::new(cfg, desktop, None, None);
+    assert_eq!(st.hover_rect, None);
+
+    // Exact 0px click & release -> must NOT leave a 1x1 selection
+    st.handle_mouse_down_with_host(
+        PhysicalPoint::new(250, 250),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    st.handle_mouse_up_with_host(
+        PhysicalPoint::new(250, 250),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert!(st.selection_rect().is_empty());
+
+    // < 2px jitter click & release -> must NOT leave a 1x1/2x2 selection
+    st.handle_mouse_down_with_host(
+        PhysicalPoint::new(250, 250),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    st.handle_mouse_up_with_host(
+        PhysicalPoint::new(251, 251),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert!(st.selection_rect().is_empty());
+
+    // Subsequent drag from (80, 60) -> (260, 200) must start cleanly at (80, 60)
+    st.handle_mouse_down_with_host(
+        PhysicalPoint::new(80, 60),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    st.handle_mouse_move_with_host(
+        PhysicalPoint::new(260, 200),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    st.handle_mouse_up_with_host(
+        PhysicalPoint::new(260, 200),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert_eq!(st.selection_rect(), PhysicalRect::new(80, 60, 180, 140));
+}
+
+#[test]
+fn history_recall_and_right_click_reset() {
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let mut host = MockOverlayHost::new();
+    let mut hist_scene = AnnotationScene::default();
+    hist_scene.push(AnnotationKind::Geometry(GeometryAnnotation {
+        bounds: RectF::new(10.0, 10.0, 40.0, 30.0),
+        shape: GeometryShape::Rectangle { corner_radius: 0.0 },
+        filled: false,
+        stroke_width: 2.0,
+        dash: LineDashStyle::Solid,
+        color: RgbaColor::rgb(255, 0, 0),
+        opacity: 1.0,
+        rotation_deg: 0.0,
+    }));
+    host.shot_history
+        .push((RgbaFrame::new_solid(400, 300, RgbaColor::rgb(50, 60, 70)), hist_scene));
+
+    let mut st = OverlayState::new(AppConfig::default(), desktop, None, None);
+    // Step into screenshot history via `,` (`VK_OEM_COMMA` = 0xBC)
+    assert!(st.handle_key_down_with_host(0xBC, KeyMods::default(), false, &mut frames, false, &mut host));
+    assert_eq!(st.shot_history_idx, Some(0));
+    assert!(st.history_base_override.is_some());
+    assert!(st.history_origin_rect.is_some());
+    assert!(!st.selection_rect().is_empty());
+    assert_eq!(st.scene.items.len(), 1);
+    assert!(!st.would_right_click_cancel());
+
+    // Right-click resets history recall + selection + annotations without exiting
+    assert!(st.handle_right_click_with_host(PhysicalPoint::new(100, 100), &mut host));
+    assert!(!st.cancelled);
+    assert_eq!(st.shot_history_idx, None);
+    assert!(st.history_base_override.is_none());
+    assert_eq!(st.history_origin_rect, None);
+    assert!(st.selection_rect().is_empty());
+    assert!(st.scene.items.is_empty());
+}
+
+#[test]
+fn fixed_canvas_editor_right_click_preserves_scene_and_cancels() {
+    let (_, desktop, _frames) = make_single_hd_desktop();
+    let mut host = MockOverlayHost::new();
+    let fixed_rect = PhysicalRect::new(200, 150, 640, 480);
+
+    let mut initial_scene = AnnotationScene::default();
+    initial_scene.push(AnnotationKind::Geometry(GeometryAnnotation {
+        bounds: RectF::new(20.0, 20.0, 100.0, 60.0),
+        shape: GeometryShape::Rectangle { corner_radius: 4.0 },
+        filled: false,
+        stroke_width: 3.0,
+        dash: LineDashStyle::Solid,
+        color: RgbaColor::BRAND_BLUE,
+        opacity: 1.0,
+        rotation_deg: 0.0,
+    }));
+
+    let mut st = OverlayState::new(
+        AppConfig::default(),
+        desktop,
+        Some(CaptureRegion::from_rect(fixed_rect)),
+        Some(initial_scene.clone()),
+    );
+
+    // With an active tool, right-click first deselects tool without cancelling or wiping scene
+    st.select_tool(AnnotationToolKind::Pencil);
+    assert!(!st.would_right_click_cancel());
+    assert!(st.handle_right_click_with_host(PhysicalPoint::new(300, 300), &mut host));
+    assert!(!st.cancelled);
+    assert_eq!(st.tool_style.active_tool, None);
+    assert_eq!(st.scene.items, initial_scene.items);
+    assert_eq!(st.selection_rect(), fixed_rect);
+
+    // With active_tool == None and no drag, fixed-canvas editor preserves scene & cancels on right-click
+    assert!(st.would_right_click_cancel());
+    assert!(st.handle_right_click_with_host(PhysicalPoint::new(300, 300), &mut host));
+    assert!(st.cancelled);
+    assert_eq!(st.scene.items, initial_scene.items);
+    assert_eq!(st.selection_rect(), fixed_rect);
+}
+
+#[test]
+fn right_click_cancels_only_when_clean() {
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let mut host = NoopOverlayHost;
+
+    // 1. Clean state -> would_right_click_cancel() == true and right-click sets cancelled = true
+    let mut clean = OverlayState::new(AppConfig::default(), desktop.clone(), None, None);
+    assert!(clean.region.is_empty());
+    assert_eq!(clean.tool_style.active_tool, None);
+    assert!(clean.would_right_click_cancel());
+    assert!(clean.handle_right_click_with_host(PhysicalPoint::new(400, 400), &mut host));
+    assert!(clean.cancelled);
+
+    // 2. Active inline edit -> would_right_click_cancel() == false
+    let mut inline = OverlayState::new(
+        AppConfig::default(),
+        desktop.clone(),
+        Some(CaptureRegion::from_rect(PhysicalRect::new(100, 100, 400, 300))),
+        None,
+    );
+    inline.select_tool(AnnotationToolKind::Text);
+    inline.handle_mouse_down(PhysicalPoint::new(200, 200), KeyMods::default());
+    assert!(inline.editing_text_id.is_some());
+    assert!(!inline.would_right_click_cancel());
+
+    // 3. Active capture polyline vertices -> would_right_click_cancel() == false
+    let mut poly = OverlayState::new(AppConfig::default(), desktop.clone(), None, None);
+    poly.region.mode = CaptureShapeMode::Polyline { corner_radius: 0 };
+    poly.handle_mouse_down_with_host(
+        PhysicalPoint::new(100, 100),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    assert!(!poly.active_polyline_verts.is_empty());
+    assert!(!poly.would_right_click_cancel());
+
+    // 4. Active annotation polyline vertices -> would_right_click_cancel() == false
+    let mut ann_poly = OverlayState::new(
+        AppConfig::default(),
+        desktop,
+        Some(CaptureRegion::from_rect(PhysicalRect::new(100, 100, 400, 300))),
+        None,
+    );
+    ann_poly.select_tool(AnnotationToolKind::Polyline);
+    ann_poly.handle_mouse_down(PhysicalPoint::new(150, 150), KeyMods::default());
+    assert!(!ann_poly.active_ann_polyline_verts.is_empty());
+    assert!(!ann_poly.would_right_click_cancel());
+}
+
+#[test]
+fn esc_aborts_inflight_drag_without_leaving_stray_rect_or_exiting() {
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let mut host = NoopOverlayHost;
+    let mut cfg = AppConfig::default();
+    cfg.screenshot.click_outside_to_expand = true;
+    cfg.screenshot.ui_detect_mode = UiDetectionMode::Disabled;
+
+    // 1. Esc during CreatingRect (with hover_rect == None) aborts cleanly without leaving a 1x1 box
+    let mut st = OverlayState::new(cfg.clone(), desktop.clone(), None, None);
+    assert_eq!(st.hover_rect, None);
+    st.handle_mouse_down_with_host(
+        PhysicalPoint::new(200, 200),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    assert!(st.handle_key_down_with_host(
+        0x1B, // VK_ESCAPE
+        KeyMods::default(),
+        false,
+        &mut frames,
+        false,
+        &mut host,
+    ));
+    assert!(!st.cancelled);
+    assert!(st.selection_rect().is_empty());
+    st.handle_mouse_up_with_host(
+        PhysicalPoint::new(200, 200),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert!(!st.cancelled);
+    assert!(
+        st.selection_rect().is_empty(),
+        "Releasing LMB after Esc drag-abort must NOT leave a stray 1x1 box"
+    );
+
+    // Subsequent drag starts cleanly from cursor rather than expanding anything
+    st.handle_mouse_down_with_host(
+        PhysicalPoint::new(80, 60),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    st.handle_mouse_move_with_host(
+        PhysicalPoint::new(260, 200),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    st.handle_mouse_up_with_host(
+        PhysicalPoint::new(260, 200),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert_eq!(st.selection_rect(), PhysicalRect::new(80, 60, 180, 140));
+
+    // 2. Esc during MovingSelection restores start_rect without exiting
+    let orig_sel = PhysicalRect::new(100, 100, 500, 400);
+    let mut sel_st = OverlayState::new(
+        cfg.clone(),
+        desktop.clone(),
+        Some(CaptureRegion::from_rect(orig_sel)),
+        None,
+    );
+    sel_st.handle_mouse_down_with_host(
+        PhysicalPoint::new(300, 300),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    sel_st.handle_mouse_move_with_host(
+        PhysicalPoint::new(390, 370),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    assert_ne!(sel_st.selection_rect(), orig_sel);
+    assert!(sel_st.handle_key_down_with_host(
+        0x1B,
+        KeyMods::default(),
+        false,
+        &mut frames,
+        false,
+        &mut host,
+    ));
+    assert!(!sel_st.cancelled);
+    assert_eq!(sel_st.selection_rect(), orig_sel);
+    sel_st.handle_mouse_up_with_host(
+        PhysicalPoint::new(390, 370),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert_eq!(sel_st.selection_rect(), orig_sel);
+    assert!(!sel_st.cancelled);
+
+    // 3. Esc during MovingAnnotation restores original AnnotationItem without exiting
+    let mut ann_st = OverlayState::new(
+        cfg,
+        desktop,
+        Some(CaptureRegion::from_rect(orig_sel)),
+        None,
+    );
+    ann_st.select_tool(AnnotationToolKind::Geometry);
+    ann_st.handle_mouse_down(PhysicalPoint::new(150, 150), KeyMods::default());
+    ann_st.handle_mouse_move(PhysicalPoint::new(250, 250), KeyMods::default());
+    ann_st.handle_mouse_up(PhysicalPoint::new(250, 250), KeyMods::default());
+    let geo_id = ann_st.scene.selected_id.unwrap();
+    let geo_before = ann_st.scene.items.iter().find(|i| i.id == geo_id).unwrap().clone();
+
+    // Drag top stroke of Geometry at (175, 150) -> (235, 210), then press Esc
+    ann_st.handle_mouse_down_with_host(
+        PhysicalPoint::new(175, 150),
+        KeyMods::default(),
+        &mut host,
+        &mut frames,
+        true,
+        false,
+    );
+    ann_st.handle_mouse_move_with_host(
+        PhysicalPoint::new(235, 210),
+        KeyMods::default(),
+        &mut host,
+        false,
+    );
+    assert!(ann_st.handle_key_down_with_host(
+        0x1B,
+        KeyMods::default(),
+        false,
+        &mut frames,
+        false,
+        &mut host,
+    ));
+    assert!(!ann_st.cancelled);
+    assert_eq!(ann_st.scene.items.iter().find(|i| i.id == geo_id).unwrap(), &geo_before);
+    ann_st.handle_mouse_up_with_host(
+        PhysicalPoint::new(235, 210),
+        KeyMods::default(),
+        &mut host,
+        &frames,
+    );
+    assert!(!ann_st.cancelled);
+    assert_eq!(ann_st.scene.items.iter().find(|i| i.id == geo_id).unwrap(), &geo_before);
+}

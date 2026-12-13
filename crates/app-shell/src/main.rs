@@ -1022,6 +1022,71 @@ impl<'a> OverlayHost for ShellOverlayHost<'a> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct PendingScriptCaptureState {
+    pending_script_rect: Option<PhysicalRect>,
+    pending_aspect_ratio: Option<f64>,
+    pending_capture_mode: CaptureShapeMode,
+}
+
+impl Default for PendingScriptCaptureState {
+    fn default() -> Self {
+        Self {
+            pending_script_rect: None,
+            pending_aspect_ratio: None,
+            pending_capture_mode: CaptureShapeMode::Rectangle,
+        }
+    }
+}
+
+impl PendingScriptCaptureState {
+    fn set_screenshot_rect(&mut self, rect: PhysicalRect) {
+        self.pending_script_rect = Some(rect);
+    }
+
+    fn set_screenshot_aspect_ratio(&mut self, ratio: f64) {
+        self.pending_aspect_ratio = (ratio > 0.0 && ratio.is_finite()).then_some(ratio);
+    }
+
+    fn switch_screenshot_mode(&mut self) {
+        self.pending_capture_mode = match self.pending_capture_mode {
+            CaptureShapeMode::Rectangle => CaptureShapeMode::Freehand,
+            CaptureShapeMode::Freehand => CaptureShapeMode::Polyline { corner_radius: 5 },
+            CaptureShapeMode::Polyline { .. } => CaptureShapeMode::MultiWindow,
+            CaptureShapeMode::MultiWindow => CaptureShapeMode::Rectangle,
+        };
+    }
+
+    fn take_pending_script_region(&mut self) -> Option<CaptureRegion> {
+        let rect_opt = self.pending_script_rect.take();
+        let ratio_opt = self.pending_aspect_ratio.take();
+        let mode = std::mem::replace(&mut self.pending_capture_mode, CaptureShapeMode::Rectangle);
+
+        let mut rect = match rect_opt {
+            Some(r) => r,
+            None => {
+                if mode == CaptureShapeMode::Rectangle {
+                    return None;
+                }
+                return Some(CaptureRegion {
+                    mode,
+                    ops: Vec::new(),
+                    corner_radius: 0,
+                });
+            }
+        };
+
+        if let Some(ratio) = ratio_opt {
+            if ratio > 0.0 && rect.width > 0 {
+                rect.height = ((rect.width as f64) / ratio).round().max(1.0) as u32;
+            }
+        }
+        let mut reg = CaptureRegion::from_rect(rect);
+        reg.mode = mode;
+        Some(reg)
+    }
+}
+
 // ============================================================================
 // AppController — Complete Runtime Coordinator
 // ============================================================================
@@ -1052,9 +1117,7 @@ struct AppController {
     pin_ocr_cache: HashMap<core_types::PinId, core_types::OcrResult>,
 
     // Script & session state
-    last_overlay_rect: Option<PhysicalRect>,
-    pending_aspect_ratio: Option<f64>,
-    pending_capture_mode: CaptureShapeMode,
+    pending_script_capture: PendingScriptCaptureState,
     last_quick_saved_path: Option<PathBuf>,
     last_auto_sync_at: Instant,
 
@@ -1161,9 +1224,7 @@ impl AppController {
             pending_pin_ocr: Arc::new(Mutex::new(VecDeque::new())),
             pending_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pin_ocr_cache: HashMap::new(),
-            last_overlay_rect: None,
-            pending_aspect_ratio: None,
-            pending_capture_mode: CaptureShapeMode::Rectangle,
+            pending_script_capture: PendingScriptCaptureState::default(),
             last_quick_saved_path: None,
             last_auto_sync_at: Instant::now(),
             reaper_timer_armed: false,
@@ -1783,15 +1844,7 @@ impl AppController {
     }
 
     fn take_pending_script_region(&mut self) -> Option<CaptureRegion> {
-        let mut rect = self.last_overlay_rect.take()?;
-        if let Some(ratio) = self.pending_aspect_ratio.take() {
-            if ratio > 0.0 && rect.width > 0 {
-                rect.height = ((rect.width as f64) / ratio).round().max(1.0) as u32;
-            }
-        }
-        let mut reg = CaptureRegion::from_rect(rect);
-        reg.mode = self.pending_capture_mode;
-        Some(reg)
+        self.pending_script_capture.take_pending_script_region()
     }
 
     // ------------------------------------------------------------------------
@@ -2063,7 +2116,6 @@ impl AppController {
     ) {
         let bbox = region.bounding_box();
         self.region_history.push(bbox);
-        self.last_overlay_rect = Some(bbox);
 
         let effective_radius = corner_radius.max(region.corner_radius);
         let is_plain_rect = matches!(region.mode, CaptureShapeMode::Rectangle)
@@ -4377,18 +4429,13 @@ impl ScriptHost for AppController {
         self.resolve_special_rect(sp)
     }
     fn set_screenshot_rect(&mut self, rect: PhysicalRect) {
-        self.last_overlay_rect = Some(rect);
+        self.pending_script_capture.set_screenshot_rect(rect);
     }
     fn set_screenshot_aspect_ratio(&mut self, ratio: f64) {
-        self.pending_aspect_ratio = (ratio > 0.0 && ratio.is_finite()).then_some(ratio);
+        self.pending_script_capture.set_screenshot_aspect_ratio(ratio);
     }
     fn switch_screenshot_mode(&mut self) {
-        self.pending_capture_mode = match self.pending_capture_mode {
-            CaptureShapeMode::Rectangle => CaptureShapeMode::Freehand,
-            CaptureShapeMode::Freehand => CaptureShapeMode::Polyline { corner_radius: 5 },
-            CaptureShapeMode::Polyline { .. } => CaptureShapeMode::MultiWindow,
-            CaptureShapeMode::MultiWindow => CaptureShapeMode::Rectangle,
-        };
+        self.pending_script_capture.switch_screenshot_mode();
     }
     fn screen_shot(&mut self, action: ShotAction) {
         self.dispatch(AppCommand::StartScreenshot {
@@ -5862,5 +5909,84 @@ mod tests {
                 dark_override: Some(false),
             }
         );
+    }
+
+    #[test]
+    fn completed_capture_records_region_history_without_polluting_next_start() {
+        let tmp = std::env::temp_dir().join(format!("swiftpin_m1_hist_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let mut region_history = RegionHistory::load(tmp.join("regions.json"), 10);
+        let mut script_state = PendingScriptCaptureState::default();
+
+        // Simulate completing a capture with a centered bounding box: RegionHistory records it,
+        // while pending_script_capture stays clean (handle_captured_result must not populate it).
+        let centered_bbox = PhysicalRect::new(460, 240, 1000, 600);
+        region_history.push(centered_bbox);
+
+        assert_eq!(region_history.last(), Some(centered_bbox));
+        assert_eq!(script_state.take_pending_script_region(), None);
+
+        // Even if an orphaned aspect ratio was left behind without set_screenshot_rect,
+        // take_pending_script_region returns None and clears the orphaned aspect ratio.
+        script_state.set_screenshot_aspect_ratio(16.0 / 9.0);
+        assert_eq!(script_state.take_pending_script_region(), None);
+        assert_eq!(script_state.pending_aspect_ratio, None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn script_screenshot_rect_is_one_shot_and_honors_aspect_ratio() {
+        let mut script_state = PendingScriptCaptureState::default();
+        script_state.set_screenshot_rect(PhysicalRect::new(100, 200, 1600, 400));
+        script_state.set_screenshot_aspect_ratio(16.0 / 9.0);
+
+        let first = script_state
+            .take_pending_script_region()
+            .expect("one-shot script rect should be returned once");
+        assert_eq!(first.mode, CaptureShapeMode::Rectangle);
+        assert_eq!(first.bounding_box(), PhysicalRect::new(100, 200, 1600, 900));
+
+        // Subsequent StartScreenshot / DelayedScreenshot calls must return None.
+        assert_eq!(script_state.take_pending_script_region(), None);
+        assert_eq!(script_state.pending_script_rect, None);
+        assert_eq!(script_state.pending_aspect_ratio, None);
+        assert_eq!(script_state.pending_capture_mode, CaptureShapeMode::Rectangle);
+    }
+
+    #[test]
+    fn switching_capture_mode_without_script_rect_yields_empty_region_and_resets() {
+        let mut script_state = PendingScriptCaptureState::default();
+        script_state.switch_screenshot_mode();
+        script_state.set_screenshot_aspect_ratio(4.0 / 3.0);
+
+        let region = script_state
+            .take_pending_script_region()
+            .expect("non-rectangle mode without rect should return empty region");
+        assert_eq!(region.mode, CaptureShapeMode::Freehand);
+        assert!(region.ops.is_empty());
+        assert!(region.bounding_box().is_empty());
+        assert_eq!(region.corner_radius, 0);
+
+        // Mode and orphaned aspect ratio are reset so the following capture starts clean.
+        assert_eq!(script_state.pending_capture_mode, CaptureShapeMode::Rectangle);
+        assert_eq!(script_state.pending_aspect_ratio, None);
+        assert_eq!(script_state.take_pending_script_region(), None);
+
+        // Also verify set_screenshot_rect combined with non-rectangle mode resets mode afterwards.
+        script_state.switch_screenshot_mode();
+        script_state.switch_screenshot_mode(); // Polyline { corner_radius: 5 }
+        script_state.set_screenshot_rect(PhysicalRect::new(10, 20, 300, 200));
+        let poly_region = script_state.take_pending_script_region().unwrap();
+        assert_eq!(
+            poly_region.mode,
+            CaptureShapeMode::Polyline { corner_radius: 5 }
+        );
+        assert_eq!(
+            poly_region.bounding_box(),
+            PhysicalRect::new(10, 20, 300, 200)
+        );
+        assert_eq!(script_state.pending_capture_mode, CaptureShapeMode::Rectangle);
+        assert_eq!(script_state.take_pending_script_region(), None);
     }
 }
