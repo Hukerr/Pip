@@ -42,6 +42,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+mod hdr;
+
 // ============================================================================
 // Pure-Rust HDR Tone-Mapping (`Standard` vs `Video`) & Half-Float Conversion
 // ============================================================================
@@ -112,6 +114,22 @@ pub fn pq_to_scrgb_linear(v: f32) -> f32 {
     norm * 125.0
 }
 
+// Both scalar and table-based conversion must apply the same scale to all three channels.
+#[inline]
+fn reinhard(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    // Extended Reinhard luminance roll-off with white point L_white = 4.0 (320 nits).
+    // Keeps desktop SDR tones (0..1) clean and bright while compressing HDR peaks cleanly.
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if lum <= 1e-6 {
+        (0.0, 0.0, 0.0)
+    } else {
+        const WHITE_SQ: f32 = 16.0; // 4.0^2
+        let mapped_lum = (lum * (1.0 + lum / WHITE_SQ)) / (1.0 + lum);
+        let scale = mapped_lum / lum;
+        (r * scale, g * scale, b * scale)
+    }
+}
+
 /// Tone-map linear scRGB HDR `(r, g, b)` into 8-bit sRGB `(r, g, b)` according to `HdrFilterMode`.
 ///
 /// - `HdrFilterMode::Standard`: SDR-preserving extended Reinhard luminance tone-map that keeps
@@ -125,19 +143,7 @@ pub fn tone_map_scrgb_to_srgb(r: f32, g: f32, b: f32, mode: HdrFilterMode) -> (u
     let b = if b.is_finite() { b.max(0.0) } else { 0.0 };
 
     let (mr, mg, mb) = match mode {
-        HdrFilterMode::Standard => {
-            // Extended Reinhard luminance roll-off with white point L_white = 4.0 (320 nits).
-            // Keeps desktop SDR tones (0..1) clean and bright while compressing HDR peaks cleanly.
-            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            if lum <= 1e-6 {
-                (0.0, 0.0, 0.0)
-            } else {
-                const WHITE_SQ: f32 = 16.0; // 4.0^2
-                let mapped_lum = (lum * (1.0 + lum / WHITE_SQ)) / (1.0 + lum);
-                let scale = mapped_lum / lum;
-                (r * scale, g * scale, b * scale)
-            }
-        }
+        HdrFilterMode::Standard => reinhard(r, g, b),
         HdrFilterMode::Video => {
             // Narkowicz ACES Filmic approximation tuned for HDR video/game luminance range.
             let aces = |x: f32| -> f32 {
@@ -316,6 +322,15 @@ impl Drop for ReleaseFrameGuard {
         unsafe {
             let _ = self.0.ReleaseFrame();
         }
+    }
+}
+
+struct UnmapGuard<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
+
+impl Drop for UnmapGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Created only after a successful Map of subresource 0.
+        unsafe { self.0.Unmap(self.1, 0) };
     }
 }
 
@@ -659,12 +674,12 @@ impl OutputDuplicator {
             },
         )?;
 
-        let (mut pixels, hdr_applied) =
-            readback_mapped_pixels(&mapped, width, height, format, hdr_filter);
-
-        unsafe {
-            context.Unmap(&staging, 0);
-        }
+        let (mut pixels, hdr_applied) = {
+            let _unmap = UnmapGuard(context, &staging);
+            // SAFETY: The staging descriptor matches this mapping. All scoped row workers
+            // finish before readback returns and the guard unmaps the texture.
+            unsafe { readback_mapped_pixels(&mapped, width, height, format, hdr_filter) }
+        };
 
         let stride = width * 4;
         let origin = monitor.bounds.origin();
@@ -780,7 +795,10 @@ impl OutputDuplicator {
     }
 }
 
-fn readback_mapped_pixels(
+/// # Safety
+/// A non-null mapping must remain readable for the active pixels of each row at
+/// `RowPitch` intervals for the duration of this call, with the given texture format.
+unsafe fn readback_mapped_pixels(
     mapped: &D3D11_MAPPED_SUBRESOURCE,
     width: u32,
     height: u32,
@@ -872,56 +890,23 @@ fn readback_mapped_pixels(
             }
             (out, false)
         }
-        DXGI_FORMAT_R16G16B16A16_FLOAT => {
-            let mut out = vec![0u8; total_bytes];
-            let need_src_bytes = w * 8;
-            if src_pitch >= need_src_bytes {
-                for y in 0..h {
-                    let src = unsafe {
-                        std::slice::from_raw_parts(src_base.add(y * src_pitch), need_src_bytes)
-                    };
-                    let dst = &mut out[y * out_stride..(y + 1) * out_stride];
-                    for (s, d) in src.chunks_exact(8).zip(dst.chunks_exact_mut(4)) {
-                        let rf = f16_to_f32(u16::from_le_bytes([s[0], s[1]]));
-                        let gf = f16_to_f32(u16::from_le_bytes([s[2], s[3]]));
-                        let bf = f16_to_f32(u16::from_le_bytes([s[4], s[5]]));
-                        let (r8, g8, b8) = tone_map_scrgb_to_srgb(rf, gf, bf, hdr_filter);
-                        d[0] = b8;
-                        d[1] = g8;
-                        d[2] = r8;
-                        d[3] = 255;
-                    }
-                }
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let row_bytes = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                w * 8
+            } else {
+                out_stride
+            };
+            if src_pitch < row_bytes || total_bytes == 0 {
+                return (vec![0u8; total_bytes], true);
             }
-            (out, true)
-        }
-        DXGI_FORMAT_R10G10B10A2_UNORM => {
-            let mut out = vec![0u8; total_bytes];
-            if src_pitch >= out_stride {
-                for y in 0..h {
-                    let src = unsafe {
-                        std::slice::from_raw_parts(src_base.add(y * src_pitch), out_stride)
-                    };
-                    let dst = &mut out[y * out_stride..(y + 1) * out_stride];
-                    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                        let packed = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-                        let r10 = (packed & 0x3FF) as f32 / 1023.0;
-                        let g10 = ((packed >> 10) & 0x3FF) as f32 / 1023.0;
-                        let b10 = ((packed >> 20) & 0x3FF) as f32 / 1023.0;
-                        let (r8, g8, b8) = tone_map_scrgb_to_srgb(
-                            pq_to_scrgb_linear(r10),
-                            pq_to_scrgb_linear(g10),
-                            pq_to_scrgb_linear(b10),
-                            hdr_filter,
-                        );
-                        d[0] = b8;
-                        d[1] = g8;
-                        d[2] = r8;
-                        d[3] = 255;
-                    }
-                }
-            }
-            (out, true)
+            // Borrow only active bytes. Padding (including after the last row) need not
+            // be initialized, and no raw mapping pointer crosses a thread boundary.
+            let rows: Vec<_> = (0..h)
+                .map(|y| unsafe {
+                    std::slice::from_raw_parts(src_base.add(y * src_pitch), row_bytes)
+                })
+                .collect();
+            (hdr::convert(&rows, w, format, hdr_filter), true)
         }
         _ => {
             // Fallback raw 32-bit copy if an exotic 4-byte format ever appears.
@@ -2069,5 +2054,155 @@ impl CaptureSession {
 impl Drop for CaptureSession {
     fn drop(&mut self) {
         self.release_resources();
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    const HALF: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const PQ: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
+    const FILTERS: [HdrFilterMode; 2] = [HdrFilterMode::Standard, HdrFilterMode::Video];
+
+    fn readback(
+        src: &[u8],
+        width: u32,
+        height: u32,
+        pitch: u32,
+        format: DXGI_FORMAT,
+        filter: HdrFilterMode,
+    ) -> (Vec<u8>, bool) {
+        let active = width * if format == HALF { 8 } else { 4 };
+        if height > 0 {
+            assert!(src.len() >= ((height - 1) * pitch + active) as usize);
+        }
+        let mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData: src.as_ptr().cast_mut().cast(),
+            RowPitch: pitch,
+            ..Default::default()
+        };
+        // SAFETY: The backing slice covers every active row and outlives all workers.
+        unsafe { readback_mapped_pixels(&mapped, width, height, format, filter) }
+    }
+
+    fn scalar([r, g, b]: [f32; 3], filter: HdrFilterMode) -> [u8; 4] {
+        let (r, g, b) = tone_map_scrgb_to_srgb(r, g, b, filter);
+        [b, g, r, 255]
+    }
+
+    #[test]
+    fn half_matches_scalar_for_all_bit_patterns_and_padded_rows() {
+        // Each channel visits every encoding, including signed zero, subnormals,
+        // infinities and NaNs. Odd pitch and no final padding expose overreads.
+        for filter in FILTERS {
+            let mut src = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..=u16::MAX {
+                if i != 0 && i % 256 == 0 {
+                    src.extend([0xab; 3]);
+                }
+                let rgb = [i, i.rotate_left(5), i.wrapping_mul(40503)];
+                for code in rgb {
+                    src.extend(code.to_le_bytes());
+                }
+                src.extend((!i).to_le_bytes());
+                expected.extend(scalar(rgb.map(f16_to_f32), filter));
+            }
+
+            let (pixels, hdr) = readback(&src, 256, 256, 256 * 8 + 3, HALF, filter);
+            assert!(hdr);
+            assert_eq!(pixels, expected, "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn pq_matches_scalar_for_all_codes_and_alpha_bits() {
+        for filter in FILTERS {
+            let mut src = vec![0xab];
+            let mut expected = Vec::new();
+            for i in 0..1024u32 {
+                if i != 0 && i % 32 == 0 {
+                    src.extend([0xff; 4]);
+                }
+                let rgb = [i, 1023 - i, (i * 619) & 1023];
+                let [r, g, b] = rgb;
+                let packed = r | (g << 10) | (b << 20) | ((i & 3) << 30);
+                src.extend(packed.to_le_bytes());
+                let linear = rgb.map(|v| pq_to_scrgb_linear(v as f32 / 1023.0));
+                expected.extend(scalar(linear, filter));
+            }
+
+            // A subregion may start unaligned and retain the full source pitch.
+            let (pixels, hdr) = readback(&src[1..], 32, 32, 33 * 4, PQ, filter);
+            assert!(hdr);
+            assert_eq!(pixels, expected, "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn standard_matches_scalar_near_every_srgb_rounding_boundary() {
+        let encode = hdr::srgb_encoder();
+        // Independently estimate each midpoint using the inverse transfer curve,
+        // then check neighboring f32s on both sides of the actual rounded result.
+        for i in 0..255 {
+            let s = (i as f64 + 0.5) / 255.0;
+            let x = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            let center = (x as f32).to_bits();
+            for bits in center - 32..=center + 32 {
+                let v = f32::from_bits(bits);
+                assert_eq!(encode(v), linear_to_srgb_u8(v), "linear = {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_short_mapping_preserves_readback_flags() {
+        for (format, pitch) in [(HALF, 15), (PQ, 7)] {
+            let filter = HdrFilterMode::Standard;
+            let null = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: A null mapping is handled without dereferencing the pointer.
+            let blank = unsafe { readback_mapped_pixels(&null, 2, 1, format, filter) };
+            assert_eq!(blank, (vec![0; 8], false));
+            assert_eq!(
+                readback(&[0xff; 16], 2, 1, pitch, format, filter),
+                (vec![0; 8], true)
+            );
+            assert_eq!(readback(&[], 0, 1, 0, format, filter), (vec![], true));
+        }
+    }
+
+    #[test]
+    fn sdr_rows_keep_their_channel_order_and_skip_hdr() {
+        let src = [1, 2, 3, 0, 0xab, 4, 5, 6, 42];
+        let read = |format| readback(&src, 1, 2, 5, format, HdrFilterMode::Video);
+        assert_eq!(
+            read(DXGI_FORMAT_B8G8R8A8_UNORM),
+            (vec![1, 2, 3, 255, 4, 5, 6, 255], false)
+        );
+        assert_eq!(
+            read(DXGI_FORMAT_R8G8B8A8_UNORM),
+            (vec![3, 2, 1, 255, 6, 5, 4, 255], false)
+        );
+    }
+
+    #[test]
+    fn large_odd_height_keeps_rows_in_order_across_bands() {
+        let width = 2001;
+        let black = [0u8; 4].repeat(width);
+        let white = [0xffu8; 4].repeat(width);
+        let rows: Vec<_> = (0..1001)
+            .map(|i| if i % 2 == 0 { &black[..] } else { &white[..] })
+            .collect();
+        let out = hdr::convert(&rows, width, PQ, HdrFilterMode::Video);
+        let black = [0, 0, 0, 255].repeat(width);
+        assert_eq!(out.len(), rows.len() * width * 4);
+        for (i, row) in out.chunks_exact(width * 4).enumerate() {
+            assert_eq!(row, if i % 2 == 0 { &black } else { &white });
+        }
     }
 }
