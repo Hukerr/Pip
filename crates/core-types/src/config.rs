@@ -230,6 +230,8 @@ pub struct SystemSettings {
     pub tray_middle_click: TrayClickAction,
     pub update_policy: UpdatePolicy,
     pub release_channel: ReleaseChannel,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
     pub proxy: ProxyConfig,
     pub share_analytics: bool,
 }
@@ -256,6 +258,7 @@ impl Default for SystemSettings {
             tray_middle_click: TrayClickAction::Pin,
             update_policy: UpdatePolicy::NotifyDialog,
             release_channel: ReleaseChannel::Stable,
+            skipped_version: None,
             proxy: ProxyConfig::System,
             share_analytics: false,
         }
@@ -558,10 +561,11 @@ pub enum ToolbarModuleId {
     Stitch,
     LiveWindowPin,
     Print,
-    // Output (3)
+    // Output (4)
     Pin,
     Save,
     Copy,
+    Close,
 }
 
 impl ToolbarModuleId {
@@ -602,6 +606,7 @@ impl ToolbarModuleId {
         Self::Pin,
         Self::Save,
         Self::Copy,
+        Self::Close,
     ];
 
     pub const fn display_name_zh(&self) -> &'static str {
@@ -636,6 +641,7 @@ impl ToolbarModuleId {
             Self::Pin => "贴图到屏幕",
             Self::Save => "保存图片",
             Self::Copy => "复制到剪贴板",
+            Self::Close => "取消 / 关闭",
         }
     }
 
@@ -672,6 +678,7 @@ impl ToolbarModuleId {
             Self::Pin => "贴图",
             Self::Save => "保存",
             Self::Copy => "复制",
+            Self::Close => "关闭",
         }
     }
 
@@ -702,7 +709,7 @@ impl ToolbarModuleId {
             | Self::Stitch
             | Self::LiveWindowPin
             | Self::Print => "进阶工具",
-            Self::Pin | Self::Save | Self::Copy => "输出操作",
+            Self::Pin | Self::Save | Self::Copy | Self::Close => "输出操作",
         }
     }
 
@@ -735,7 +742,7 @@ impl ToolbarModuleId {
             | Self::Stitch
             | Self::LiveWindowPin
             | Self::Print => 3,
-            Self::Pin | Self::Save | Self::Copy => 4,
+            Self::Pin | Self::Save | Self::Copy | Self::Close => 4,
         }
     }
 
@@ -771,6 +778,7 @@ impl ToolbarModuleId {
             Self::Pin => "Ctrl+T",
             Self::Save => "Ctrl+S",
             Self::Copy => "Enter",
+            Self::Close => "Esc",
         }
     }
 }
@@ -841,7 +849,8 @@ impl ToolbarModulesConfig {
                 | ToolbarModuleId::Translate
                 | ToolbarModuleId::Pin
                 | ToolbarModuleId::Save
-                | ToolbarModuleId::Copy => ToolbarModuleVisibility::Visible,
+                | ToolbarModuleId::Copy
+                | ToolbarModuleId::Close => ToolbarModuleVisibility::Visible,
                 _ => ToolbarModuleVisibility::InMoreMenu,
             },
             ToolbarPreset::UltraClean => match id {
@@ -853,7 +862,8 @@ impl ToolbarModulesConfig {
                 | ToolbarModuleId::Ocr
                 | ToolbarModuleId::Translate
                 | ToolbarModuleId::Pin
-                | ToolbarModuleId::Copy => ToolbarModuleVisibility::Visible,
+                | ToolbarModuleId::Copy
+                | ToolbarModuleId::Close => ToolbarModuleVisibility::Visible,
                 _ => ToolbarModuleVisibility::InMoreMenu,
             },
             ToolbarPreset::FullPro => match id {
@@ -877,7 +887,8 @@ impl ToolbarModulesConfig {
                 | ToolbarModuleId::Stitch
                 | ToolbarModuleId::Pin
                 | ToolbarModuleId::Save
-                | ToolbarModuleId::Copy => ToolbarModuleVisibility::Visible,
+                | ToolbarModuleId::Copy
+                | ToolbarModuleId::Close => ToolbarModuleVisibility::Visible,
                 _ => ToolbarModuleVisibility::InMoreMenu,
             },
         }
@@ -913,10 +924,21 @@ impl ToolbarModulesConfig {
         }
         for (idx, &id) in ToolbarModuleId::ALL.iter().enumerate() {
             if !seen[idx] {
-                out.push(ToolbarModuleEntry {
+                let entry = ToolbarModuleEntry {
                     id,
                     visibility: Self::default_visibility_for(self.preset, id),
-                });
+                };
+                // Place newly introduced `Close` right next to `Copy` on legacy configs so existing
+                // users immediately get the red `×` close button without resetting their toolbar.
+                if id == ToolbarModuleId::Close {
+                    if let Some(copy_pos) =
+                        out.iter().position(|e| e.id == ToolbarModuleId::Copy)
+                    {
+                        out.insert(copy_pos + 1, entry);
+                        continue;
+                    }
+                }
+                out.push(entry);
             }
         }
         out
@@ -1356,6 +1378,35 @@ pub enum HighlighterAngleMode {
     EightWayOctagonal,
 }
 
+/// Default mosaic coverage shape (`涂抹画笔` vs `拖动方框`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MosaicShape {
+    #[default]
+    Brush,
+    Rect,
+}
+
+/// Default mosaic privacy effect (`马赛克` / `模糊` / `纯色` / `擦除`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MosaicMode {
+    #[default]
+    Pixelate,
+    GaussianBlur,
+    SolidFill,
+    SmartErase,
+}
+
+impl MosaicMode {
+    pub const fn to_mosaic_effect(self, solid_color: RgbaColor) -> crate::annotation::MosaicEffect {
+        match self {
+            Self::Pixelate => crate::annotation::MosaicEffect::Pixelate,
+            Self::GaussianBlur => crate::annotation::MosaicEffect::GaussianBlur,
+            Self::SolidFill => crate::annotation::MosaicEffect::SolidFill { color: solid_color },
+            Self::SmartErase => crate::annotation::MosaicEffect::SmartErase,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnnotationSettings {
@@ -1387,6 +1438,10 @@ pub struct AnnotationSettings {
     pub highlighter_angle_mode: HighlighterAngleMode,
     pub text_wrap_mode: TextWrapMode,
     pub rect_eraser_secondary_edit: bool,
+    #[serde(default)]
+    pub default_mosaic_shape: MosaicShape,
+    #[serde(default)]
+    pub default_mosaic_mode: MosaicMode,
     pub auto_mosaic_privacy_enabled: bool,
     pub auto_add_watermark: bool,
 }
@@ -1437,6 +1492,8 @@ impl Default for AnnotationSettings {
             highlighter_angle_mode: HighlighterAngleMode::AnyAngle,
             text_wrap_mode: TextWrapMode::NoWrap,
             rect_eraser_secondary_edit: false,
+            default_mosaic_shape: MosaicShape::Brush,
+            default_mosaic_mode: MosaicMode::Pixelate,
             auto_mosaic_privacy_enabled: true,
             auto_add_watermark: false,
         }
@@ -3204,7 +3261,7 @@ disable_in_fullscreen_games = false
         assert_eq!(tm.preset, ToolbarPreset::MinimalDaily);
         assert_eq!(tm.icon_size_px, 22);
         assert_eq!(tm.clamped_icon_size(), 22.0);
-        assert_eq!(ToolbarModuleId::ALL.len(), 30);
+        assert_eq!(ToolbarModuleId::ALL.len(), 31);
 
         let minimal_visible = tm.visible_modules();
         assert_eq!(
@@ -3223,6 +3280,7 @@ disable_in_fullscreen_games = false
                 ToolbarModuleId::Pin,
                 ToolbarModuleId::Save,
                 ToolbarModuleId::Copy,
+                ToolbarModuleId::Close,
             ]
         );
         assert_eq!(tm.more_menu_modules().len(), 17);
@@ -3241,18 +3299,20 @@ disable_in_fullscreen_games = false
                 ToolbarModuleId::Translate,
                 ToolbarModuleId::Pin,
                 ToolbarModuleId::Copy,
+                ToolbarModuleId::Close,
             ]
         );
         assert_eq!(ultra.more_menu_modules().len(), 21);
 
         // FullPro preset
         let pro = ToolbarModulesConfig::for_preset(ToolbarPreset::FullPro);
-        assert_eq!(pro.visible_modules().len(), 21);
+        assert_eq!(pro.visible_modules().len(), 22);
         assert_eq!(pro.more_menu_modules().len(), 9);
         assert!(pro.visible_modules().contains(&ToolbarModuleId::LongShot));
         assert!(pro.visible_modules().contains(&ToolbarModuleId::ScreenRecord));
         assert!(pro.visible_modules().contains(&ToolbarModuleId::TableOcr));
         assert!(pro.visible_modules().contains(&ToolbarModuleId::Stitch));
+        assert!(pro.visible_modules().contains(&ToolbarModuleId::Close));
 
         // Normalization guarantees every ToolbarModuleId appears exactly once
         let partial = ToolbarModulesConfig {
@@ -3349,5 +3409,88 @@ show_info_bar = false
             legacy_parsed.screenshot.toolbar_modules.preset,
             ToolbarPreset::MinimalDaily
         );
+    }
+
+    #[test]
+    fn mosaic_default_shape_and_mode_serde_roundtrip_and_compat() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.annotation.default_mosaic_shape, MosaicShape::Brush);
+        assert_eq!(cfg.annotation.default_mosaic_mode, MosaicMode::Pixelate);
+
+        cfg.annotation.default_mosaic_shape = MosaicShape::Rect;
+        cfg.annotation.default_mosaic_mode = MosaicMode::GaussianBlur;
+        let toml_text = cfg.to_toml_string().unwrap();
+        let reparsed = AppConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(reparsed.annotation.default_mosaic_shape, MosaicShape::Rect);
+        assert_eq!(
+            reparsed.annotation.default_mosaic_mode,
+            MosaicMode::GaussianBlur
+        );
+
+        let legacy_json: AnnotationSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_json.default_mosaic_shape, MosaicShape::Brush);
+        assert_eq!(legacy_json.default_mosaic_mode, MosaicMode::Pixelate);
+    }
+
+    #[test]
+    fn legacy_toolbar_config_migrates_close_button_visible_next_to_copy_and_skipped_version_roundtrips() {
+        // Legacy v0.3.0 config with Custom preset and NO `Close` entry
+        let mut legacy_modules: Vec<ToolbarModuleEntry> = ToolbarModuleId::ALL
+            .iter()
+            .copied()
+            .filter(|&id| id != ToolbarModuleId::Close)
+            .map(|id| ToolbarModuleEntry {
+                id,
+                visibility: if matches!(id, ToolbarModuleId::Pin | ToolbarModuleId::Copy | ToolbarModuleId::Arrow) {
+                    ToolbarModuleVisibility::Visible
+                } else {
+                    ToolbarModuleVisibility::InMoreMenu
+                },
+            })
+            .collect();
+        // Put `Copy` in the middle to confirm `Close` inserts right beside `Copy`, not just at the tail
+        let copy_pos = legacy_modules
+            .iter()
+            .position(|e| e.id == ToolbarModuleId::Copy)
+            .unwrap();
+        let copy_entry = legacy_modules.remove(copy_pos);
+        legacy_modules.insert(5, copy_entry);
+
+        let legacy_tm = ToolbarModulesConfig {
+            icon_size_px: 22,
+            preset: ToolbarPreset::Custom,
+            modules: legacy_modules,
+        };
+        assert_eq!(
+            legacy_tm.visibility_of(ToolbarModuleId::Close),
+            ToolbarModuleVisibility::Visible
+        );
+        let norm = legacy_tm.normalized_modules();
+        let norm_copy = norm.iter().position(|e| e.id == ToolbarModuleId::Copy).unwrap();
+        let norm_close = norm.iter().position(|e| e.id == ToolbarModuleId::Close).unwrap();
+        assert_eq!(norm_close, norm_copy + 1);
+        assert_eq!(norm[norm_close].visibility, ToolbarModuleVisibility::Visible);
+        let vis = legacy_tm.visible_modules();
+        assert!(vis.contains(&ToolbarModuleId::Close));
+
+        // Explicit user preference hiding Close is respected
+        let mut hidden_tm = legacy_tm.clone();
+        hidden_tm.set_visibility(ToolbarModuleId::Close, ToolbarModuleVisibility::Hidden);
+        assert_eq!(
+            hidden_tm.visibility_of(ToolbarModuleId::Close),
+            ToolbarModuleVisibility::Hidden
+        );
+        assert!(!hidden_tm.visible_modules().contains(&ToolbarModuleId::Close));
+
+        // SystemSettings.skipped_version defaults to None and roundtrips cleanly
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.system.skipped_version, None);
+        cfg.system.skipped_version = Some("0.3.2".into());
+        let toml_text = cfg.to_toml_string().unwrap();
+        let reparsed = AppConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(reparsed.system.skipped_version.as_deref(), Some("0.3.2"));
+
+        let legacy_sys = AppConfig::from_toml_str("[system]\nui_language = \"zh-CN\"\n").unwrap();
+        assert_eq!(legacy_sys.system.skipped_version, None);
     }
 }

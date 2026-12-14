@@ -1028,6 +1028,38 @@ impl OverlayState {
         ));
     }
 
+    /// Trigger a sleek transient cursor HUD toast when switching Mosaic coverage shape
+    /// (`"马赛克 · 拖动方框"` / `"马赛克 · 涂抹画笔"`).
+    pub fn show_mosaic_shape_toast(&mut self) {
+        let msg = if self.tool_style.mosaic_is_rect {
+            "马赛克 · 拖动方框"
+        } else {
+            "马赛克 · 涂抹画笔"
+        };
+        self.wheel_hud = Some(WheelHudState::new_toast(
+            "",
+            msg,
+            self.config.appearance.accent_color,
+        ));
+    }
+
+    pub fn pending_smart_erase_ids(&self) -> &[AnnotationId] {
+        &self.pending_smart_erase_ids
+    }
+
+    fn clear_selected_mosaic_if_any(&mut self) {
+        if let Some(sel_id) = self.scene.selected_id {
+            let is_mosaic = self
+                .scene
+                .items
+                .iter()
+                .any(|it| it.id == sel_id && matches!(it.kind, AnnotationKind::Mosaic(_)));
+            if is_mosaic {
+                self.scene.selected_id = None;
+            }
+        }
+    }
+
     /// Apply async UIA hierarchy pushed via [`WM_APP_UIA_READY`].
     pub fn apply_async_uia(&mut self, rects: Vec<PhysicalRect>) -> bool {
         if let Some(origin) = self.hover_suppress_origin {
@@ -1530,6 +1562,15 @@ impl OverlayState {
         qr_text: Option<String>,
         monitor_frames: &[(MonitorInfo, BgraFrame)],
     ) {
+        if action == ShotAction::Close && picked_color.is_none() && qr_text.is_none() {
+            // Immediate 1-click capture cancellation (bypasses confirm_key_close,
+            // open popovers, inline edits, and multi-step right-click undo).
+            self.pending_close_confirm = false;
+            self.show_secondary_drawer = false;
+            self.outcome = None;
+            self.cancelled = true;
+            return;
+        }
         self.commit_all_inline_edits();
         // Auto-close an in-progress capture polyline if >= 3 vertices placed
         if self.active_polyline_verts.len() >= 3 {
@@ -1538,10 +1579,6 @@ impl OverlayState {
         // Auto-commit an in-progress annotation polyline if >= 2 vertices placed
         if self.active_ann_polyline_verts.len() >= 2 {
             self.finish_annotation_polyline();
-        }
-        if action == ShotAction::Close && picked_color.is_none() && qr_text.is_none() {
-            self.cancelled = true;
-            return;
         }
         if self.region.is_empty() {
             if let Some(hr) = self.hover_rect {
@@ -2562,11 +2599,18 @@ impl OverlayState {
         }
 
         // `screenshot.toggle_ui_detect` (default Tab):
-        // - If an annotation tool is active: cycle tool variant (and for Polyline toggle arrow endpoint!)
+        // - If Mosaic tool is active: toggle `涂抹画笔` <-> `拖动方框` instantaneously + HUD toast!
+        // - If another annotation tool is active: cycle tool variant (and for Polyline toggle arrow endpoint!)
         // - If NO annotation tool is active: toggle DetectElements <-> WindowsOnly and re-query UIA (`P0-01`)!
         if self.matches_shot("toggle_ui_detect", vk, mods, is_numpad) {
             if let Some(active) = self.tool_style.active_tool {
-                if active == AnnotationToolKind::Polyline {
+                if active == AnnotationToolKind::Mosaic {
+                    self.tool_style.mosaic_is_rect = !self.tool_style.mosaic_is_rect;
+                    if !self.tool_style.mosaic_is_rect {
+                        self.clear_selected_mosaic_if_any();
+                    }
+                    self.show_mosaic_shape_toast();
+                } else if active == AnnotationToolKind::Polyline {
                     self.tool_style.cycle_polyline_end_marker();
                 } else {
                     self.tool_style.cycle_variant();
@@ -3082,6 +3126,10 @@ impl OverlayState {
                     }
                     Some(AnnotationToolKind::Mosaic) => {
                         self.tool_style.mosaic_is_rect = !self.tool_style.mosaic_is_rect;
+                        if !self.tool_style.mosaic_is_rect {
+                            self.clear_selected_mosaic_if_any();
+                        }
+                        self.show_mosaic_shape_toast();
                     }
                     Some(AnnotationToolKind::AutoMosaic) => {
                         self.tool_style.auto_mosaic_sync_similar =
@@ -3199,13 +3247,30 @@ impl OverlayState {
                     _ => MosaicEffect::SmartErase,
                 };
                 self.sync_selected_annotation_live(false);
+                if matches!(self.tool_style.mosaic_effect, MosaicEffect::SmartErase) {
+                    if let Some(sel_id) = self.scene.selected_id {
+                        let is_mosaic = self.scene.items.iter().any(|it| {
+                            it.id == sel_id && matches!(it.kind, AnnotationKind::Mosaic(_))
+                        });
+                        if is_mosaic && !self.pending_smart_erase_ids.contains(&sel_id) {
+                            self.pending_smart_erase_ids.push(sel_id);
+                        }
+                    }
+                }
                 if self.tool_style.active_tool == Some(AnnotationToolKind::AutoMosaic) {
                     self.sync_live_auto_mosaic_style();
                 }
                 self.recompute_toolbar();
             }
             ToolbarCommand::SetMosaicRectMode(is_rect) => {
+                let changed = self.tool_style.mosaic_is_rect != is_rect;
                 self.tool_style.mosaic_is_rect = is_rect;
+                if !is_rect {
+                    self.clear_selected_mosaic_if_any();
+                }
+                if changed {
+                    self.show_mosaic_shape_toast();
+                }
                 self.recompute_toolbar();
             }
             ToolbarCommand::SetHighlighterRectMode(is_rect) => {
@@ -3628,7 +3693,11 @@ impl OverlayState {
                 }
 
                 // 4b. Secondary editing handles on currently selected annotation (`P1-01`)
-                if self.secondary_edit_allows(tool) {
+                //     Note: In Mosaic Brush mode (`!mosaic_is_rect`), skip rect body hit-testing so
+                //     freehand painting never accidentally drags an existing Mosaic Rect or flips modes!
+                let allow_secondary = self.secondary_edit_allows(tool)
+                    && !(tool == AnnotationToolKind::Mosaic && !self.tool_style.mosaic_is_rect);
+                if allow_secondary {
                     if let Some((sel_id, chrome_hit)) =
                         self.hit_test_selected_annotation_chrome(local)
                     {
@@ -3748,6 +3817,7 @@ impl OverlayState {
                     return true;
                 }
 
+                self.scene.selected_id = None;
                 self.drag = DragMode::DrawingAnnotation {
                     tool,
                     start_local: local,
@@ -3852,7 +3922,10 @@ impl OverlayState {
             }
             if !sel.is_empty()
                 && !self.toolbar_layout.contains_point(pt)
-                && self.tool_style.active_tool.is_some_and(|t| self.secondary_edit_allows(t))
+                && self.tool_style.active_tool.is_some_and(|t| {
+                    self.secondary_edit_allows(t)
+                        && !(t == AnnotationToolKind::Mosaic && !self.tool_style.mosaic_is_rect)
+                })
             {
                 let local = PointF::new((pt.x - sel.x) as f32, (pt.y - sel.y) as f32);
                 let filter = match self.config.annotation.secondary_edit_mode {
@@ -3994,6 +4067,8 @@ impl OverlayState {
                     local.x = local.x.clamp(0.0, sel.width as f32);
                     local.y = local.y.clamp(0.0, sel.height as f32);
                 }
+                let mosaic_is_rect = self.tool_style.mosaic_is_rect;
+                let eraser_is_rect = self.tool_style.eraser_is_rect;
                 let constrained = apply_shift_draw_constraint(
                     tool,
                     start,
@@ -4001,31 +4076,33 @@ impl OverlayState {
                     mods.shift,
                     self.config.annotation.pencil_shift_snap,
                     self.config.annotation.highlighter_angle_mode,
+                    mosaic_is_rect,
+                    eraser_is_rect,
                 );
                 *current_local = constrained;
-                if mods.shift
-                    && matches!(
-                        tool,
-                        AnnotationToolKind::Pencil
-                            | AnnotationToolKind::Mosaic
-                            | AnnotationToolKind::Eraser
-                    )
-                {
-                    points.clear();
-                    points.push(start);
-                    points.push(constrained);
-                } else if points.last().is_none_or(|p| p.distance_to(constrained) >= 2.0) {
-                    // Stage-1 Ink EMA tremor damping for silky freehand Pencil strokes
-                    let pushed = if tool == AnnotationToolKind::Pencil && self.tool_style.pencil_smoothed {
-                        if let Some(&prev) = points.last() {
-                            smooth_ink_ema(prev, constrained)
+                let is_freehand_brush = matches!(tool, AnnotationToolKind::Pencil)
+                    || (tool == AnnotationToolKind::Mosaic && !mosaic_is_rect)
+                    || (tool == AnnotationToolKind::Eraser && !eraser_is_rect);
+                if is_freehand_brush {
+                    if mods.shift {
+                        points.clear();
+                        points.push(start);
+                        points.push(constrained);
+                    } else if points.last().is_none_or(|p| p.distance_to(constrained) >= 2.0) {
+                        // Stage-1 Ink EMA tremor damping for silky freehand Pencil strokes
+                        let pushed = if tool == AnnotationToolKind::Pencil
+                            && self.tool_style.pencil_smoothed
+                        {
+                            if let Some(&prev) = points.last() {
+                                smooth_ink_ema(prev, constrained)
+                            } else {
+                                constrained
+                            }
                         } else {
                             constrained
-                        }
-                    } else {
-                        constrained
-                    };
-                    points.push(pushed);
+                        };
+                        points.push(pushed);
+                    }
                 }
                 // Update proximity auto-dodge immediately when drawing near an inside-docked toolbar
                 let tgt_dodge = self.target_toolbar_dodge_alpha();
@@ -4264,6 +4341,8 @@ impl OverlayState {
                     self.recompute_toolbar();
                     return true;
                 }
+                let mosaic_is_rect = self.tool_style.mosaic_is_rect;
+                let eraser_is_rect = self.tool_style.eraser_is_rect;
                 let final_end = apply_shift_draw_constraint(
                     tool,
                     start_local,
@@ -4271,14 +4350,14 @@ impl OverlayState {
                     mods.shift,
                     self.config.annotation.pencil_shift_snap,
                     self.config.annotation.highlighter_angle_mode,
+                    mosaic_is_rect,
+                    eraser_is_rect,
                 );
-                // Append exact release cursor pixel so EMA-damped strokes terminate precisely under cursor!
-                if matches!(
-                    tool,
-                    AnnotationToolKind::Pencil
-                        | AnnotationToolKind::Mosaic
-                        | AnnotationToolKind::Eraser
-                ) && points.last().is_none_or(|p| p.distance_to(final_end) > 0.5)
+                // Append exact release cursor pixel so freehand strokes terminate precisely under cursor!
+                let is_freehand_brush = matches!(tool, AnnotationToolKind::Pencil)
+                    || (tool == AnnotationToolKind::Mosaic && !mosaic_is_rect)
+                    || (tool == AnnotationToolKind::Eraser && !eraser_is_rect);
+                if is_freehand_brush && points.last().is_none_or(|p| p.distance_to(final_end) > 0.5)
                 {
                     points.push(final_end);
                 }
@@ -4296,7 +4375,12 @@ impl OverlayState {
                         AnnotationKind::Mosaic(m) if matches!(m.effect, MosaicEffect::SmartErase)
                     );
                     let id = self.scene.push(kind);
-                    self.scene.selected_id = Some(id);
+                    let is_editable = self
+                        .scene
+                        .items
+                        .last()
+                        .is_some_and(|it| it.id == id && it.is_secondary_editable());
+                    self.scene.selected_id = is_editable.then_some(id);
                     self.scene_rev = self.scene_rev.wrapping_add(1);
                     if is_smart_erase {
                         self.pending_smart_erase_ids.push(id);
@@ -4354,6 +4438,22 @@ impl OverlayState {
                 self.hover_suppress_origin = None;
                 self.recompute_toolbar();
                 self.maybe_auto_scan_qr_with_host(host, monitor_frames);
+                true
+            }
+            DragMode::MovingAnnotation { id, .. }
+            | DragMode::ResizingAnnotation { id, .. }
+            | DragMode::RotatingAnnotation { id, .. } => {
+                let is_smart_erase = self.scene.items.iter().any(|it| {
+                    it.id == id
+                        && matches!(
+                            &it.kind,
+                            AnnotationKind::Mosaic(m) if matches!(m.effect, MosaicEffect::SmartErase)
+                        )
+                });
+                if is_smart_erase && !self.pending_smart_erase_ids.contains(&id) {
+                    self.pending_smart_erase_ids.push(id);
+                }
+                self.recompute_toolbar();
                 true
             }
             DragMode::None => false,
@@ -4756,10 +4856,24 @@ impl OverlayState {
                 .find(|it| it.id == sel_id && it.visible && it.is_secondary_editable())
                 .map(|it| it.tool_kind())
         });
+        let selected_is_mosaic_rect = self.scene.selected_id.is_some_and(|sel_id| {
+            self.scene.items.iter().any(|it| {
+                it.id == sel_id
+                    && it.visible
+                    && matches!(
+                        &it.kind,
+                        AnnotationKind::Mosaic(m) if matches!(m.region, MosaicRegion::Rect { .. })
+                    )
+            })
+        });
         if let Some(effective_tool) = selected_item_tool.or(self.tool_style.active_tool) {
             if !self.config.annotation.disable_wheel_param_adjust {
                 let saved_active = self.tool_style.active_tool;
+                let saved_mosaic_rect = self.tool_style.mosaic_is_rect;
                 self.tool_style.active_tool = Some(effective_tool);
+                if selected_is_mosaic_rect {
+                    self.tool_style.mosaic_is_rect = true;
+                }
 
                 let reading = if effective_tool == AnnotationToolKind::SerialNumber && mods.ctrl {
                     // Serial Number Ctrl+Wheel: adjusts next sequence number (and selected serial badge with coalesced Undo!)
@@ -4837,6 +4951,9 @@ impl OverlayState {
                 }
 
                 self.tool_style.active_tool = saved_active;
+                if selected_is_mosaic_rect && saved_active != Some(AnnotationToolKind::Mosaic) {
+                    self.tool_style.mosaic_is_rect = saved_mosaic_rect;
+                }
                 self.show_wheel_hud(reading);
                 self.recompute_toolbar();
                 return true;
@@ -5617,22 +5734,27 @@ impl OverlayState {
                     opacity: s.opacity,
                 },
             )),
-            AnnotationToolKind::Mosaic => Some(AnnotationKind::Mosaic(MosaicAnnotation {
-                region: if s.mosaic_is_rect {
-                    MosaicRegion::Rect {
-                        bounds: rect,
-                        corner_radius: s.mosaic_corner_radius,
-                        rotation_deg: 0.0,
-                    }
-                } else {
-                    MosaicRegion::BrushStroke {
-                        points,
-                        width: s.mosaic_brush_width,
-                    }
-                },
-                effect: s.mosaic_effect,
-                strength: s.mosaic_strength,
-            })),
+            AnnotationToolKind::Mosaic => {
+                if s.mosaic_is_rect && (rect.width < 2.0 || rect.height < 2.0) {
+                    return None;
+                }
+                Some(AnnotationKind::Mosaic(MosaicAnnotation {
+                    region: if s.mosaic_is_rect {
+                        MosaicRegion::Rect {
+                            bounds: rect,
+                            corner_radius: s.mosaic_corner_radius,
+                            rotation_deg: 0.0,
+                        }
+                    } else {
+                        MosaicRegion::BrushStroke {
+                            points,
+                            width: s.mosaic_brush_width,
+                        }
+                    },
+                    effect: s.mosaic_effect,
+                    strength: s.mosaic_strength,
+                }))
+            }
             AnnotationToolKind::AutoMosaic => {
                 if rect.width < 2.0 || rect.height < 2.0 {
                     return None;
@@ -5734,16 +5856,22 @@ impl OverlayState {
     /// True when the active drag records every intermediate cursor sample (multi-point freehand strokes).
     #[inline]
     pub fn is_freehand_stroke_drag(&self) -> bool {
-        matches!(
-            self.drag,
-            DragMode::CreatingFreehand { .. }
-                | DragMode::DrawingAnnotation {
-                    tool: AnnotationToolKind::Pencil
-                        | AnnotationToolKind::Mosaic
-                        | AnnotationToolKind::Eraser,
-                    ..
-                }
-        )
+        match self.drag {
+            DragMode::CreatingFreehand { .. } => true,
+            DragMode::DrawingAnnotation {
+                tool: AnnotationToolKind::Pencil,
+                ..
+            } => true,
+            DragMode::DrawingAnnotation {
+                tool: AnnotationToolKind::Mosaic,
+                ..
+            } => !self.tool_style.mosaic_is_rect,
+            DragMode::DrawingAnnotation {
+                tool: AnnotationToolKind::Eraser,
+                ..
+            } => !self.tool_style.eraser_is_rect,
+            _ => false,
+        }
     }
 
     /// Zero-copy borrowed preview for the live GPU renderer: borrows `&[PointF]` directly from
@@ -5868,6 +5996,7 @@ fn snap_point_angle(start: PointF, end: PointF, step_deg: f32) -> PointF {
     PointF::new(start.x + dist * rad.cos(), start.y + dist * rad.sin())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_shift_draw_constraint(
     tool: AnnotationToolKind,
     start: PointF,
@@ -5875,17 +6004,20 @@ fn apply_shift_draw_constraint(
     shift: bool,
     pencil_snap: PencilSnapAngle,
     hl_angle: HighlighterAngleMode,
+    mosaic_is_rect: bool,
+    eraser_is_rect: bool,
 ) -> PointF {
+    let constrain_square = |start: PointF, end: PointF| {
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let side = dx.abs().max(dy.abs());
+        PointF::new(
+            start.x + if dx >= 0.0 { side } else { -side },
+            start.y + if dy >= 0.0 { side } else { -side },
+        )
+    };
     match tool {
-        AnnotationToolKind::Geometry if shift => {
-            let dx = end.x - start.x;
-            let dy = end.y - start.y;
-            let side = dx.abs().max(dy.abs());
-            PointF::new(
-                start.x + if dx >= 0.0 { side } else { -side },
-                start.y + if dy >= 0.0 { side } else { -side },
-            )
-        }
+        AnnotationToolKind::Geometry if shift => constrain_square(start, end),
         AnnotationToolKind::Arrow if shift => snap_point_angle(start, end, 45.0),
         AnnotationToolKind::Highlighter
             if shift || hl_angle == HighlighterAngleMode::EightWayOctagonal =>
@@ -5907,8 +6039,19 @@ fn apply_shift_draw_constraint(
                 end
             }
         }
-        AnnotationToolKind::Mosaic | AnnotationToolKind::Eraser if shift => {
-            snap_point_angle(start, end, 45.0)
+        AnnotationToolKind::Mosaic if shift => {
+            if mosaic_is_rect {
+                constrain_square(start, end)
+            } else {
+                snap_point_angle(start, end, 45.0)
+            }
+        }
+        AnnotationToolKind::Eraser if shift => {
+            if eraser_is_rect {
+                constrain_square(start, end)
+            } else {
+                snap_point_angle(start, end, 45.0)
+            }
         }
         _ => end,
     }
@@ -6970,6 +7113,9 @@ fn spawn_pending_smart_erase_jobs(session: &mut ActiveModalSession<'_>) {
     let notify_hwnd_raw = session.focus_hwnd.0 as isize;
 
     for id in ids {
+        for win in &mut session.windows {
+            win.cache.inpaint_patches.remove(&id);
+        }
         let Some((region, strength)) = session
             .state
             .scene

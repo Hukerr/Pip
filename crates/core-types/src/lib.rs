@@ -21,10 +21,10 @@ pub use color::{format_color_template, parse_color_text, ColorFormatEntry, RgbaC
 pub use command::{AppCommand, AppEvent, ExportFormat, ExportOptions, ShotAction, SpecialRect};
 pub use config::{
     AppConfig, BuiltInShortcutsConfig, BuiltinShortcutsConfig, KeyChord, MouseButtonKind,
-    MouseChord, MouseTrigger, PinMouseAction, PinMouseBindings, PinMouseConfig, ResidencyProfile,
-    ShortcutsAndActionsSettings, ShortcutsConfig, ToolbarModuleEntry, ToolbarModuleId,
-    ToolbarModuleVisibility, ToolbarModulesConfig, ToolbarPreset, TranslationSettings,
-    TranslationSystemSettings,
+    MouseChord, MouseTrigger, PinMouseAction, PinMouseBindings, PinMouseConfig, ReleaseChannel,
+    ResidencyProfile, ShortcutsAndActionsSettings, ShortcutsConfig, ToolbarModuleEntry,
+    ToolbarModuleId, ToolbarModuleVisibility, ToolbarModulesConfig, ToolbarPreset,
+    TranslationSettings, TranslationSystemSettings, UpdatePolicy,
 };
 pub use frame::{BgraFrame, HdrFilterMode, ImageTransform, PixelFormat, RgbaFrame};
 pub use geometry::{

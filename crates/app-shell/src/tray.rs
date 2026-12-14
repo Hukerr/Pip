@@ -49,6 +49,7 @@ const CMD_CLEAR_PIN_HISTORY: u32 = 2014;
 const CMD_SETTINGS: u32 = 2015;
 const CMD_TRIM_MEMORY: u32 = 2016;
 const CMD_EXIT: u32 = 2017;
+const CMD_CHECK_UPDATES: u32 = 2019;
 const CMD_SWITCH_GROUP_BASE: u32 = 3000;
 const CMD_CUSTOM_ACTION_BASE: u32 = 5000;
 
@@ -74,6 +75,7 @@ pub enum TrayMenuAction {
     ClearRegionHistory,
     ClearPinHistory,
     RunCustomScript(String),
+    CheckForUpdates,
 }
 
 /// Enable Windows 10/11 dark-mode system popup menus via `uxtheme.dll` ordinals 135 & 136
@@ -434,6 +436,7 @@ impl TrayIcon {
                 &format!("释放空闲内存 ({:.1} MB)", state.memory_ws_mb),
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append(hmenu, MF_STRING, CMD_CHECK_UPDATES as usize, "检查更新...");
             append(hmenu, MF_STRING, CMD_SETTINGS as usize, "设置...");
             append(hmenu, MF_STRING, CMD_EXIT as usize, "退出瞬贴");
 
@@ -529,6 +532,7 @@ fn map_menu_cmd(cmd: u32, state: &TrayMenuState) -> Option<TrayMenuAction> {
         CMD_CLEAR_SHOT_HISTORY => Some(TrayMenuAction::ClearScreenshotHistory),
         CMD_CLEAR_REGION_HISTORY => Some(TrayMenuAction::ClearRegionHistory),
         CMD_CLEAR_PIN_HISTORY => Some(TrayMenuAction::ClearPinHistory),
+        CMD_CHECK_UPDATES => Some(TrayMenuAction::CheckForUpdates),
         CMD_SETTINGS => Some(TrayMenuAction::Command(AppCommand::OpenSettingsWindow {
             initial_tab: None,
         })),
@@ -652,6 +656,10 @@ mod tests {
         assert_eq!(
             map_menu_cmd(CMD_SWITCH_GROUP_CYCLE, &state),
             Some(TrayMenuAction::Command(AppCommand::SwitchPinGroup))
+        );
+        assert_eq!(
+            map_menu_cmd(CMD_CHECK_UPDATES, &state),
+            Some(TrayMenuAction::CheckForUpdates)
         );
         assert_eq!(
             map_menu_cmd(CMD_EXIT, &state),

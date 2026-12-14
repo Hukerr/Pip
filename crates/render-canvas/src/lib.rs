@@ -15,7 +15,7 @@ pub mod stitch_canvas;
 pub mod text_raster;
 pub mod toolbar;
 
-pub use compositor::composite_annotations;
+pub use compositor::{composite_annotations, mosaic_blur_sigma, mosaic_pixel_block_px};
 pub use error::RenderError;
 pub use export::{export_image_bytes, export_image_to_file};
 pub use gpu_annot::{
@@ -31,8 +31,8 @@ pub use overlay::{
 };
 pub use stitch_canvas::{render_stitch_canvas, resize_rgba_frame};
 pub use toolbar::{
-    compute_loupe_position_hysteresis, compute_magnifier_metrics, render_toolbar_preview_png,
-    step_nonlinear_stroke_width, ActiveToolStyle, LoupeQuadrant, ToolbarButton, ToolbarCommand,
-    ToolbarComputeParams, ToolbarIconKind, ToolbarLayout, WheelHudReading, CURATED_COMMON_PALETTE,
-    CURATED_HIGHLIGHTER_PALETTE, STROKE_WIDTH_STEPS,
+    compute_loupe_position_hysteresis, compute_magnifier_metrics, render_mosaic_preview_png,
+    render_toolbar_preview_png, step_nonlinear_stroke_width, ActiveToolStyle, LoupeQuadrant,
+    ToolbarButton, ToolbarCommand, ToolbarComputeParams, ToolbarIconKind, ToolbarLayout,
+    WheelHudReading, CURATED_COMMON_PALETTE, CURATED_HIGHLIGHTER_PALETTE, STROKE_WIDTH_STEPS,
 };

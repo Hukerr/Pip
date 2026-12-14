@@ -5,6 +5,7 @@
 //! live cursor brush rings, ghost serial badges, and transient Liquid Glass wheel HUD pills
 //! directly onto each monitor's `ID2D1DeviceContext` in `< 0.35 ms/frame`.
 
+use crate::compositor::{mosaic_blur_sigma, mosaic_pixel_block_px};
 use crate::toolbar::{d2d_color, d2d_pt, to_local_rect};
 use core_types::annotation::{
     format_serial_number, AnnotationId, AnnotationKind, AnnotationScene,
@@ -29,8 +30,8 @@ use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_BLEND_MODE_MULTIPLY,
     D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
-    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+    D2D1_FILL_MODE_WINDING, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1Blend, CLSID_D2D1Crop, CLSID_D2D1GaussianBlur, ID2D1Bitmap, ID2D1Bitmap1,
@@ -45,7 +46,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_WRAP,
     D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND,
     D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4,
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
@@ -440,6 +442,7 @@ pub struct WheelHudState {
     pub progress: f32,
     pub accent_color: RgbaColor,
     pub is_opacity_mode: bool,
+    pub show_progress: bool,
     pub updated_at: Instant,
 }
 
@@ -462,6 +465,24 @@ impl WheelHudState {
             progress: progress.clamp(0.0, 1.0),
             accent_color,
             is_opacity_mode,
+            show_progress: true,
+            updated_at: Instant::now(),
+        }
+    }
+
+    /// Compact Liquid Glass cursor mode-switch toast (e.g., `"马赛克 · 拖动方框"` / `"马赛克 · 涂抹画笔"`).
+    pub fn new_toast(
+        label: &'static str,
+        value_text: impl Into<String>,
+        accent_color: RgbaColor,
+    ) -> Self {
+        Self {
+            label,
+            value_text: value_text.into(),
+            progress: 1.0,
+            accent_color,
+            is_opacity_mode: false,
+            show_progress: false,
             updated_at: Instant::now(),
         }
     }
@@ -593,7 +614,7 @@ pub struct MonitorRenderCache {
     pub stroke_styles: HashMap<(u8, u8, u8, u16), ID2D1StrokeStyle1>,
     pub annot_cache: HashMap<AnnotationId, CachedGpuAnnotation>,
     pub widened_masks: HashMap<(AnnotationId, u64), ID2D1PathGeometry>,
-    pub pixelate_tiles: HashMap<(u8, PhysicalRect), ID2D1Bitmap1>,
+    pub pixelate_tiles: HashMap<(u8, PhysicalRect, bool), ID2D1Bitmap1>,
     pub inpaint_patches: HashMap<AnnotationId, (D2D_RECT_F, ID2D1Bitmap1)>,
     pub spotlight_cache: Option<(u64, ID2D1PathGeometry, ID2D1PathGeometry)>,
     pub watermark_cache: Option<(u64, ID2D1Bitmap1, ID2D1BitmapBrush1)>,
@@ -1005,8 +1026,10 @@ pub fn prepare_scene_gpu_caches(
         mon_h
     };
 
-    // Prune stale pixelate tiles when selection moves/resizes
-    cache.pixelate_tiles.retain(|&(_, r), _| r == sel);
+    // Prune stale pixelate tiles when selection moves/resizes or history source toggles
+    cache
+        .pixelate_tiles
+        .retain(|&(_, r, h), _| r == sel && h == source_is_history);
 
     let mut target_switched = false;
 
@@ -1016,7 +1039,7 @@ pub fn prepare_scene_gpu_caches(
             AnnotationKind::Mosaic(m) => {
                 match m.effect {
                     MosaicEffect::Pixelate => {
-                        let key = (m.strength, sel);
+                        let key = (m.strength, sel, source_is_history);
                         if !cache.pixelate_tiles.contains_key(&key) {
                             if let Ok(tile) = unsafe {
                                 build_pixelate_tile_gpu(d2d, &src_bmp, src_bounds, m.strength)
@@ -1083,7 +1106,7 @@ pub fn prepare_scene_gpu_caches(
                 }
                 match am.effect {
                     MosaicEffect::Pixelate => {
-                        let key = (am.strength, sel);
+                        let key = (am.strength, sel, source_is_history);
                         if !cache.pixelate_tiles.contains_key(&key) {
                             if let Ok(tile) = unsafe {
                                 build_pixelate_tile_gpu(d2d, &src_bmp, src_bounds, am.strength)
@@ -1224,7 +1247,7 @@ pub fn prepare_scene_gpu_caches(
                 strength,
             } => match effect {
                 MosaicEffect::Pixelate => {
-                    let key = (*strength, sel);
+                    let key = (*strength, sel, source_is_history);
                     if !cache.pixelate_tiles.contains_key(&key) {
                         if let Ok(tile) = unsafe {
                             build_pixelate_tile_gpu(d2d, &src_bmp, src_bounds, *strength)
@@ -1273,7 +1296,7 @@ pub fn prepare_scene_gpu_caches(
             },
             LivePreviewRef::Owned(AnnotationKind::Mosaic(m)) => match m.effect {
                 MosaicEffect::Pixelate => {
-                    let key = (m.strength, sel);
+                    let key = (m.strength, sel, source_is_history);
                     if !cache.pixelate_tiles.contains_key(&key) {
                         if let Ok(tile) = unsafe {
                             build_pixelate_tile_gpu(d2d, &src_bmp, src_bounds, m.strength)
@@ -1328,7 +1351,7 @@ pub fn prepare_scene_gpu_caches(
                 if am.detections.iter().any(|d| d.masked) {
                     match am.effect {
                         MosaicEffect::Pixelate => {
-                            let key = (am.strength, sel);
+                            let key = (am.strength, sel, source_is_history);
                             if !cache.pixelate_tiles.contains_key(&key) {
                                 if let Ok(tile) = unsafe {
                                     build_pixelate_tile_gpu(d2d, &src_bmp, src_bounds, am.strength)
@@ -1495,9 +1518,7 @@ unsafe fn build_pixelate_tile_gpu(
     src_region: D2D_RECT_F,
     strength: u8,
 ) -> windows::core::Result<ID2D1Bitmap1> {
-    let block = (((strength.clamp(1, 100) as f32 / 100.0) * 28.0) + 4.0)
-        .round()
-        .max(2.0);
+    let block = mosaic_pixel_block_px(strength) as f32;
     let sel_w = (src_region.right - src_region.left).max(1.0);
     let sel_h = (src_region.bottom - src_region.top).max(1.0);
     let small_w = (sel_w / block).ceil().max(1.0) as u32;
@@ -1539,7 +1560,7 @@ unsafe fn build_pixelate_tile_gpu(
             src_bitmap,
             Some(&dst),
             1.0,
-            D2D1_INTERPOLATION_MODE_LINEAR,
+            D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
             Some(&src_region),
             None,
         );
@@ -1561,7 +1582,7 @@ unsafe fn build_gaussian_blur_roi_gpu(
     max_h: f32,
     strength: u8,
 ) -> windows::core::Result<(D2D_RECT_F, ID2D1Bitmap1)> {
-    let sigma = 1.0 + (strength.clamp(1, 100) as f32 / 100.0) * 16.0;
+    let sigma = mosaic_blur_sigma(strength);
     let pad = (sigma * 3.0).ceil().min(48.0);
     let padded = D2D_RECT_F {
         left: (roi_src.left - pad).floor().max(0.0),
@@ -1571,8 +1592,8 @@ unsafe fn build_gaussian_blur_roi_gpu(
     };
     let out_x = roi_src.left.floor().max(0.0);
     let out_y = roi_src.top.floor().max(0.0);
-    let out_w = (roi_src.right.ceil() - out_x).clamp(1.0, max_w.max(1.0)) as u32;
-    let out_h = (roi_src.bottom.ceil() - out_y).clamp(1.0, max_h.max(1.0)) as u32;
+    let out_w = (roi_src.right.ceil().min(max_w) - out_x).max(1.0) as u32;
+    let out_h = (roi_src.bottom.ceil().min(max_h) - out_y).max(1.0) as u32;
 
     let crop_vec: [f32; 4] = [padded.left, padded.top, padded.right, padded.bottom];
     let src_img: ID2D1Image = src_bitmap.cast()?;
@@ -1668,7 +1689,7 @@ unsafe fn render_gaussian_blur_roi_into_scratch(
     strength: u8,
     cache: &mut MonitorRenderCache,
 ) -> windows::core::Result<(D2D_RECT_F, D2D_RECT_F)> {
-    let sigma = 1.0 + (strength.clamp(1, 100) as f32 / 100.0) * 16.0;
+    let sigma = mosaic_blur_sigma(strength);
     let pad = (sigma * 3.0).ceil().min(48.0);
     let padded = D2D_RECT_F {
         left: (roi_src.left - pad).floor().max(0.0),
@@ -1678,8 +1699,8 @@ unsafe fn render_gaussian_blur_roi_into_scratch(
     };
     let out_x = roi_src.left.floor().max(0.0);
     let out_y = roi_src.top.floor().max(0.0);
-    let out_w = (roi_src.right.ceil() - out_x).clamp(1.0, max_w.max(1.0)) as u32;
-    let out_h = (roi_src.bottom.ceil() - out_y).clamp(1.0, max_h.max(1.0)) as u32;
+    let out_w = (roi_src.right.ceil().min(max_w) - out_x).max(1.0) as u32;
+    let out_h = (roi_src.bottom.ceil().min(max_h) - out_y).max(1.0) as u32;
 
     let crop_vec: [f32; 4] = [padded.left, padded.top, padded.right, padded.bottom];
     let src_img: ID2D1Image = src_bitmap.cast()?;
@@ -3868,13 +3889,17 @@ fn draw_mosaic_gpu(
         return;
     };
     let bounds_d2d = rectf_to_d2d(bbox);
+    let source_is_history = cache.history_override_bmp.is_some();
 
     match m.effect {
         MosaicEffect::SolidFill { color } => unsafe {
             d2d.FillGeometry(&mask_geo, cache.brush(color, 1.0), None);
         },
         MosaicEffect::Pixelate => {
-            if let Some(tile) = cache.pixelate_tiles.get(&(m.strength, sel)) {
+            if let Some(tile) = cache
+                .pixelate_tiles
+                .get(&(m.strength, sel, source_is_history))
+            {
                 let sel_dst = D2D_RECT_F {
                     left: 0.0,
                     top: 0.0,
@@ -3966,6 +3991,28 @@ fn draw_mosaic_gpu(
             }
         }
     }
+
+    // Crisp dual-contrast dashed outline ONLY while actively dragging out a `MosaicRegion::Rect`
+    if is_preview
+        && matches!(m.region, MosaicRegion::Rect { .. })
+        && !matches!(m.effect, MosaicEffect::SmartErase)
+    {
+        let dash = cache.get_ui_dash_style(factory, 4.0, 3.0);
+        unsafe {
+            d2d.DrawGeometry(
+                &mask_geo,
+                cache.brush(RgbaColor::BLACK, 0.55),
+                2.0,
+                dash.as_deref(),
+            );
+            d2d.DrawGeometry(
+                &mask_geo,
+                cache.brush(RgbaColor::WHITE, 0.92),
+                1.2,
+                dash.as_deref(),
+            );
+        }
+    }
 }
 
 /// Zero-copy live Mosaic brush stroke preview (connects straight to `live_tip`, uses scratch blur GPU bitmap!).
@@ -4004,12 +4051,16 @@ fn draw_mosaic_brush_live_gpu(
     };
     let bbox = points_bounds_with_tip(points, Some(live_tip), w + 4.0);
     let bounds_d2d = rectf_to_d2d(bbox);
+    let source_is_history = cache.history_override_bmp.is_some();
     match effect {
         MosaicEffect::SolidFill { color } => unsafe {
             d2d.FillGeometry(&mask_geo, cache.brush(color, 1.0), None);
         },
         MosaicEffect::Pixelate => {
-            if let Some(tile) = cache.pixelate_tiles.get(&(strength, sel)) {
+            if let Some(tile) = cache
+                .pixelate_tiles
+                .get(&(strength, sel, source_is_history))
+            {
                 let sel_dst = D2D_RECT_F {
                     left: 0.0,
                     top: 0.0,
@@ -4085,7 +4136,11 @@ fn draw_auto_mosaic_gpu(
             }
         }
         MosaicEffect::Pixelate => {
-            if let Some(tile) = cache.pixelate_tiles.get(&(am.strength, sel)) {
+            let source_is_history = cache.history_override_bmp.is_some();
+            if let Some(tile) = cache
+                .pixelate_tiles
+                .get(&(am.strength, sel, source_is_history))
+            {
                 let sel_dst = D2D_RECT_F {
                     left: 0.0,
                     top: 0.0,
@@ -4274,6 +4329,8 @@ fn build_widened_stroke_path_with_tip(
     let widened = unsafe { factory.CreatePathGeometry().ok()? };
     let sink = unsafe { widened.Open().ok()? };
     unsafe {
+        // Non-zero winding keeps self-intersecting brush strokes (scrubbing back & forth) 100% solid!
+        sink.SetFillMode(D2D1_FILL_MODE_WINDING);
         let _ = raw.Widen(width.max(2.0), ss_ref, None, 0.5, &sink);
         let _ = sink.Close();
     }
@@ -5172,14 +5229,16 @@ pub fn render_cursor_tool_preview_d2d(
                         d2d.FillEllipse(&inner_ell, cache.brush(col, 0.28 * style.opacity));
                     }
                     AnnotationToolKind::Mosaic => {
-                        d2d.FillEllipse(
-                            &inner_ell,
-                            cache.brush(RgbaColor::rgba(255, 255, 255, 32), 1.0),
-                        );
-                        // Subtle 2x2 mosaic crosshair inside brush ring
+                        let tint = match style.mosaic_effect {
+                            MosaicEffect::SolidFill { color } => (color, 0.24),
+                            MosaicEffect::SmartErase => (RgbaColor::rgb(168, 85, 247), 0.22),
+                            _ => (RgbaColor::WHITE, 0.14),
+                        };
+                        d2d.FillEllipse(&inner_ell, cache.brush(tint.0, tint.1));
+                        // Subtle mosaic crosshair inside brush ring
                         if r >= 7.0 {
-                            let h = r * 0.55;
-                            let gb = cache.brush(RgbaColor::rgba(255, 255, 255, 110), 1.0);
+                            let h = r * 0.52;
+                            let gb = cache.brush(RgbaColor::rgba(255, 255, 255, 120), 1.0);
                             d2d.DrawLine(d2d_pt!(cx - h, cy), d2d_pt!(cx + h, cy), gb, 1.0, None);
                             d2d.DrawLine(d2d_pt!(cx, cy - h), d2d_pt!(cx, cy + h), gb, 1.0, None);
                         }
@@ -5214,6 +5273,44 @@ pub fn render_cursor_tool_preview_d2d(
                     };
                     d2d.FillEllipse(&dot_in, cache.brush(RgbaColor::WHITE, 0.95));
                 }
+            }
+        }
+        AnnotationToolKind::Mosaic if style.mosaic_is_rect => {
+            // Crisp dual-contrast mini dashed marquee badge beside cursor so Box-Drag mode is unmistakable!
+            let dash = cache.get_ui_dash_style(factory, 2.4, 2.0);
+            let bx = cx + 10.0 * s;
+            let by = cy + 10.0 * s;
+            let bw = 14.0 * s;
+            let bh = 10.5 * s;
+            let r_outer = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bx,
+                    top: by,
+                    right: bx + bw,
+                    bottom: by + bh,
+                },
+                radiusX: 1.5 * s,
+                radiusY: 1.5 * s,
+            };
+            unsafe {
+                let tint = match style.mosaic_effect {
+                    MosaicEffect::SolidFill { color } => (color, 0.45),
+                    MosaicEffect::SmartErase => (RgbaColor::rgb(168, 85, 247), 0.32),
+                    _ => (RgbaColor::WHITE, 0.22),
+                };
+                d2d.FillRoundedRectangle(&r_outer, cache.brush(tint.0, tint.1));
+                d2d.DrawRoundedRectangle(
+                    &r_outer,
+                    cache.brush(RgbaColor::BLACK, 0.72),
+                    2.0 * s,
+                    dash.as_deref(),
+                );
+                d2d.DrawRoundedRectangle(
+                    &r_outer,
+                    cache.brush(RgbaColor::WHITE, 0.94),
+                    1.1 * s,
+                    dash.as_deref(),
+                );
             }
         }
         AnnotationToolKind::SerialNumber => {
@@ -5325,8 +5422,10 @@ pub fn render_wheel_hud_d2d(
         .chars()
         .map(|c| if c.is_ascii() { 0.64 } else { 1.05 })
         .sum();
-    let bar_w = 38.0 * s;
-    let pill_w = ((label_units + val_units) * 11.5 * s + bar_w + 48.0 * s).clamp(112.0 * s, 260.0 * s);
+    let bar_w = if hud.show_progress { 38.0 * s } else { 0.0 };
+    let extra_w = if hud.show_progress { 48.0 * s } else { 36.0 * s };
+    let pill_w = ((label_units + val_units) * 11.5 * s + bar_w + extra_w)
+        .clamp(112.0 * s, 280.0 * s);
 
     let off_x = (18.0 * s).max(ring_radius + 12.0 * s);
     let mut x = cursor_local.x + off_x;
@@ -5426,64 +5525,85 @@ pub fn render_wheel_hud_d2d(
             d2d.DrawEllipse(&dot_ell, cache.brush(RgbaColor::WHITE, 0.35 * alpha), 0.9, None);
         }
 
-        // 2. Micro progress bar (far right)
-        let bar_r = rect.right - 11.0 * s;
-        let bar_l = bar_r - bar_w;
-        let bar_h = 3.5 * s;
-        let bar_t = dot_cy - bar_h * 0.5;
-        let track_rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: bar_l,
-                top: bar_t,
-                right: bar_r,
-                bottom: bar_t + bar_h,
-            },
-            radiusX: bar_h * 0.5,
-            radiusY: bar_h * 0.5,
-        };
-        d2d.FillRoundedRectangle(&track_rr, cache.brush(track_col, alpha));
-        let fill_w = (bar_w * hud.progress.clamp(0.0, 1.0)).max(bar_h);
-        let fill_rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: bar_l,
-                top: bar_t,
-                right: (bar_l + fill_w).min(bar_r),
-                bottom: bar_t + bar_h,
-            },
-            radiusX: bar_h * 0.5,
-            radiusY: bar_h * 0.5,
-        };
-        d2d.FillRoundedRectangle(&fill_rr, cache.brush(accent, alpha));
+        // 2. Micro progress bar (far right; hidden on mode-switch toast pills)
+        if hud.show_progress {
+            let bar_r = rect.right - 11.0 * s;
+            let bar_l = bar_r - bar_w;
+            let bar_h = 3.5 * s;
+            let bar_t = dot_cy - bar_h * 0.5;
+            let track_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bar_l,
+                    top: bar_t,
+                    right: bar_r,
+                    bottom: bar_t + bar_h,
+                },
+                radiusX: bar_h * 0.5,
+                radiusY: bar_h * 0.5,
+            };
+            d2d.FillRoundedRectangle(&track_rr, cache.brush(track_col, alpha));
+            let fill_w = (bar_w * hud.progress.clamp(0.0, 1.0)).max(bar_h);
+            let fill_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bar_l,
+                    top: bar_t,
+                    right: (bar_l + fill_w).min(bar_r),
+                    bottom: bar_t + bar_h,
+                },
+                radiusX: bar_h * 0.5,
+                radiusY: bar_h * 0.5,
+            };
+            d2d.FillRoundedRectangle(&fill_rr, cache.brush(accent, alpha));
+        }
     }
 
-    // 3. Label + Tabular Monospace Value
+    // 3. Label + Tabular Monospace (or Crisp CJK UI) Value
     let text_l = rect.left + 22.0 * s;
-    let text_r = rect.right - bar_w - 17.0 * s;
-    let label_w = (label_units * 11.0 * s + 6.0 * s).min((text_r - text_l) * 0.55);
-    if let Some(lbl_fmt) = cache.get_text_format(
-        dwrite,
-        "Microsoft YaHei UI",
-        11.0 * s,
-        DWRITE_FONT_WEIGHT_MEDIUM,
-        false,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    ) {
-        let lr = D2D_RECT_F {
-            left: text_l,
-            top: rect.top,
-            right: text_l + label_w,
-            bottom: rect.bottom,
-        };
-        cache.draw_text_cached(d2d, hud.label, &lbl_fmt, &lr, muted, alpha);
+    let text_r = if hud.show_progress {
+        rect.right - bar_w - 17.0 * s
+    } else {
+        rect.right - 12.0 * s
+    };
+    let label_w = if hud.label.is_empty() {
+        0.0
+    } else {
+        (label_units * 11.0 * s + 6.0 * s).min((text_r - text_l) * 0.55)
+    };
+    if !hud.label.is_empty() {
+        if let Some(lbl_fmt) = cache.get_text_format(
+            dwrite,
+            "Microsoft YaHei UI",
+            11.0 * s,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        ) {
+            let lr = D2D_RECT_F {
+                left: text_l,
+                top: rect.top,
+                right: text_l + label_w,
+                bottom: rect.bottom,
+            };
+            cache.draw_text_cached(d2d, hud.label, &lbl_fmt, &lr, muted, alpha);
+        }
     }
+    let val_font = if hud.value_text.is_ascii() {
+        "Cascadia Mono"
+    } else {
+        "Microsoft YaHei UI"
+    };
     if let Some(val_fmt) = cache.get_text_format(
         dwrite,
-        "Cascadia Mono",
+        val_font,
         11.5 * s,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         false,
-        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        if hud.label.is_empty() {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        } else {
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        },
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     ) {
         let vr = D2D_RECT_F {

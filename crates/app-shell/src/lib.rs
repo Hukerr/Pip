@@ -17,3 +17,4 @@ pub mod settings_ui;
 pub mod sync;
 pub mod tray;
 pub mod ui_contract;
+pub mod updater;

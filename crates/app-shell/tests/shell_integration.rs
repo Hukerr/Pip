@@ -27,19 +27,27 @@ use app_shell::memory_reaper::{
     ResidencyState,
 };
 use app_shell::ui_contract::{
-    FeaturePreviewKind, FeaturePreviewSpec, OcrAsyncSource, ProxySettings, TranslateAsyncSource,
+    FeaturePreviewKind, FeaturePreviewSpec, OcrAsyncSource, ProxySettings, ReleaseInfo,
+    TranslateAsyncSource, UpdateCheckOutcome, UpdateDialogLaunch, UpdateDialogOutcome,
+    UpdateDownloadEvent,
+};
+use app_shell::updater::{
+    backup_path_for_exe, check_github_release_for_version, cleanup_after_update,
+    current_app_version, download_and_verify_release_with_min_size, is_newer_version,
+    is_version_skipped, parse_semver, sha256_file, sha256_hex, swap_executable_files,
+    GITHUB_RELEASES_PAGE_URL, GITHUB_REPO,
 };
 use app_shell::recording_ui::{
     build_webcam_config_for_region, compute_recording_hud_rects, draw_ink_segment,
     format_elapsed_ms, is_recording_hud_active, paint_ink_segment_premul_bgra, HighResTimerGuard,
 };
 use app_shell::tray::{
-    tray_click_to_command, TrayIcon, DEFAULT_TRAY_TOOLTIP, TOAST_TITLE_DEFAULT,
+    tray_click_to_command, TrayIcon, TrayMenuAction, DEFAULT_TRAY_TOOLTIP, TOAST_TITLE_DEFAULT,
 };
 use core_types::config::{
     FloatingBarMode, GlobalMouseSettings, ModifierKeys, MouseChord, MouseTrigger,
-    NameConflictPolicy, PinSettings, SaveSettings, ShortcutsAndActionsSettings, SystemSettings,
-    TrayClickAction, TrayIconStyle,
+    NameConflictPolicy, PinSettings, ProxyConfig, ReleaseChannel, SaveSettings,
+    ShortcutsAndActionsSettings, SystemSettings, TrayClickAction, TrayIconStyle, UpdatePolicy,
 };
 use core_types::annotation::{GeometryAnnotation, GeometryShape};
 use core_types::{
@@ -521,4 +529,151 @@ fn v3_shell_smooth_global_mouse_geometry_and_recording_zero_clone_helpers() {
     )
     .expect("incremental ink returns tight dirty rect");
     assert!(dirty.right - dirty.left < 30 && dirty.bottom - dirty.top < 20);
+}
+
+#[test]
+fn v31_updater_engine_end_to_end_semver_sha256_loopback_and_atomic_swap() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+
+    assert_eq!(GITHUB_REPO, "Hukerr/SwiftPin");
+    assert_eq!(current_app_version(), env!("CARGO_PKG_VERSION"));
+    assert!(parse_semver(current_app_version()).is_some());
+    assert!(is_newer_version("v0.3.2", "0.3.1"));
+    assert!(is_newer_version("0.4.0", "0.4.0-beta.1"));
+    assert!(is_newer_version("v0.4.0-beta.2", "0.4.0-beta.1"));
+    assert!(is_version_skipped("0.3.2", Some("v0.3.2")));
+
+    // Config persistence for `skipped_version`, `update_policy`, and `release_channel`
+    let mut cfg = core_types::AppConfig::default();
+    cfg.system.update_policy = UpdatePolicy::AutoUpgrade;
+    cfg.system.release_channel = ReleaseChannel::Beta;
+    cfg.system.skipped_version = Some("0.3.2".into());
+    let toml_str = cfg.to_toml_string().unwrap();
+    let roundtrip = core_types::AppConfig::from_toml_str(&toml_str).unwrap();
+    assert_eq!(roundtrip.system.update_policy, UpdatePolicy::AutoUpgrade);
+    assert_eq!(roundtrip.system.release_channel, ReleaseChannel::Beta);
+    assert_eq!(roundtrip.system.skipped_version.as_deref(), Some("0.3.2"));
+
+    // Verify `TrayMenuAction::CheckForUpdates` & `UpdateDialogOutcome` contract variants compile cleanly
+    assert_ne!(
+        TrayMenuAction::CheckForUpdates,
+        TrayMenuAction::ToggleFloatingBall
+    );
+    assert_eq!(UpdateDialogLaunch::default().initial_release, None);
+    assert_eq!(UpdateDialogOutcome::Dismissed, UpdateDialogOutcome::Dismissed);
+
+    // NIST FIPS 180-4 SHA-256 verification
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // Live loopback HTTP test: release metadata -> download -> SHA-256 verify -> atomic exe swap -> cleanup
+    let mut fake_exe = b"MZ\x90\x00SWIFTPIN_V032_PAYLOAD".to_vec();
+    fake_exe.extend_from_slice(&[0xABu8; 2048]);
+    let expected_sha = sha256_hex(&fake_exe);
+    let exe_bytes = fake_exe.clone();
+    let sha_for_server = expected_sha.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let dl_url = format!("{base_url}/releases/download/v0.3.2/swiftpin-windows-x64.exe");
+    let dl_url_srv = dl_url.clone();
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            let (ct, body) = if path == "/repos/Hukerr/SwiftPin/releases/latest" {
+                let json = serde_json::json!({
+                    "tag_name": "v0.3.2",
+                    "name": "SwiftPin v0.3.2",
+                    "body": format!("Release notes\nSHA-256: `{sha_for_server}`"),
+                    "html_url": GITHUB_RELEASES_PAGE_URL,
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [{
+                        "name": "swiftpin-windows-x64.exe",
+                        "browser_download_url": dl_url_srv,
+                        "size": exe_bytes.len(),
+                        "digest": format!("sha256:{sha_for_server}")
+                    }]
+                });
+                ("application/json", serde_json::to_vec(&json).unwrap())
+            } else {
+                ("application/octet-stream", exe_bytes.clone())
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+
+    let release: ReleaseInfo = match check_github_release_for_version(
+        "0.3.1",
+        ReleaseChannel::Stable,
+        &ProxyConfig::None,
+        Some(&base_url),
+    ) {
+        UpdateCheckOutcome::Available(r) => r,
+        other => panic!("expected Available release, got {other:?}"),
+    };
+    assert_eq!(release.version, "0.3.2");
+    assert_eq!(release.download_url, dl_url);
+    assert_eq!(release.expected_sha256.as_deref(), Some(expected_sha.as_str()));
+
+    let tmp = std::env::temp_dir().join(format!("swiftpin_upd_e2e_{}", uuid::Uuid::new_v4()));
+    let updates_dir = tmp.join("updates");
+    let cancel = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let staged = download_and_verify_release_with_min_size(
+        &release,
+        &updates_dir,
+        &ProxyConfig::None,
+        &cancel,
+        64,
+        |ev| events.push(ev),
+    )
+    .expect("download & verify should pass");
+    assert_eq!(sha256_file(&staged).unwrap(), expected_sha);
+    assert!(events.iter().any(|e| matches!(e, UpdateDownloadEvent::Verifying)));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, UpdateDownloadEvent::ReadyToInstall { .. })));
+
+    let fake_running_exe = tmp.join("swiftpin.exe");
+    std::fs::write(&fake_running_exe, b"MZ\x90\x00OLD_V031_EXE").unwrap();
+    let backup = swap_executable_files(&fake_running_exe, &staged).expect("atomic swap succeeds");
+    assert_eq!(backup, backup_path_for_exe(&fake_running_exe));
+    assert_eq!(sha256_file(&fake_running_exe).unwrap(), expected_sha);
+    assert_eq!(std::fs::read(&backup).unwrap(), b"MZ\x90\x00OLD_V031_EXE");
+
+    let toast = cleanup_after_update(None, Some(&backup), Some(&release.version));
+    assert_eq!(toast.as_deref(), Some("SwiftPin 已成功更新至 v0.3.2"));
+    assert!(!backup.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = server.join();
 }

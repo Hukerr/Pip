@@ -1182,3 +1182,815 @@ fn live_capture_fast_cursor_monitor_and_warm_multi_monitor_speed() {
     assert!(!session.has_active_gpu_resources());
     assert_eq!(session.warm_staging_count(), 0);
 }
+
+// ============================================================================
+// 8. Multi-Region Sticky Sidebar + Sticky Header/Footer Suppression Regression Tests
+// ============================================================================
+
+fn fill_rect_bgra(
+    buf: &mut [u8],
+    stride: u32,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    color: RgbaColor,
+) {
+    let px = [color.b, color.g, color.r, color.a];
+    for y in y0..(y0 + h) {
+        let row = (y * stride) as usize;
+        for x in x0..(x0 + w) {
+            let off = row + (x as usize) * 4;
+            buf[off..off + 4].copy_from_slice(&px);
+        }
+    }
+}
+
+#[test]
+fn long_shot_two_column_doc_fixed_sidebar_pinned_footer_and_shifting_toc() {
+    // Reproduces the exact real-world Tencent Docs / Notion / Feishu / VitePress bug:
+    // - Left column [0..150): fixed sidebar (#F5F6F8) + 1px divider at x=149 (#DADEE4)
+    //   * Top TOC (8 entries, y=14..186) where 1 active TOC highlight shifts every step!
+    //   * Clean gap (y=186..276)
+    //   * Pinned bottom footer (y=276..319, 1px top border + distinctive badge/text pattern)
+    // - Right column [150..640): white margin [150..170) + scrolling document [170..640)
+    //   scrolling downward for 15 steps (dy = 60 -> final height 320 + 15 * 60 = 1220).
+    let view_w = 640u32;
+    let view_h = 320u32;
+    let sidebar_w = 150u32;
+    let steps = 15u32;
+    let dy = 60u32;
+    let total_h = view_h + steps * dy; // 1220
+
+    let sidebar_bg = RgbaColor::rgb(245, 246, 248);
+    let outer_frame_col = RgbaColor::rgb(192, 198, 206);
+    let divider_col = RgbaColor::rgb(218, 222, 228);
+    let toc_text_col = RgbaColor::rgb(52, 58, 68);
+    let toc_hl_bg = RgbaColor::rgb(224, 238, 255);
+    let toc_hl_accent = RgbaColor::rgb(22, 119, 255);
+    let footer_border = RgbaColor::rgb(210, 214, 220);
+    let footer_badge_a = RgbaColor::rgb(230, 80, 40);
+    let footer_badge_b = RgbaColor::rgb(25, 165, 130);
+    let right_margin_bg = RgbaColor::rgb(255, 255, 255);
+
+    // Build ground-truth scrolling right-pane document (width = 490, height = 1220):
+    // includes a 20px pure-white left margin [0..20) to verify boundary snapping stops at x=149!
+    let right_w = view_w - sidebar_w;
+    let raw_doc = make_textured_canvas(right_w - 20, total_h);
+    let right_stride = right_w * 4;
+    let mut right_data = vec![0u8; (right_stride * total_h) as usize];
+    fill_rect_bgra(&mut right_data, right_stride, 0, 0, right_w, total_h, right_margin_bg);
+    for y in 0..total_h {
+        let dst_row = (y * right_stride) as usize + 20 * 4;
+        let src_row = (y * raw_doc.stride) as usize;
+        let copy_len = ((right_w - 20) * 4) as usize;
+        right_data[dst_row..dst_row + copy_len]
+            .copy_from_slice(&raw_doc.data[src_row..src_row + copy_len]);
+    }
+    let right_doc = BgraFrame::from_vec(right_w, total_h, right_stride, right_data).unwrap();
+
+    let build_viewport = |step: u32| -> BgraFrame {
+        let scroll_y = step * dy;
+        let stride = view_w * 4;
+        let mut buf = vec![0u8; (stride * view_h) as usize];
+
+        // 1) Left sidebar background + 1px outer window border at x = 0 + 1px divider at x = 149.
+        fill_rect_bgra(&mut buf, stride, 0, 0, 1, view_h, outer_frame_col);
+        fill_rect_bgra(&mut buf, stride, 1, 0, sidebar_w - 2, view_h, sidebar_bg);
+        fill_rect_bgra(&mut buf, stride, sidebar_w - 1, 0, 1, view_h, divider_col);
+
+        // 2) Top TOC (8 entries at y = 14 + idx * 22), with active highlight shifting per step!
+        let active_idx = (step / 2) % 8;
+        for idx in 0..8u32 {
+            let ty = 14 + idx * 22;
+            if idx == active_idx {
+                fill_rect_bgra(&mut buf, stride, 6, ty - 2, 3, 14, toc_hl_accent);
+                fill_rect_bgra(&mut buf, stride, 10, ty - 2, 130, 14, toc_hl_bg);
+            }
+            let text_w = 55 + ((idx * 17) % 60);
+            let fg = if idx == active_idx {
+                toc_hl_accent
+            } else {
+                toc_text_col
+            };
+            // Simulated TOC glyph blocks
+            for gx in (16..(16 + text_w)).step_by(8) {
+                fill_rect_bgra(&mut buf, stride, gx, ty + 1, 5, 8, fg);
+            }
+        }
+
+        // 3) Pinned bottom footer ("使用 腾讯文档 发布 ?" pattern) at y = 276..319.
+        fill_rect_bgra(&mut buf, stride, 1, 276, sidebar_w - 2, 1, footer_border);
+        fill_rect_bgra(&mut buf, stride, 14, 286, 18, 16, footer_badge_a);
+        fill_rect_bgra(&mut buf, stride, 38, 289, 72, 10, toc_text_col);
+        fill_rect_bgra(&mut buf, stride, 118, 286, 16, 16, footer_badge_b);
+
+        // 4) Right scrolling document [150..640).
+        for y in 0..view_h {
+            let sy = scroll_y + y;
+            let src = (sy * right_doc.stride) as usize;
+            let dst = (y * stride + sidebar_w * 4) as usize;
+            let len = (right_w * 4) as usize;
+            buf[dst..dst + len].copy_from_slice(&right_doc.data[src..src + len]);
+        }
+
+        BgraFrame::from_vec(view_w, view_h, stride, buf).unwrap()
+    };
+
+    let mut stitcher = LongShotStitcher::new(LongShotConfig {
+        direction: ScrollDirection::Vertical,
+        auto_trim_on_reverse: true,
+        ..Default::default()
+    });
+
+    let frame0 = build_viewport(0);
+    for step in 0..=steps {
+        let vp = build_viewport(step);
+        let (len, conf, trimmed) = stitcher.push_frame(&vp).expect("push two-column frame");
+        assert_eq!(len, view_h + step * dy, "wrong height at step {step}");
+        assert!(conf >= 0.95, "expected high confidence at step {step}, got {conf}");
+        assert!(!trimmed);
+    }
+
+    let out = stitcher.finalize().expect("finalize");
+    assert_eq!((out.width, out.height), (view_w, total_h));
+
+    // A) Right document column [150..640) MUST be 100% pixel-identical to ground truth!
+    for y in 0..total_h {
+        for x in sidebar_w..view_w {
+            assert_eq!(
+                out.pixel_at(x, y),
+                right_doc.pixel_at(x - sidebar_w, y),
+                "right document mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // B) Top TOC [y=14..186] in left sidebar appears ONCE at the top (matches Frame 0)!
+    for y in 0..190 {
+        for x in 0..sidebar_w {
+            assert_eq!(
+                out.pixel_at(x, y),
+                frame0.pixel_at(x, y),
+                "top TOC mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // C) Middle left sidebar [y=190 .. total_h - 44) MUST be 100% clean uniform sidebar_bg
+    //    with unbroken 1px outer border at x = 0 and 1px vertical divider at x = 149 (ZERO repeated footers!!).
+    let footer_start_y = total_h - (view_h - 276); // 1220 - 44 = 1176
+    for y in 190..footer_start_y {
+        assert_eq!(
+            out.pixel_at(0, y),
+            Some(outer_frame_col),
+            "1px outer window border broken at y={y}"
+        );
+        for x in 1..(sidebar_w - 1) {
+            assert_eq!(
+                out.pixel_at(x, y),
+                Some(sidebar_bg),
+                "unexpected artifact in middle sidebar at ({x}, {y})"
+            );
+        }
+        assert_eq!(
+            out.pixel_at(sidebar_w - 1, y),
+            Some(divider_col),
+            "1px vertical divider broken at y={y}"
+        );
+    }
+
+    // D) Pinned bottom footer badge appears EXACTLY ONCE at the very bottom!
+    let mut badge_a_rows = Vec::new();
+    let mut badge_b_rows = Vec::new();
+    for y in 0..total_h {
+        if out.pixel_at(20, y) == Some(footer_badge_a) {
+            badge_a_rows.push(y);
+        }
+        if out.pixel_at(124, y) == Some(footer_badge_b) {
+            badge_b_rows.push(y);
+        }
+    }
+    let expected_badge_rows: Vec<u32> = ((total_h - 34)..(total_h - 18)).collect(); // 1186..1202
+    assert_eq!(
+        badge_a_rows, expected_badge_rows,
+        "footer badge A must appear EXACTLY ONCE at very bottom"
+    );
+    assert_eq!(
+        badge_b_rows, expected_badge_rows,
+        "footer badge B must appear EXACTLY ONCE at very bottom"
+    );
+
+    // E) Preview thumbnail matches finalized composited layout (clean middle + bottom footer)!
+    let thumb = stitcher
+        .build_preview_thumbnail(232, 1800)
+        .expect("preview thumbnail");
+    for (tx, ty) in [
+        (8, 12),                     // top TOC region
+        (20, thumb.height / 2),      // clean middle sidebar
+        (10, thumb.height - 10),     // bottom pinned footer area
+        (thumb.width - 20, thumb.height / 2), // scrolling right doc
+    ] {
+        let sx = ((tx as u64 * view_w as u64) / thumb.width as u64) as u32;
+        let sy = ((ty as u64 * total_h as u64) / thumb.height as u64) as u32;
+        assert_eq!(
+            thumb.pixel_at(tx, ty),
+            out.pixel_at(sx, sy),
+            "thumbnail mismatch vs finalize at thumb ({tx}, {ty}) -> src ({sx}, {sy})"
+        );
+    }
+
+    // F) [PRO] reverse scroll auto-trim back to step 10 keeps sidebar clean & footer once at bottom!
+    let (rev_len, rev_conf, was_trimmed) = stitcher
+        .push_frame(&build_viewport(10))
+        .expect("reverse scroll");
+    assert!(was_trimmed);
+    assert!(rev_conf >= 0.95);
+    let rev_total = view_h + 10 * dy; // 920
+    assert_eq!(rev_len, rev_total);
+    let rev_out = stitcher.finalize().expect("finalize after reverse");
+    assert_eq!(rev_out.pixel_at(20, rev_total - 25), Some(footer_badge_a));
+    assert_eq!(rev_out.pixel_at(20, 500), Some(sidebar_bg));
+
+    // G) Manual trims (J / DeleteMiddleBand / K) remain 100% compatible with saved sidebar footer!
+    assert!(stitcher.apply_trim(LongShotTrimOp::TrimBefore(40)));
+    assert!(stitcher.apply_trim(LongShotTrimOp::DeleteMiddleBand {
+        start: 200,
+        end: 260,
+    }));
+    let trimmed_out = stitcher.finalize().expect("finalize after trims");
+    assert_eq!(trimmed_out.height, rev_total - 40 - 60);
+    // Footer still cleanly stamped at bottom after top & middle trims!
+    assert_eq!(
+        trimmed_out.pixel_at(20, trimmed_out.height - 25),
+        Some(footer_badge_a)
+    );
+    assert!(stitcher.apply_trim(LongShotTrimOp::TrimAfter(500)));
+    assert_eq!(stitcher.finalize().unwrap().height, 500);
+}
+
+#[test]
+fn long_shot_two_column_sidebar_scrolls_two_steps_then_stops() {
+    // Reproduces a two-column doc where the left sidebar scrolls normally for 2 steps,
+    // hits its bottom, and then stays stationary while the right pane scrolls 8 more steps!
+    let view_w = 640u32;
+    let view_h = 280u32;
+    let sidebar_w = 150u32;
+    let dy = 60u32;
+    let sidebar_scroll_steps = 2u32;
+    let total_steps = 10u32;
+    let sidebar_total_h = view_h + sidebar_scroll_steps * dy; // 400
+    let main_total_h = view_h + total_steps * dy; // 880
+
+    let sidebar_bg = RgbaColor::rgb(30, 32, 38);
+    let divider_col = RgbaColor::rgb(64, 68, 78);
+
+    // Build a 400px scrollable dark-mode left sidebar (continuous dense TOC items, no pinned footer).
+    let sidebar_stride = sidebar_w * 4;
+    let mut sidebar_data = vec![0u8; (sidebar_stride * sidebar_total_h) as usize];
+    fill_rect_bgra(
+        &mut sidebar_data,
+        sidebar_stride,
+        0,
+        0,
+        sidebar_w - 1,
+        sidebar_total_h,
+        sidebar_bg,
+    );
+    fill_rect_bgra(
+        &mut sidebar_data,
+        sidebar_stride,
+        sidebar_w - 1,
+        0,
+        1,
+        sidebar_total_h,
+        divider_col,
+    );
+    for idx in 0..19u32 {
+        let y = 10 + idx * 20;
+        if y + 12 >= sidebar_total_h {
+            break;
+        }
+        let col = RgbaColor::rgb(
+            140 + ((idx * 19) % 100) as u8,
+            160 + ((idx * 13) % 80) as u8,
+            190 + ((idx * 11) % 60) as u8,
+        );
+        let item_w = 50 + ((idx * 23) % 75);
+        for gx in (12..(12 + item_w)).step_by(7) {
+            fill_rect_bgra(&mut sidebar_data, sidebar_stride, gx, y, 4, 12, col);
+        }
+    }
+    let sidebar_canvas =
+        BgraFrame::from_vec(sidebar_w, sidebar_total_h, sidebar_stride, sidebar_data).unwrap();
+
+    let main_w = view_w - sidebar_w;
+    let main_canvas = make_textured_canvas(main_w, main_total_h);
+
+    let build_vp = |step: u32| -> BgraFrame {
+        let s_y = step.min(sidebar_scroll_steps) * dy;
+        let m_y = step * dy;
+        let stride = view_w * 4;
+        let mut buf = vec![0u8; (stride * view_h) as usize];
+        for y in 0..view_h {
+            let dst = (y * stride) as usize;
+            let s_src = ((s_y + y) * sidebar_canvas.stride) as usize;
+            buf[dst..dst + (sidebar_w * 4) as usize]
+                .copy_from_slice(&sidebar_canvas.data[s_src..s_src + (sidebar_w * 4) as usize]);
+
+            let m_src = ((m_y + y) * main_canvas.stride) as usize;
+            buf[dst + (sidebar_w * 4) as usize..dst + (view_w * 4) as usize]
+                .copy_from_slice(&main_canvas.data[m_src..m_src + (main_w * 4) as usize]);
+        }
+        BgraFrame::from_vec(view_w, view_h, stride, buf).unwrap()
+    };
+
+    let mut stitcher = LongShotStitcher::new(LongShotConfig {
+        direction: ScrollDirection::Vertical,
+        ..Default::default()
+    });
+
+    for step in 0..=total_steps {
+        let (len, conf, trimmed) = stitcher.push_frame(&build_vp(step)).expect("push frame");
+        assert_eq!(len, view_h + step * dy, "wrong length at step {step}");
+        assert!(conf >= 0.95, "low confidence at step {step}: {conf}");
+        assert!(!trimmed);
+    }
+
+    let out = stitcher.finalize().expect("finalize");
+    assert_eq!((out.width, out.height), (view_w, main_total_h));
+
+    // Right column [150..640) matches the entire 880px main document pixel-for-pixel.
+    for y in 0..main_total_h {
+        for x in sidebar_w..view_w {
+            assert_eq!(
+                out.pixel_at(x, y),
+                main_canvas.pixel_at(x - sidebar_w, y),
+                "right main mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // Left sidebar [0..150) for y = 0..400 matches the first 2 scrolled steps pixel-for-pixel!
+    for y in 0..sidebar_total_h {
+        for x in 0..sidebar_w {
+            assert_eq!(
+                out.pixel_at(x, y),
+                sidebar_canvas.pixel_at(x, y),
+                "scrolled left sidebar mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // Steps 3..10 (y = 400..880): ZERO repeated sidebar TOC items! Clean background + 1px divider!
+    for y in sidebar_total_h..main_total_h {
+        for x in 0..(sidebar_w - 1) {
+            assert_eq!(
+                out.pixel_at(x, y),
+                Some(sidebar_bg),
+                "repeated sidebar pixel after hitting bottom at ({x}, {y})"
+            );
+        }
+        assert_eq!(
+            out.pixel_at(sidebar_w - 1, y),
+            Some(divider_col),
+            "vertical divider broken at y={y}"
+        );
+    }
+}
+
+#[test]
+fn long_shot_full_width_sticky_header_and_bottom_bar_no_repetition() {
+    // Tests thin full-width sticky header (24px) + sticky bottom bar (22px) on a tall 520px viewport
+    // (< 9% of viewport height combined, ensuring suppression triggers reliably even on tall monitors!).
+    let view_w = 320u32;
+    let view_h = 520u32;
+    let head_h = 24u32;
+    let tail_h = 22u32;
+    let body_view_h = view_h - head_h - tail_h; // 474
+    let steps = 8u32;
+    let dy = 75u32;
+    let body_total_h = body_view_h + steps * dy; // 1074
+    let expected_total_h = head_h + body_total_h + tail_h; // 1120
+
+    let head_marker = RgbaColor::rgb(18, 170, 185);
+    let tail_marker = RgbaColor::rgb(235, 145, 20);
+    let body = make_textured_canvas(view_w, body_total_h);
+
+    let build_vp = |step: u32| -> BgraFrame {
+        let sy = step * dy;
+        let stride = view_w * 4;
+        let mut buf = vec![0u8; (stride * view_h) as usize];
+
+        // Sticky top header [0..24)
+        fill_rect_bgra(&mut buf, stride, 0, 0, view_w, head_h, RgbaColor::rgb(35, 42, 54));
+        fill_rect_bgra(&mut buf, stride, 24, 6, 80, 12, head_marker);
+
+        // Scrolling body [24..498)
+        for y in 0..body_view_h {
+            let src = ((sy + y) * body.stride) as usize;
+            let dst = ((head_h + y) * stride) as usize;
+            buf[dst..dst + stride as usize].copy_from_slice(&body.data[src..src + stride as usize]);
+        }
+
+        // Sticky bottom bar [498..520)
+        fill_rect_bgra(
+            &mut buf,
+            stride,
+            0,
+            view_h - tail_h,
+            view_w,
+            tail_h,
+            RgbaColor::rgb(48, 42, 38),
+        );
+        fill_rect_bgra(
+            &mut buf,
+            stride,
+            40,
+            view_h - tail_h + 5,
+            90,
+            12,
+            tail_marker,
+        );
+
+        BgraFrame::from_vec(view_w, view_h, stride, buf).unwrap()
+    };
+
+    let mut stitcher = LongShotStitcher::new(LongShotConfig {
+        direction: ScrollDirection::Vertical,
+        ..Default::default()
+    });
+
+    for step in 0..=steps {
+        let (len, conf, trimmed) = stitcher.push_frame(&build_vp(step)).expect("push frame");
+        assert_eq!(len, view_h + step * dy, "wrong height at step {step}");
+        assert!(conf >= 0.95, "low confidence at step {step}: {conf}");
+        assert!(!trimmed);
+    }
+
+    let out = stitcher.finalize().expect("finalize");
+    assert_eq!((out.width, out.height), (view_w, expected_total_h));
+
+    // Top header marker appears ONLY in y = 6..18 (ZERO repetitions below!).
+    let head_rows: Vec<u32> = (0..expected_total_h)
+        .filter(|&y| out.pixel_at(50, y) == Some(head_marker))
+        .collect();
+    assert_eq!(head_rows, (6..18).collect::<Vec<_>>());
+
+    // Bottom bar marker appears ONLY in y = (expected_total_h - tail_h + 5) .. (expected_total_h - tail_h + 17).
+    let tail_rows: Vec<u32> = (0..expected_total_h)
+        .filter(|&y| out.pixel_at(70, y) == Some(tail_marker))
+        .collect();
+    let tail_y0 = expected_total_h - tail_h + 5;
+    assert_eq!(tail_rows, (tail_y0..(tail_y0 + 12)).collect::<Vec<_>>());
+
+    // Middle scrolling body [head_h .. expected_total_h - tail_h) matches ground-truth body pixel-for-pixel!
+    for y in 0..body_total_h {
+        for x in 0..view_w {
+            assert_eq!(
+                out.pixel_at(x, head_h + y),
+                body.pixel_at(x, y),
+                "body mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // Preview thumbnail also composites sticky bottom bar cleanly at the very bottom.
+    let thumb = stitcher
+        .build_preview_thumbnail(232, 1800)
+        .expect("thumbnail");
+    let ty_bot = thumb.height - 3;
+    let sy_bot = ((ty_bot as u64 * expected_total_h as u64) / thumb.height as u64) as u32;
+    let tx = ((70u64 * thumb.width as u64) / view_w as u64) as u32;
+    let sx = ((tx as u64 * view_w as u64) / thumb.width as u64) as u32;
+    assert_eq!(thumb.pixel_at(tx, ty_bot), out.pixel_at(sx, sy_bot));
+}
+
+#[test]
+fn long_shot_horizontal_scroll_with_sticky_top_header_row() {
+    // Symmetric Horizontal suppression test:
+    // - Top 32px [y=0..32): fixed sticky top header row (#F0F4FA) + 1px bottom border at y=31
+    //   * Left title at x=12..78
+    //   * Blank bar x=78..194
+    //   * Right-aligned action badge at x=198..228 (purple)
+    // - Bottom [y=32..220): horizontally scrolling table/canvas across 8 steps (dx=70 -> width 800).
+    let view_w = 240u32;
+    let view_h = 220u32;
+    let header_h = 32u32;
+    let steps = 8u32;
+    let dx = 70u32;
+    let total_w = view_w + steps * dx; // 800
+
+    let header_bg = RgbaColor::rgb(240, 244, 250);
+    let header_border = RgbaColor::rgb(200, 210, 224);
+    let title_col = RgbaColor::rgb(42, 54, 72);
+    let badge_col = RgbaColor::rgb(138, 66, 226);
+
+    let body_h = view_h - header_h;
+    let body_canvas = make_textured_canvas(total_w, body_h);
+
+    let build_vp = |step: u32| -> BgraFrame {
+        let sx = step * dx;
+        let stride = view_w * 4;
+        let mut buf = vec![0u8; (stride * view_h) as usize];
+
+        // Sticky top header row [0..32)
+        fill_rect_bgra(&mut buf, stride, 0, 0, view_w, header_h - 1, header_bg);
+        fill_rect_bgra(&mut buf, stride, 0, header_h - 1, view_w, 1, header_border);
+        for gx in (12..78).step_by(9) {
+            fill_rect_bgra(&mut buf, stride, gx, 9, 6, 13, title_col);
+        }
+        fill_rect_bgra(&mut buf, stride, 198, 7, 30, 17, badge_col);
+
+        // Horizontally scrolling body [32..220)
+        for y in 0..body_h {
+            let src = (y * body_canvas.stride + sx * 4) as usize;
+            let dst = ((header_h + y) * stride) as usize;
+            buf[dst..dst + stride as usize]
+                .copy_from_slice(&body_canvas.data[src..src + stride as usize]);
+        }
+
+        BgraFrame::from_vec(view_w, view_h, stride, buf).unwrap()
+    };
+
+    let mut stitcher = LongShotStitcher::new(LongShotConfig {
+        direction: ScrollDirection::Horizontal,
+        ..Default::default()
+    });
+
+    for step in 0..=steps {
+        let (len, conf, trimmed) = stitcher.push_frame(&build_vp(step)).expect("push horiz frame");
+        assert_eq!(len, view_w + step * dx, "wrong width at step {step}");
+        assert!(conf >= 0.95, "low confidence at step {step}: {conf}");
+        assert!(!trimmed);
+    }
+
+    let out = stitcher.finalize().expect("finalize horizontal");
+    assert_eq!((out.width, out.height), (total_w, view_h));
+
+    // A) Scrolling body [y=32..220) matches ground-truth horizontal canvas pixel-for-pixel!
+    for y in 0..body_h {
+        for x in 0..total_w {
+            assert_eq!(
+                out.pixel_at(x, header_h + y),
+                body_canvas.pixel_at(x, y),
+                "horizontal body mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // B) Left title [x=12..81) appears ONCE at far left, and middle sticky header
+    //    [x=81 .. total_w - 42, y=0..31) is clean header_bg + unbroken 1px bottom border!
+    assert_eq!(out.pixel_at(75, 9), Some(title_col));
+    let badge_start_x = total_w - (view_w - 198); // 800 - 42 = 758
+    for x in 81..badge_start_x {
+        for y in 0..(header_h - 1) {
+            assert_eq!(
+                out.pixel_at(x, y),
+                Some(header_bg),
+                "repeated header artifact in horizontal scroll at ({x}, {y})"
+            );
+        }
+        assert_eq!(
+            out.pixel_at(x, header_h - 1),
+            Some(header_border),
+            "horizontal header bottom border broken at x={x}"
+        );
+    }
+
+    // C) Right-aligned badge appears EXACTLY ONCE at the far right [758..788)!
+    let badge_cols: Vec<u32> = (0..total_w)
+        .filter(|&x| out.pixel_at(x, 14) == Some(badge_col))
+        .collect();
+    assert_eq!(
+        badge_cols,
+        (badge_start_x..(badge_start_x + 30)).collect::<Vec<_>>(),
+        "right-aligned header badge must appear EXACTLY ONCE at the far right"
+    );
+
+    // D) Preview thumbnail matches finalized horizontal output cleanly!
+    let thumb = stitcher
+        .build_preview_thumbnail(240, 220)
+        .expect("horizontal thumb");
+    for (tx, ty) in [
+        (10, 14),
+        (thumb.width / 2, 14),
+        (thumb.width - 6, 14),
+        (thumb.width / 2, thumb.height / 2),
+    ] {
+        let sx = ((tx as u64 * total_w as u64) / thumb.width as u64) as u32;
+        let sy = ((ty as u64 * view_h as u64) / thumb.height as u64) as u32;
+        assert_eq!(
+            thumb.pixel_at(tx, ty),
+            out.pixel_at(sx, sy),
+            "horizontal thumb mismatch at ({tx}, {ty})"
+        );
+    }
+}
+
+#[test]
+fn long_shot_combined_sticky_top_bar_dual_sidebars_and_delayed_footer_relocation() {
+    // 1) Combined 3-region page: full-width sticky top navbar [y=0..28) + fixed left sidebar
+    //    [x=0..120) with pinned footer + fixed right mini-TOC [x=540..640) with floating badge
+    //    + scrolling center content [x=120..540) across 8 steps!
+    let view_w = 640u32;
+    let view_h = 300u32;
+    let top_h = 28u32;
+    let left_w = 120u32;
+    let right_x0 = 540u32;
+    let right_w = view_w - right_x0; // 100
+    let body_view_h = view_h - top_h; // 272
+    let steps = 8u32;
+    let dy = 55u32;
+    let body_total_h = body_view_h + steps * dy; // 712
+    let total_h = top_h + body_total_h; // 740
+
+    let top_bg = RgbaColor::rgb(28, 34, 46);
+    let top_logo = RgbaColor::rgb(56, 189, 248);
+    let left_bg = RgbaColor::rgb(246, 247, 249);
+    let left_div = RgbaColor::rgb(215, 220, 226);
+    let left_footer_col = RgbaColor::rgb(220, 60, 75);
+    let right_bg = RgbaColor::rgb(252, 252, 254);
+    let right_div = RgbaColor::rgb(222, 225, 232);
+    let right_fab_col = RgbaColor::rgb(34, 197, 94);
+
+    let center_w = right_x0 - left_w; // 420
+    let center_canvas = make_textured_canvas(center_w, body_total_h);
+
+    let build_vp = |step: u32| -> BgraFrame {
+        let sy = step * dy;
+        let stride = view_w * 4;
+        let mut buf = vec![0u8; (stride * view_h) as usize];
+
+        // Full-width sticky top navbar [0..28)
+        fill_rect_bgra(&mut buf, stride, 0, 0, view_w, top_h, top_bg);
+        fill_rect_bgra(&mut buf, stride, 16, 7, 140, 14, top_logo);
+        fill_rect_bgra(&mut buf, stride, 300, 7, 180, 14, RgbaColor::rgb(90, 102, 120));
+
+        // Left sidebar [0..120, y=28..300)
+        fill_rect_bgra(&mut buf, stride, 0, top_h, left_w - 1, body_view_h, left_bg);
+        fill_rect_bgra(&mut buf, stride, left_w - 1, top_h, 1, body_view_h, left_div);
+        for i in 0..5u32 {
+            fill_rect_bgra(
+                &mut buf,
+                stride,
+                12,
+                top_h + 14 + i * 24,
+                84,
+                10,
+                RgbaColor::rgb(60, 66, 78),
+            );
+        }
+        // Left pinned bottom footer (y = 266..292)
+        fill_rect_bgra(&mut buf, stride, 14, 268, 86, 18, left_footer_col);
+
+        // Right floating mini-TOC [540..640, y=28..300)
+        fill_rect_bgra(&mut buf, stride, right_x0, top_h, 1, body_view_h, right_div);
+        fill_rect_bgra(
+            &mut buf,
+            stride,
+            right_x0 + 1,
+            top_h,
+            right_w - 1,
+            body_view_h,
+            right_bg,
+        );
+        for i in 0..4u32 {
+            fill_rect_bgra(
+                &mut buf,
+                stride,
+                right_x0 + 12,
+                top_h + 18 + i * 22,
+                68,
+                8,
+                RgbaColor::rgb(95, 100, 112),
+            );
+        }
+        // Right pinned bottom FAB (y = 266..290)
+        fill_rect_bgra(&mut buf, stride, right_x0 + 24, 266, 48, 20, right_fab_col);
+
+        // Scrolling center content [120..540, y=28..300)
+        for y in 0..body_view_h {
+            let src = ((sy + y) * center_canvas.stride) as usize;
+            let dst = ((top_h + y) * stride + left_w * 4) as usize;
+            buf[dst..dst + (center_w * 4) as usize]
+                .copy_from_slice(&center_canvas.data[src..src + (center_w * 4) as usize]);
+        }
+
+        BgraFrame::from_vec(view_w, view_h, stride, buf).unwrap()
+    };
+
+    let mut stitcher = LongShotStitcher::new(LongShotConfig {
+        direction: ScrollDirection::Vertical,
+        ..Default::default()
+    });
+    for step in 0..=steps {
+        let (len, conf, trimmed) = stitcher.push_frame(&build_vp(step)).expect("push 3-region");
+        assert_eq!(len, view_h + step * dy);
+        assert!(conf >= 0.95);
+        assert!(!trimmed);
+    }
+
+    let out = stitcher.finalize().expect("finalize 3-region");
+    assert_eq!((out.width, out.height), (view_w, total_h));
+
+    // Top navbar logo appears ONLY at y=7..21
+    let top_rows: Vec<u32> = (0..total_h)
+        .filter(|&y| out.pixel_at(40, y) == Some(top_logo))
+        .collect();
+    assert_eq!(top_rows, (7..21).collect::<Vec<_>>());
+
+    // Left pinned footer appears EXACTLY ONCE at very bottom [total_h - 32 .. total_h - 14)
+    let left_foot_rows: Vec<u32> = (0..total_h)
+        .filter(|&y| out.pixel_at(40, y) == Some(left_footer_col))
+        .collect();
+    assert_eq!(
+        left_foot_rows,
+        ((total_h - 32)..(total_h - 14)).collect::<Vec<_>>()
+    );
+
+    // Right floating FAB appears EXACTLY ONCE at very bottom [total_h - 34 .. total_h - 14)
+    let right_fab_rows: Vec<u32> = (0..total_h)
+        .filter(|&y| out.pixel_at(right_x0 + 40, y) == Some(right_fab_col))
+        .collect();
+    assert_eq!(
+        right_fab_rows,
+        ((total_h - 34)..(total_h - 14)).collect::<Vec<_>>()
+    );
+
+    // Center scrolling document [120..540, y=28..740) matches ground-truth pixel-for-pixel!
+    for y in 0..body_total_h {
+        for x in 0..center_w {
+            assert_eq!(
+                out.pixel_at(left_w + x, top_h + y),
+                center_canvas.pixel_at(x, y),
+                "center content mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // 2) Delayed-stop sidebar WITH a pinned footer at the bottom of its 2-step scroll:
+    //    verifies retroactive footer relocation erases from `old_body_end` (400), NOT Frame 0 (280)!
+    let s_view_h = 280u32;
+    let s_dy = 60u32;
+    let s_total_sidebar = s_view_h + 2 * s_dy; // 400
+    let s_total_main = s_view_h + 8 * s_dy; // 760
+    let s_stride = left_w * 4;
+    let mut s_data = vec![0u8; (s_stride * s_total_sidebar) as usize];
+    fill_rect_bgra(&mut s_data, s_stride, 0, 0, left_w - 1, s_total_sidebar, left_bg);
+    fill_rect_bgra(&mut s_data, s_stride, left_w - 1, 0, 1, s_total_sidebar, left_div);
+    // Scrollable TOC occupies y = 10..330, blank gap 330..364, bottom footer badge 366..390!
+    for idx in 0..16u32 {
+        fill_rect_bgra(
+            &mut s_data,
+            s_stride,
+            10,
+            10 + idx * 20,
+            88,
+            11,
+            RgbaColor::rgb(50 + (idx * 9) as u8, 60, 80 + (idx * 7) as u8),
+        );
+    }
+    fill_rect_bgra(&mut s_data, s_stride, 12, 366, 90, 24, left_footer_col);
+    let s_canvas = BgraFrame::from_vec(left_w, s_total_sidebar, s_stride, s_data).unwrap();
+    let m_w = view_w - left_w;
+    let m_canvas = make_textured_canvas(m_w, s_total_main);
+
+    let mut stitcher2 = LongShotStitcher::new(LongShotConfig::default());
+    for step in 0..=8u32 {
+        let s_y = step.min(2) * s_dy;
+        let m_y = step * s_dy;
+        let stride = view_w * 4;
+        let mut buf = vec![0u8; (stride * s_view_h) as usize];
+        for y in 0..s_view_h {
+            let dst = (y * stride) as usize;
+            let ss = ((s_y + y) * s_canvas.stride) as usize;
+            buf[dst..dst + (left_w * 4) as usize]
+                .copy_from_slice(&s_canvas.data[ss..ss + (left_w * 4) as usize]);
+            let ms = ((m_y + y) * m_canvas.stride) as usize;
+            buf[dst + (left_w * 4) as usize..dst + (view_w * 4) as usize]
+                .copy_from_slice(&m_canvas.data[ms..ms + (m_w * 4) as usize]);
+        }
+        let vp = BgraFrame::from_vec(view_w, s_view_h, stride, buf).unwrap();
+        let (len, conf, _) = stitcher2.push_frame(&vp).expect("push delayed footer");
+        assert_eq!(len, s_view_h + step * s_dy);
+        assert!(conf >= 0.95);
+    }
+    let out2 = stitcher2.finalize().expect("finalize delayed footer");
+    assert_eq!(out2.height, s_total_main);
+    // Delayed sidebar footer was retroactively erased from y=366..390 and moved ONCE to y=726..750!
+    let delayed_foot_rows: Vec<u32> = (0..s_total_main)
+        .filter(|&y| out2.pixel_at(40, y) == Some(left_footer_col))
+        .collect();
+    assert_eq!(
+        delayed_foot_rows,
+        ((s_total_main - 34)..(s_total_main - 10)).collect::<Vec<_>>(),
+        "delayed-stop sidebar footer must relocate cleanly ONCE to very bottom"
+    );
+    // And scrolled TOC items [0..330] stayed completely intact!
+    for y in 0..330 {
+        for x in 0..left_w {
+            assert_eq!(out2.pixel_at(x, y), s_canvas.pixel_at(x, y));
+        }
+    }
+}

@@ -48,15 +48,16 @@ use app_shell::tray::{
     DEFAULT_TRAY_TOOLTIP, NIN_BALLOONUSERCLICK, TOAST_TITLE_DEFAULT, WM_TRAY_CALLBACK,
 };
 use app_shell::ui_contract::{
-    OcrAsyncSource, PortableExportReport, PortableImportReport, ScriptHost, SettingsHost,
-    SettingsTabId, SyncError, SyncReport, TranslateAsyncSource,
+    OcrAsyncSource, PortableExportReport, PortableImportReport, ReleaseInfo, ScriptHost,
+    SettingsHost, SettingsTabId, SyncError, SyncReport, TranslateAsyncSource, UpdateCheckOutcome,
+    UpdateDialogLaunch, UpdateDialogOutcome,
 };
 use capture_engine::{enumerate_virtual_desktop, CaptureSession, UiElementDetector};
 use core_types::annotation::PrivacyDetection;
 use core_types::command::CaptureFrameEffect;
 use core_types::config::{
     DialogStyle, FloatingBarMode, SaveNotifyClickAction, ThemeMode, TranslationSystemSettings,
-    TrayClickAction, UiDetectionMode,
+    TrayClickAction, UiDetectionMode, UpdatePolicy,
 };
 use core_types::{
     AnnotationScene, AppCommand, AppConfig, BarcodeResult, BgraFrame, CaptureRegion,
@@ -73,7 +74,8 @@ use ocr_barcode::{
 use parking_lot::Mutex;
 use pin_manager::{PinContextAction, PinEvent, PinManager, PinRuntimeMode};
 use render_canvas::{
-    composite_annotations, export_image_to_file, render_toolbar_preview_png, CaptureOverlay,
+    composite_annotations, export_image_to_file, render_mosaic_preview_png,
+    render_toolbar_preview_png, CaptureOverlay,
     GpuContext, OverlayHost, WM_APP_AUTOMOSAIC_READY, WM_APP_QR_READY, WM_APP_UIA_READY,
 };
 use screen_recorder::{probe_hardware_h264_encoders, RecordedClip, RecordingSession};
@@ -136,11 +138,18 @@ const WM_APP_PIN_OCR_READY: u32 = WM_APP + 53;
 const WM_APP_BG_TOAST: u32 = WM_APP + 54;
 const WM_APP_PIN_EVENT: u32 = WM_APP + 55;
 const WM_APP_SYNC_DONE: u32 = WM_APP + 56;
+const WM_APP_UPDATE_READY: u32 = WM_APP + 57;
 
 const TIMER_REAPER_ID: usize = 901;
 const TIMER_PIN_TICK_ID: usize = 902;
 const TIMER_HOUSEKEEPING_ID: usize = 904;
 const TIMER_TRAY_CLICK_ID: usize = 905;
+const TIMER_STARTUP_UPDATE_ID: usize = 906;
+const TIMER_PERIODIC_UPDATE_ID: usize = 907;
+
+const STARTUP_UPDATE_DELAY_MS: u32 = 15_000;
+const PERIODIC_UPDATE_INTERVAL_SECS: u64 = 6 * 3600;
+const PERIODIC_UPDATE_INTERVAL_MS: u32 = 6 * 3600 * 1000;
 
 // ============================================================================
 // Non-Reentrant Shell Event Bridge (Zero `&mut AppController` Aliasing UB!)
@@ -158,6 +167,7 @@ enum ShellEvent {
     ToastReady,
     PinEventReady,
     SyncDone,
+    UpdateReady,
     Timer(usize),
 }
 
@@ -192,6 +202,7 @@ impl ShellWindowBridge {
                 | ShellEvent::ToastReady
                 | ShellEvent::PinEventReady
                 | ShellEvent::SyncDone
+                | ShellEvent::UpdateReady
         ) && q.back() == Some(&ev)
         {
             return;
@@ -255,9 +266,18 @@ enum CliAction {
         out_path: PathBuf,
         dark_override: Option<bool>,
     },
+    PreviewUpdate {
+        out_path: PathBuf,
+        dark_override: Option<bool>,
+    },
     PreviewToolbar {
         out_path: PathBuf,
         show_more_popover: bool,
+    },
+    PreviewMosaic {
+        out_path: PathBuf,
+        rect_mode: bool,
+        solid_fill: bool,
     },
     ForwardCommand(AppCommand),
 }
@@ -294,6 +314,14 @@ fn parse_cli_args(args: &[String]) -> CliAction {
                     };
                 }
             }
+            "--preview-update" => {
+                if let Some(out) = args.get(i + 1) {
+                    return CliAction::PreviewUpdate {
+                        out_path: PathBuf::from(out),
+                        dark_override: parse_dark_override_arg(args.get(i + 2)),
+                    };
+                }
+            }
             "--preview-toolbar" => {
                 if let Some(out) = args.get(i + 1) {
                     let show_more_popover = args.get(i + 2).is_some_and(|flag| {
@@ -305,6 +333,21 @@ fn parse_cli_args(args: &[String]) -> CliAction {
                     return CliAction::PreviewToolbar {
                         out_path: PathBuf::from(out),
                         show_more_popover,
+                    };
+                }
+            }
+            "--preview-mosaic" => {
+                if let Some(out) = args.get(i + 1) {
+                    let mode_arg = args
+                        .get(i + 2)
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let rect_mode = matches!(mode_arg.as_str(), "rect" | "box" | "square" | "true" | "1");
+                    let solid_fill = matches!(mode_arg.as_str(), "solid" | "fill" | "color");
+                    return CliAction::PreviewMosaic {
+                        out_path: PathBuf::from(out),
+                        rect_mode,
+                        solid_fill,
                     };
                 }
             }
@@ -382,11 +425,65 @@ fn parse_cli_args(args: &[String]) -> CliAction {
                     return CliAction::ForwardCommand(cmd);
                 }
             }
+            "--updated-from" | "--cleanup-old" | "--updated-version" => {
+                i += 2;
+                continue;
+            }
             _ => {}
         }
         i += 1;
     }
     CliAction::RunNormal
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StartupUpdateCleanup {
+    old_pid: Option<u32>,
+    old_path: Option<PathBuf>,
+    updated_version: Option<String>,
+}
+
+impl StartupUpdateCleanup {
+    fn is_present(&self) -> bool {
+        self.old_pid.is_some() || self.old_path.is_some() || self.updated_version.is_some()
+    }
+}
+
+fn parse_startup_update_cleanup(args: &[String]) -> StartupUpdateCleanup {
+    let mut out = StartupUpdateCleanup::default();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--updated-from" => {
+                if let Some(val) = args.get(i + 1) {
+                    out.old_pid = val.trim().parse::<u32>().ok();
+                    i += 2;
+                    continue;
+                }
+            }
+            "--cleanup-old" => {
+                if let Some(val) = args.get(i + 1) {
+                    if !val.trim().is_empty() {
+                        out.old_path = Some(PathBuf::from(val));
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "--updated-version" => {
+                if let Some(val) = args.get(i + 1) {
+                    if !val.trim().is_empty() {
+                        out.updated_version = Some(val.trim().to_string());
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 fn parse_url_scheme(url: &str) -> Option<AppCommand> {
@@ -1164,6 +1261,14 @@ impl PendingScriptCaptureState {
     }
 }
 
+enum BgUpdatePayload {
+    PromptAvailable(ReleaseInfo),
+    AutoStagedReady {
+        release: ReleaseInfo,
+        staged_path: PathBuf,
+    },
+}
+
 // ============================================================================
 // AppController — Complete Runtime Coordinator
 // ============================================================================
@@ -1200,6 +1305,17 @@ struct AppController {
     config_revision: u64,
     auto_sync_in_flight: Arc<AtomicBool>,
     pending_sync_result: Arc<Mutex<Option<(u64, AppConfig, SyncReport)>>>,
+
+    // Lazy background auto-updater state (0 threads / 0 winhttp.dll loads at idle!)
+    last_update_check_at: Instant,
+    update_check_in_flight: Arc<AtomicBool>,
+    pending_update_result: Arc<Mutex<Option<BgUpdatePayload>>>,
+    stashed_update_launch: Option<UpdateDialogLaunch>,
+    notified_update_version: Option<String>,
+    startup_update_timer_armed: bool,
+    startup_update_check_done: bool,
+    periodic_update_timer_armed: bool,
+    pending_update_restart: bool,
 
     reaper_timer_armed: bool,
     pin_timer_armed: bool,
@@ -1310,6 +1426,15 @@ impl AppController {
             config_revision: 0,
             auto_sync_in_flight: Arc::new(AtomicBool::new(false)),
             pending_sync_result: Arc::new(Mutex::new(None)),
+            last_update_check_at: Instant::now(),
+            update_check_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_update_result: Arc::new(Mutex::new(None)),
+            stashed_update_launch: None,
+            notified_update_version: None,
+            startup_update_timer_armed: false,
+            startup_update_check_done: false,
+            periodic_update_timer_armed: false,
+            pending_update_restart: false,
             reaper_timer_armed: false,
             pin_timer_armed: false,
             housekeeping_timer_armed: false,
@@ -1557,6 +1682,7 @@ impl AppController {
                     }
                 }
             }
+            ShellEvent::UpdateReady => self.handle_background_update_ready(),
             ShellEvent::Timer(timer_id) => self.on_timer(timer_id),
         }
     }
@@ -1607,6 +1733,44 @@ impl AppController {
                 let _ = KillTimer(Some(self.hwnd), TIMER_HOUSEKEEPING_ID);
             }
             self.housekeeping_timer_armed = false;
+        }
+
+        let auto_update_enabled = self.config.system.update_policy != UpdatePolicy::Disabled;
+        let want_startup_update = auto_update_enabled && !self.startup_update_check_done;
+        if want_startup_update && !self.startup_update_timer_armed {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.hwnd),
+                    TIMER_STARTUP_UPDATE_ID,
+                    STARTUP_UPDATE_DELAY_MS,
+                    None,
+                );
+            }
+            self.startup_update_timer_armed = true;
+        } else if !want_startup_update && self.startup_update_timer_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_STARTUP_UPDATE_ID);
+            }
+            self.startup_update_timer_armed = false;
+        }
+
+        // When housekeeping isn't running, arm a low-power 6-hour timer directly (zero 1s wakeups!).
+        let want_periodic_update = auto_update_enabled && !want_housekeeping;
+        if want_periodic_update && !self.periodic_update_timer_armed {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.hwnd),
+                    TIMER_PERIODIC_UPDATE_ID,
+                    PERIODIC_UPDATE_INTERVAL_MS,
+                    None,
+                );
+            }
+            self.periodic_update_timer_armed = true;
+        } else if !want_periodic_update && self.periodic_update_timer_armed {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PERIODIC_UPDATE_ID);
+            }
+            self.periodic_update_timer_armed = false;
         }
     }
 
@@ -2208,6 +2372,8 @@ impl AppController {
             } else if let Some(qr) = outcome.qr_text {
                 let _ = write_text_to_clipboard(&qr, None);
                 self.notify_toast("已复制二维码内容", &qr);
+            } else if outcome.action == ShotAction::Close {
+                // Explicit pure red `×` close/cancel: zero toast, zero copy, zero history side effects.
             } else if !bbox.is_empty() {
                 if let Some(cropped) = cropped_opt {
                     let effective_action = if outcome.action == ShotAction::Edit
@@ -2278,6 +2444,9 @@ impl AppController {
         action: ShotAction,
         explicit_save_path: Option<PathBuf>,
     ) {
+        if action == ShotAction::Close {
+            return;
+        }
         let bbox = region.bounding_box();
         self.region_history.push(bbox);
 
@@ -2873,6 +3042,11 @@ impl AppController {
             } else if let Some(picked) = out.picked_color {
                 let _ = write_text_to_clipboard(&picked, None);
                 self.notify_toast("已复制颜色值", &picked);
+            } else if let Some(qr) = out.qr_text {
+                let _ = write_text_to_clipboard(&qr, None);
+                self.notify_toast("已复制二维码内容", &qr);
+            } else if out.action == ShotAction::Close {
+                // Explicit pure cancel: return cleanly with zero side effects.
             } else {
                 let next_act = if out.action == ShotAction::ImageEdit {
                     ShotAction::Copy
@@ -3591,6 +3765,195 @@ impl AppController {
                 sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
             }
         }
+        if self.pending_update_restart {
+            unsafe {
+                PostQuitMessage(0);
+            }
+        }
+    }
+
+    fn open_update_dialog_flow(&mut self, launch: UpdateDialogLaunch) -> String {
+        let outcome = {
+            let _modal = ModalGuard::enter(&self.bridge);
+            app_shell::feature_windows::open_update_dialog(&self.config, launch)
+        };
+        match outcome {
+            Ok(UpdateDialogOutcome::Dismissed) => String::new(),
+            Ok(UpdateDialogOutcome::SkipVersion(ver)) => {
+                let normalized = app_shell::updater::normalize_version_str(&ver);
+                if !normalized.is_empty() {
+                    self.config.system.skipped_version = Some(normalized.clone());
+                    self.config_revision = self.config_revision.wrapping_add(1);
+                    let _ = self.paths.save_config(&self.config);
+                    let msg = format!("已跳过版本 v{normalized}");
+                    self.notify_toast(TOAST_TITLE_DEFAULT, &msg);
+                    msg
+                } else {
+                    String::new()
+                }
+            }
+            Ok(UpdateDialogOutcome::RestartNow {
+                staged_path,
+                release,
+            }) => {
+                if self.config.pin.restore_unclosed_on_start {
+                    self.persist_pin_session();
+                }
+                match app_shell::updater::apply_staged_update_and_restart(&staged_path, &release) {
+                    Ok(()) => {
+                        self.pending_update_restart = true;
+                        unsafe {
+                            PostQuitMessage(0);
+                        }
+                        format!("正在重启并更新至 v{}...", release.version)
+                    }
+                    Err(err) => {
+                        self.notify_toast("更新安装失败", &err);
+                        err
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("打开软件更新窗口失败：{e}");
+                self.notify_toast("检查更新失败", &msg);
+                msg
+            }
+        }
+    }
+
+    fn spawn_background_update_check(&mut self) {
+        let policy = self.config.system.update_policy;
+        if policy == UpdatePolicy::Disabled {
+            return;
+        }
+        if self.update_check_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.last_update_check_at = Instant::now();
+
+        let channel = self.config.system.release_channel;
+        let proxy = self.config.system.proxy.clone();
+        let skipped = self.config.system.skipped_version.clone();
+        let updates_dir = self.paths.root.join("updates");
+        let in_flight = Arc::clone(&self.update_check_in_flight);
+        let result_slot = Arc::clone(&self.pending_update_result);
+        let hwnd_raw = self.hwnd.0 as isize;
+
+        let spawned = thread::Builder::new()
+            .name("swiftpin-updater".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                struct ResetGuard(Arc<AtomicBool>);
+                impl Drop for ResetGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetGuard(in_flight);
+
+                let UpdateCheckOutcome::Available(release) =
+                    app_shell::updater::check_github_release(channel, &proxy, None)
+                else {
+                    return;
+                };
+                if app_shell::updater::is_version_skipped(&release.version, skipped.as_deref()) {
+                    return;
+                }
+
+                let payload = match policy {
+                    UpdatePolicy::Disabled => return,
+                    UpdatePolicy::NotifyDialog => BgUpdatePayload::PromptAvailable(release),
+                    UpdatePolicy::AutoUpgrade => {
+                        let cancel = AtomicBool::new(false);
+                        match app_shell::updater::download_and_verify_release(
+                            &release,
+                            &updates_dir,
+                            &proxy,
+                            &cancel,
+                            |_| {},
+                        ) {
+                            Ok(staged_path) => BgUpdatePayload::AutoStagedReady {
+                                release,
+                                staged_path,
+                            },
+                            Err(_) => return,
+                        }
+                    }
+                };
+
+                *result_slot.lock() = Some(payload);
+                if hwnd_raw != 0 {
+                    let hwnd = HWND(hwnd_raw as *mut _);
+                    unsafe {
+                        if IsWindow(Some(hwnd)).as_bool() {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_APP_UPDATE_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            });
+
+        if spawned.is_err() {
+            self.update_check_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    fn handle_background_update_ready(&mut self) {
+        let Some(payload) = self.pending_update_result.lock().take() else {
+            return;
+        };
+        if self.config.system.update_policy == UpdatePolicy::Disabled {
+            return;
+        }
+
+        let (release, pre_staged_path) = match payload {
+            BgUpdatePayload::PromptAvailable(rel) => (rel, None),
+            BgUpdatePayload::AutoStagedReady {
+                release,
+                staged_path,
+            } => (release, Some(staged_path)),
+        };
+
+        if app_shell::updater::is_version_skipped(
+            &release.version,
+            self.config.system.skipped_version.as_deref(),
+        ) {
+            return;
+        }
+        if self.notified_update_version.as_deref() == Some(release.version.as_str()) {
+            return;
+        }
+        self.notified_update_version = Some(release.version.clone());
+
+        let launch = UpdateDialogLaunch {
+            initial_release: Some(release.clone()),
+            pre_staged_path: pre_staged_path.clone(),
+            staging_dir: Some(self.paths.root.join("updates")),
+        };
+
+        // Avoid stealing focus during fullscreen games; toast + stash for one-click launch!
+        if is_fullscreen_game_active() {
+            let body = if pre_staged_path.is_some() {
+                format!(
+                    "新版本 v{} 已下载并校验完成，点击此通知立即重启更新",
+                    release.version
+                )
+            } else {
+                format!(
+                    "发现 SwiftPin 新版本 v{}，点击此通知查看更新详情",
+                    release.version
+                )
+            };
+            self.stashed_update_launch = Some(launch);
+            self.notify_toast("发现新版本 · SwiftPin", &body);
+            return;
+        }
+
+        let _ = self.open_update_dialog_flow(launch);
     }
 
     fn apply_updated_config(&mut self, updated: AppConfig) {
@@ -3778,6 +4141,10 @@ impl AppController {
     fn on_tray_message(&mut self, event: u32) {
         match event {
             NIN_BALLOONUSERCLICK => {
+                if let Some(launch) = self.stashed_update_launch.take() {
+                    let _ = self.open_update_dialog_flow(launch);
+                    return;
+                }
                 // `P0-26`: Honor `SaveNotifyClickAction` when clicking a quick-save notification!
                 if let Some(path) = self.last_quick_saved_path.clone() {
                     match self.config.save.quick_save.notification_click_action {
@@ -3916,6 +4283,22 @@ impl AppController {
                             self.pin_manager.update_settings(clear_cfg);
                             self.pin_manager.update_settings(self.config.pin.clone());
                             self.notify_toast(TOAST_TITLE_DEFAULT, "已清除贴图历史");
+                        }
+                        TrayMenuAction::CheckForUpdates => {
+                            let launch = self
+                                .stashed_update_launch
+                                .take()
+                                .filter(|l| {
+                                    l.pre_staged_path
+                                        .as_ref()
+                                        .is_some_and(|p| p.exists())
+                                })
+                                .unwrap_or_else(|| UpdateDialogLaunch {
+                                    initial_release: None,
+                                    pre_staged_path: None,
+                                    staging_dir: Some(self.paths.root.join("updates")),
+                                });
+                            let _ = self.open_update_dialog_flow(launch);
                         }
                     }
                 }
@@ -4456,6 +4839,11 @@ impl AppController {
             } else if let Some(picked) = out.picked_color {
                 let _ = write_text_to_clipboard(&picked, None);
                 self.notify_toast("已复制颜色值", &picked);
+            } else if let Some(qr) = out.qr_text {
+                let _ = write_text_to_clipboard(&qr, None);
+                self.notify_toast("已复制二维码内容", &qr);
+            } else if out.action == ShotAction::Close {
+                // Explicit pure cancel: return cleanly with zero side effects.
             } else {
                 // Updates `PinContent::Image.scene` IN-PLACE preserving opacity, lock, topmost,
                 // group, title, transforms, OCR results, and text markups!
@@ -4542,6 +4930,30 @@ impl AppController {
                             self.auto_sync_in_flight.store(false, Ordering::Release);
                         }
                     }
+                }
+                // 3. Periodic 6-hour automatic GitHub Releases update check (zero idle DLL load!).
+                if self.startup_update_check_done
+                    && self.config.system.update_policy != UpdatePolicy::Disabled
+                    && self.last_update_check_at.elapsed()
+                        >= Duration::from_secs(PERIODIC_UPDATE_INTERVAL_SECS)
+                {
+                    self.spawn_background_update_check();
+                }
+            }
+            TIMER_STARTUP_UPDATE_ID => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_STARTUP_UPDATE_ID);
+                }
+                self.startup_update_timer_armed = false;
+                self.startup_update_check_done = true;
+                self.spawn_background_update_check();
+            }
+            TIMER_PERIODIC_UPDATE_ID => {
+                if self.config.system.update_policy != UpdatePolicy::Disabled
+                    && self.last_update_check_at.elapsed()
+                        >= Duration::from_secs(PERIODIC_UPDATE_INTERVAL_SECS)
+                {
+                    self.spawn_background_update_check();
                 }
             }
             TIMER_TRAY_CLICK_ID => {
@@ -4641,6 +5053,23 @@ impl SettingsHost for AppController {
             let _ = self.hotkeys.reload(&self.config.shortcuts);
             sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
         }
+    }
+
+    fn on_check_for_updates(&mut self) -> UpdateCheckOutcome {
+        app_shell::updater::check_github_release(
+            self.config.system.release_channel,
+            &self.config.system.proxy,
+            None,
+        )
+    }
+
+    fn on_open_update_check(&mut self) -> String {
+        let launch = UpdateDialogLaunch {
+            initial_release: None,
+            pre_staged_path: None,
+            staging_dir: Some(self.paths.root.join("updates")),
+        };
+        self.open_update_dialog_flow(launch)
     }
 }
 
@@ -4885,6 +5314,10 @@ unsafe extern "system" fn shell_wnd_proc(
         }
         WM_APP_SYNC_DONE => {
             bridge.push(hwnd, ShellEvent::SyncDone);
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_READY => {
+            bridge.push(hwnd, ShellEvent::UpdateReady);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -5838,8 +6271,12 @@ fn main() {
             println!("                                   离线渲染 150% HiDPI 液态玻璃文字识别窗口预览图");
             println!("  swiftpin.exe --preview-translate <out.png> [dark|light]");
             println!("                                   离线渲染 150% HiDPI 液态玻璃 AI 翻译窗口预览图");
+            println!("  swiftpin.exe --preview-update <out.png> [dark|light]");
+            println!("                                   离线渲染 150% HiDPI 液态玻璃软件更新弹窗预览图");
             println!("  swiftpin.exe --preview-toolbar <out.png> [more]");
             println!("                                   离线渲染 150% HiDPI 模块化液态玻璃工具栏（可选展开 ··· 菜单）预览图");
+            println!("  swiftpin.exe --preview-mosaic <out.png> [brush|rect|solid]");
+            println!("                                   离线渲染 150% HiDPI 马赛克/模糊双模式（涂抹画笔/拖动方框）实景预览图");
             println!("  swiftpin.exe --version           显示版本信息");
             println!("  swiftpin.exe --help              显示此帮助信息");
             return;
@@ -5933,6 +6370,31 @@ fn main() {
             }
             return;
         }
+        CliAction::PreviewUpdate {
+            out_path,
+            dark_override,
+        } => {
+            unsafe {
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            let cfg = AppConfig::default();
+            match app_shell::feature_windows::render_update_preview_png(
+                &cfg,
+                &out_path,
+                dark_override,
+            ) {
+                Ok(()) => {
+                    println!("Rendered update dialog preview to {}", out_path.display());
+                    let _ = std::io::stdout().flush();
+                }
+                Err(e) => {
+                    eprintln!("Failed to render update dialog preview: {e}");
+                    let _ = std::io::stderr().flush();
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         CliAction::PreviewToolbar {
             out_path,
             show_more_popover,
@@ -5954,6 +6416,28 @@ fn main() {
             }
             return;
         }
+        CliAction::PreviewMosaic {
+            out_path,
+            rect_mode,
+            solid_fill,
+        } => {
+            unsafe {
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            let cfg = AppConfig::default();
+            match render_mosaic_preview_png(&cfg, rect_mode, solid_fill, &out_path) {
+                Ok(()) => {
+                    println!("Rendered mosaic preview to {}", out_path.display());
+                    let _ = std::io::stdout().flush();
+                }
+                Err(e) => {
+                    eprintln!("Failed to render mosaic preview: {e}");
+                    let _ = std::io::stderr().flush();
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         _ => {}
     }
 
@@ -5964,6 +6448,19 @@ fn main() {
     let initial_cmd = match cli {
         CliAction::ForwardCommand(c) => Some(c),
         _ => None,
+    };
+
+    // Perform post-update cleanup BEFORE acquiring the single-instance mutex so the exiting
+    // previous executable finishes releasing both the mutex and `swiftpin.exe.old`!
+    let update_cleanup = parse_startup_update_cleanup(&args);
+    let post_update_toast = if update_cleanup.is_present() {
+        app_shell::updater::cleanup_after_update(
+            update_cleanup.old_pid,
+            update_cleanup.old_path.as_deref(),
+            update_cleanup.updated_version.as_deref(),
+        )
+    } else {
+        None
     };
 
     let _mutex_guard = match SingleInstanceGuard::acquire() {
@@ -5999,6 +6496,10 @@ fn main() {
     }
 
     ctrl.check_startup_crash_recovery();
+
+    if let Some(msg) = post_update_toast {
+        ctrl.notify_toast(TOAST_TITLE_DEFAULT, &msg);
+    }
 
     if let Some(cmd) = initial_cmd {
         ctrl.dispatch(cmd);
@@ -6129,14 +6630,43 @@ mod tests {
         b.push(HWND::default(), ShellEvent::PinOcrReady);
         b.push(HWND::default(), ShellEvent::SyncDone);
         b.push(HWND::default(), ShellEvent::SyncDone);
+        b.push(HWND::default(), ShellEvent::UpdateReady);
+        b.push(HWND::default(), ShellEvent::UpdateReady);
         b.push(HWND::default(), ShellEvent::Tray(WM_RBUTTONUP));
 
         assert_eq!(b.pop_next(), Some(ShellEvent::Hotkey(100)));
         assert_eq!(b.pop_next(), Some(ShellEvent::Timer(TIMER_PIN_TICK_ID)));
         assert_eq!(b.pop_next(), Some(ShellEvent::PinOcrReady));
         assert_eq!(b.pop_next(), Some(ShellEvent::SyncDone));
+        assert_eq!(b.pop_next(), Some(ShellEvent::UpdateReady));
         assert_eq!(b.pop_next(), Some(ShellEvent::Tray(WM_RBUTTONUP)));
         assert_eq!(b.pop_next(), None);
+    }
+
+    #[test]
+    fn cli_parses_post_update_cleanup_flags_without_breaking_normal_boot() {
+        let args: Vec<String> = [
+            "swiftpin.exe",
+            "--updated-from",
+            "4242",
+            "--cleanup-old",
+            r"C:\Apps\swiftpin.exe.old",
+            "--updated-version",
+            "0.3.2",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        assert_eq!(parse_cli_args(&args), CliAction::RunNormal);
+        let cleanup = parse_startup_update_cleanup(&args);
+        assert!(cleanup.is_present());
+        assert_eq!(cleanup.old_pid, Some(4242));
+        assert_eq!(
+            cleanup.old_path,
+            Some(PathBuf::from(r"C:\Apps\swiftpin.exe.old"))
+        );
+        assert_eq!(cleanup.updated_version.as_deref(), Some("0.3.2"));
     }
 
     #[test]
@@ -6166,10 +6696,38 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_cli_args(&s(&[
+                "swiftpin.exe",
+                "--preview-update",
+                "upd.png",
+                "dark"
+            ])),
+            CliAction::PreviewUpdate {
+                out_path: PathBuf::from("upd.png"),
+                dark_override: Some(true),
+            }
+        );
+        assert_eq!(
             parse_cli_args(&s(&["swiftpin.exe", "--preview-toolbar", "tb.png"])),
             CliAction::PreviewToolbar {
                 out_path: PathBuf::from("tb.png"),
                 show_more_popover: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["swiftpin.exe", "--preview-mosaic", "mos.png", "rect"])),
+            CliAction::PreviewMosaic {
+                out_path: PathBuf::from("mos.png"),
+                rect_mode: true,
+                solid_fill: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["swiftpin.exe", "--preview-mosaic", "mos2.png", "solid"])),
+            CliAction::PreviewMosaic {
+                out_path: PathBuf::from("mos2.png"),
+                rect_mode: false,
+                solid_fill: true,
             }
         );
         assert_eq!(

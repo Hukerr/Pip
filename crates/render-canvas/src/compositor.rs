@@ -1986,6 +1986,50 @@ fn render_highlighter(buf: &mut [u8], w: u32, h: u32, hl: &HighlighterAnnotation
 // Tools #7 & #8: Mosaic & Auto-Mosaic (Pixelate, Separable Gaussian Blur, Solid Fill, [PRO] Smart Erase)
 // ============================================================================
 
+/// Pixelate block side length in physical pixels for a given mosaic `strength`
+/// (`4..=40` UI scale; legacy `1..=100` values clamp cleanly to `4..=48`).
+#[inline]
+pub fn mosaic_pixel_block_px(strength: u8) -> u32 {
+    (strength as u32).clamp(4, 48)
+}
+
+/// Gaussian blur standard deviation (sigma in physical pixels) for a given mosaic `strength`
+/// (`4..=40` UI scale; legacy `1..=100` values clamp cleanly to `1.0..=22.0`).
+#[inline]
+pub fn mosaic_blur_sigma(strength: u8) -> f32 {
+    ((strength.clamp(2, 48) as f32) * 0.45).clamp(1.0, 22.0)
+}
+
+/// Evaluate quadratic midpoint Bezier segments matching GPU `build_ink_path_with_tip`
+/// so freehand Mosaic/Eraser brush strokes export identically to the live Direct2D preview.
+fn expand_quadratic_midpoint_stroke(points: &[PointF]) -> Vec<PointF> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let mut out = Vec::with_capacity(points.len() * 4);
+    let mut cur = points[0];
+    out.push(cur);
+    for i in 1..(points.len() - 1) {
+        let ctrl = points[i];
+        let mid = points[i].midpoint(points[i + 1]);
+        let approx_len = cur.distance_to(ctrl) + ctrl.distance_to(mid);
+        let steps = ((approx_len / 3.0).ceil() as usize).clamp(2, 20);
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let u = 1.0 - t;
+            let x = u * u * cur.x + 2.0 * u * t * ctrl.x + t * t * mid.x;
+            let y = u * u * cur.y + 2.0 * u * t * ctrl.y + t * t * mid.y;
+            out.push(PointF::new(x, y));
+        }
+        cur = mid;
+    }
+    let last = *points.last().unwrap();
+    if out.last().is_none_or(|p| p.distance_to(last) > 0.25) {
+        out.push(last);
+    }
+    out
+}
+
 struct RegionCoverage {
     x0: u32,
     y0: u32,
@@ -2000,13 +2044,14 @@ fn rasterize_mosaic_region(region: &MosaicRegion, w: u32, h: u32) -> Option<Regi
             if points.is_empty() {
                 return None;
             }
+            let smooth_pts = expand_quadratic_midpoint_stroke(points);
             let half_w = (*width * 0.5).max(1.0);
             let pad = half_w + 2.0;
             let mut min_x = f32::INFINITY;
             let mut min_y = f32::INFINITY;
             let mut max_x = f32::NEG_INFINITY;
             let mut max_y = f32::NEG_INFINITY;
-            for p in points {
+            for p in &smooth_pts {
                 min_x = min_x.min(p.x);
                 min_y = min_y.min(p.y);
                 max_x = max_x.max(p.x);
@@ -2023,8 +2068,8 @@ fn rasterize_mosaic_region(region: &MosaicRegion, w: u32, h: u32) -> Option<Regi
             let bh = (y1 - y0 + 1) as u32;
             let mut cov = vec![0.0f32; (bw as usize) * (bh as usize)];
 
-            if points.len() == 1 {
-                let c = points[0];
+            if smooth_pts.len() == 1 {
+                let c = smooth_pts[0];
                 for ly in 0..bh {
                     let fy = (y0 as u32 + ly) as f32 + 0.5;
                     for lx in 0..bw {
@@ -2034,7 +2079,7 @@ fn rasterize_mosaic_region(region: &MosaicRegion, w: u32, h: u32) -> Option<Regi
                     }
                 }
             } else {
-                for seg in points.windows(2) {
+                for seg in smooth_pts.windows(2) {
                     let a = seg[0];
                     let b = seg[1];
                     let sx0 = ((a.x.min(b.x) - pad).floor() as i32).max(x0);
@@ -2136,8 +2181,7 @@ fn apply_mosaic_effect_over_coverage(
         }
 
         MosaicEffect::Pixelate => {
-            let block = (((s as f32 / 100.0) * 28.0) + 4.0).round() as u32;
-            let block = block.max(2);
+            let block = mosaic_pixel_block_px(s);
             // Compute block averages on the grid aligned to (0,0) covering [x0..x0+bw, y0..y0+bh]
             let bx0 = rc.x0 / block;
             let by0 = rc.y0 / block;
@@ -2206,7 +2250,7 @@ fn apply_mosaic_effect_over_coverage(
         }
 
         MosaicEffect::GaussianBlur => {
-            let sigma = 1.0 + (s as f32 / 100.0) * 16.0;
+            let sigma = mosaic_blur_sigma(s);
             let radius = (sigma * 3.0).ceil() as u32;
             let pad = radius.min(48);
 

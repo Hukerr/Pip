@@ -12,7 +12,7 @@ use core_types::annotation::{
 };
 use core_types::command::{CaptureFrameEffect, ShotAction};
 use core_types::config::{
-    AppConfig, MagnifierSettings, ThemeMode, ToolbarModuleId, ToolbarModuleVisibility,
+    AppConfig, MagnifierSettings, MosaicShape, ThemeMode, ToolbarModuleId, ToolbarModuleVisibility,
     ToolbarModulesConfig,
 };
 use core_types::geometry::{
@@ -136,6 +136,8 @@ pub enum ToolbarIconKind {
     FrameEffect = 36,
     DropShadow = 37,
     SettingsGear = 38,
+    MosaicBrush = 39,
+    MosaicRect = 40,
 }
 
 /// Persistent hysteresis state for Magnifier Loupe quadrant placement (12 DIP dead-band prevents flicker!).
@@ -270,6 +272,12 @@ impl ActiveToolStyle {
             ann.highlighter_palette.clone()
         };
 
+        let default_solid_fill = common_palette
+            .iter()
+            .copied()
+            .find(|c| c.r <= 40 && c.g <= 40 && c.b <= 40)
+            .unwrap_or(RgbaColor::rgb(30, 30, 30));
+
         Self {
             active_tool: None,
             shared_color_across_tools: ann.shared_color_across_tools,
@@ -304,10 +312,10 @@ impl ActiveToolStyle {
             highlighter_is_rect: false,
             highlighter_blend: HighlighterBlend::Multiply,
             highlighter_width: 18.0,
-            mosaic_is_rect: false,
-            mosaic_effect: MosaicEffect::Pixelate,
-            mosaic_strength: 35,
-            mosaic_brush_width: 24.0,
+            mosaic_is_rect: ann.default_mosaic_shape == MosaicShape::Rect,
+            mosaic_effect: ann.default_mosaic_mode.to_mosaic_effect(default_solid_fill),
+            mosaic_strength: 12,
+            mosaic_brush_width: 28.0,
             mosaic_corner_radius: 0.0,
             auto_mosaic_sync_similar: true,
             text_font_family: cfg.appearance.theme_font.clone(),
@@ -341,9 +349,42 @@ impl ActiveToolStyle {
         }
     }
 
+    pub fn mosaic_shape(&self) -> MosaicShape {
+        if self.mosaic_is_rect {
+            MosaicShape::Rect
+        } else {
+            MosaicShape::Brush
+        }
+    }
+
+    pub fn set_mosaic_shape(&mut self, shape: MosaicShape) {
+        self.mosaic_is_rect = shape == MosaicShape::Rect;
+    }
+
+    /// Context-aware HUD label for Mosaic intensity in `拖动方框` mode (`"模糊强度"` / `"马赛克"` / `"强度"`).
+    pub fn mosaic_rect_strength_label(&self) -> &'static str {
+        match self.mosaic_effect {
+            MosaicEffect::GaussianBlur => "模糊强度",
+            MosaicEffect::Pixelate => "马赛克",
+            MosaicEffect::SolidFill { .. } | MosaicEffect::SmartErase => "强度",
+        }
+    }
+
     pub fn current_color(&self) -> RgbaColor {
         match self.active_tool {
             Some(AnnotationToolKind::Highlighter) => self.highlighter_color,
+            Some(AnnotationToolKind::Mosaic | AnnotationToolKind::AutoMosaic) => {
+                if let MosaicEffect::SolidFill { color } = self.mosaic_effect {
+                    color
+                } else if !self.shared_color_across_tools {
+                    self.per_tool_colors
+                        .get(&self.active_tool.unwrap())
+                        .copied()
+                        .unwrap_or(self.shared_color)
+                } else {
+                    self.shared_color
+                }
+            }
             Some(tool) if !self.shared_color_across_tools => self
                 .per_tool_colors
                 .get(&tool)
@@ -442,32 +483,45 @@ impl ActiveToolStyle {
             }
             Some(AnnotationToolKind::Mosaic) => {
                 if !self.mosaic_is_rect {
-                    self.mosaic_brush_width =
-                        (self.mosaic_brush_width + steps as f32 * 4.0).clamp(8.0, 100.0);
+                    for _ in 0..count {
+                        let step = if self.mosaic_brush_width < 20.0
+                            || (self.mosaic_brush_width == 20.0 && dir < 0)
+                        {
+                            2.0
+                        } else if self.mosaic_brush_width < 60.0
+                            || (self.mosaic_brush_width == 60.0 && dir < 0)
+                        {
+                            4.0
+                        } else {
+                            8.0
+                        };
+                        self.mosaic_brush_width =
+                            (self.mosaic_brush_width + dir as f32 * step).clamp(8.0, 120.0);
+                    }
                     WheelHudReading {
-                        label: "画笔",
+                        label: "笔刷",
                         value_text: format!("{} px", self.mosaic_brush_width.round() as i32),
-                        progress: (self.mosaic_brush_width - 8.0) / 92.0,
+                        progress: (self.mosaic_brush_width - 8.0) / 112.0,
                         is_opacity_mode: false,
                     }
                 } else {
-                    let s = (self.mosaic_strength as i32 + steps * 5).clamp(5, 100);
+                    let s = (self.mosaic_strength as i32 + steps * 2).clamp(4, 40);
                     self.mosaic_strength = s as u8;
                     WheelHudReading {
-                        label: "强度",
-                        value_text: format!("{}%", self.mosaic_strength),
-                        progress: (self.mosaic_strength as f32 - 5.0) / 95.0,
+                        label: self.mosaic_rect_strength_label(),
+                        value_text: format!("{}", self.mosaic_strength),
+                        progress: (self.mosaic_strength as f32 - 4.0) / 36.0,
                         is_opacity_mode: false,
                     }
                 }
             }
             Some(AnnotationToolKind::AutoMosaic) => {
-                let s = (self.mosaic_strength as i32 + steps * 5).clamp(5, 100);
+                let s = (self.mosaic_strength as i32 + steps * 2).clamp(4, 40);
                 self.mosaic_strength = s as u8;
                 WheelHudReading {
                     label: "强度",
-                    value_text: format!("{}%", self.mosaic_strength),
-                    progress: (self.mosaic_strength as f32 - 5.0) / 95.0,
+                    value_text: format!("{}", self.mosaic_strength),
+                    progress: (self.mosaic_strength as f32 - 4.0) / 36.0,
                     is_opacity_mode: false,
                 }
             }
@@ -563,12 +617,12 @@ impl ActiveToolStyle {
                 }
             }
             Some(AnnotationToolKind::Mosaic | AnnotationToolKind::AutoMosaic) => {
-                let s = (self.mosaic_strength as i32 + steps * 5).clamp(5, 100);
+                let s = (self.mosaic_strength as i32 + steps * 2).clamp(4, 40);
                 self.mosaic_strength = s as u8;
                 WheelHudReading {
                     label: "强度",
-                    value_text: format!("{}%", self.mosaic_strength),
-                    progress: (self.mosaic_strength as f32 - 5.0) / 95.0,
+                    value_text: format!("{}", self.mosaic_strength),
+                    progress: (self.mosaic_strength as f32 - 4.0) / 36.0,
                     is_opacity_mode: false,
                 }
             }
@@ -697,22 +751,26 @@ impl ActiveToolStyle {
                 }
             }
             Some(AnnotationToolKind::Mosaic) if !self.mosaic_is_rect => {
-                const V: [f32; 4] = [12.0, 24.0, 38.0, 56.0];
+                const V: [f32; 4] = [16.0, 28.0, 48.0, 80.0];
                 self.mosaic_brush_width = V[idx];
                 WheelHudReading {
-                    label: "画笔",
+                    label: "笔刷",
                     value_text: format!("{} px", self.mosaic_brush_width as i32),
-                    progress: (self.mosaic_brush_width - 8.0) / 92.0,
+                    progress: (self.mosaic_brush_width - 8.0) / 112.0,
                     is_opacity_mode: false,
                 }
             }
             Some(AnnotationToolKind::Mosaic | AnnotationToolKind::AutoMosaic) => {
-                const V: [u8; 4] = [20, 40, 65, 90];
+                const V: [u8; 4] = [8, 12, 20, 32];
                 self.mosaic_strength = V[idx];
                 WheelHudReading {
-                    label: "强度",
-                    value_text: format!("{}%", self.mosaic_strength),
-                    progress: (self.mosaic_strength as f32 - 5.0) / 95.0,
+                    label: if self.active_tool == Some(AnnotationToolKind::Mosaic) {
+                        self.mosaic_rect_strength_label()
+                    } else {
+                        "强度"
+                    },
+                    value_text: format!("{}", self.mosaic_strength),
+                    progress: (self.mosaic_strength as f32 - 4.0) / 36.0,
                     is_opacity_mode: false,
                 }
             }
@@ -792,10 +850,10 @@ impl ActiveToolStyle {
                 nearest(self.highlighter_width, [12.0, 20.0, 32.0, 48.0])
             }
             Some(AnnotationToolKind::Mosaic) if !self.mosaic_is_rect => {
-                nearest(self.mosaic_brush_width, [12.0, 24.0, 38.0, 56.0])
+                nearest(self.mosaic_brush_width, [16.0, 28.0, 48.0, 80.0])
             }
             Some(AnnotationToolKind::Mosaic | AnnotationToolKind::AutoMosaic) => {
-                nearest(self.mosaic_strength as f32, [20.0, 40.0, 65.0, 90.0])
+                nearest(self.mosaic_strength as f32, [8.0, 12.0, 20.0, 32.0])
             }
             Some(AnnotationToolKind::Eraser) => {
                 nearest(self.eraser_width, [10.0, 18.0, 30.0, 48.0])
@@ -827,7 +885,7 @@ impl ActiveToolStyle {
                 format!("{}px", self.mosaic_brush_width.round() as i32)
             }
             Some(AnnotationToolKind::Mosaic | AnnotationToolKind::AutoMosaic) => {
-                format!("{}%", self.mosaic_strength)
+                format!("强度 {}", self.mosaic_strength)
             }
             Some(AnnotationToolKind::Eraser) => format!("{}px", self.eraser_width.round() as i32),
             Some(AnnotationToolKind::Spotlight) => {
@@ -983,7 +1041,7 @@ impl ActiveToolStyle {
             },
             Some(AnnotationToolKind::Mosaic | AnnotationToolKind::AutoMosaic) => {
                 match self.mosaic_effect {
-                    MosaicEffect::Pixelate => "像素",
+                    MosaicEffect::Pixelate => "马赛克",
                     MosaicEffect::GaussianBlur => "模糊",
                     MosaicEffect::SolidFill { .. } => "纯色",
                     MosaicEffect::SmartErase => "擦除",
@@ -1032,7 +1090,11 @@ impl ActiveToolStyle {
                 if self.highlighter_is_rect { "矩形" } else { "直线" }
             }
             Some(AnnotationToolKind::Mosaic) => {
-                if self.mosaic_is_rect { "矩形" } else { "画笔" }
+                if self.mosaic_is_rect {
+                    "拖动方框"
+                } else {
+                    "涂抹画笔"
+                }
             }
             Some(AnnotationToolKind::AutoMosaic) => {
                 if self.auto_mosaic_sync_similar { "同步开" } else { "同步关" }
@@ -1142,8 +1204,10 @@ pub struct ToolbarButton {
     pub is_tile_button: bool,
     /// `true` when clicking this button inside the `···` popover should auto-close the popover.
     pub closes_more_popover: bool,
-    /// `true` for icon-left + text-right pill buttons (e.g. `⚙ 定制模块`).
+    /// `true` for icon-left + text-right pill buttons (e.g. `⚙ 定制模块`, `🖌 涂抹画笔`).
     pub is_icon_label_pill: bool,
+    /// `true` when this button belongs to a recessed segmented-control track inside the Style Sub-Toolbar.
+    pub is_segment_item: bool,
     /// Optional module identity for modular toolbar introspection/testing.
     pub module_id: Option<ToolbarModuleId>,
 }
@@ -1174,6 +1238,7 @@ impl ToolbarButton {
             is_tile_button: false,
             closes_more_popover: false,
             is_icon_label_pill: false,
+            is_segment_item: false,
             module_id: None,
         }
     }
@@ -1201,6 +1266,7 @@ impl ToolbarButton {
             is_tile_button: false,
             closes_more_popover: false,
             is_icon_label_pill: false,
+            is_segment_item: false,
             module_id: None,
         }
     }
@@ -1245,6 +1311,10 @@ pub struct ToolbarLayout {
     pub buttons: Vec<ToolbarButton>,
     /// X coordinates (virtual desktop physical px) of subtle vertical zone dividers inside `primary_bar`.
     pub primary_dividers: Vec<i32>,
+    /// X coordinates (virtual desktop physical px) of vertical group dividers inside `style_popover`.
+    pub style_dividers: Vec<i32>,
+    /// Recessed Liquid Glass segmented-control pill tracks inside `style_popover` (e.g., Mosaic Shape & Effect groups).
+    pub style_segment_tracks: Vec<PhysicalRect>,
     /// Effective user-configured vector icon size in DIP (`16.0..=36.0`, default `22.0`).
     pub icon_size_px: f32,
     /// Caret X center (virtual desktop physical px) anchoring `style_popover` to the active tool button.
@@ -1559,6 +1629,15 @@ fn resolve_module_spec(
             active: false,
             enabled: true,
             accent: true,
+        },
+        ToolbarModuleId::Close => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::Close,
+            tooltip: "取消截图 (Esc)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::Close),
+            active: false,
+            enabled: true,
+            accent: false,
         },
     }
 }
@@ -1982,6 +2061,7 @@ impl ToolbarLayout {
                 sp.enabled,
             );
             btn.accent = sp.accent;
+            btn.is_danger_hover = sp.id == ToolbarModuleId::Close;
             btn.module_id = Some(sp.id);
             layout.buttons.push(btn);
             cx += bw as i32;
@@ -2243,60 +2323,11 @@ impl ToolbarLayout {
                         icon: None,
                     },
                 ],
-                AnnotationToolKind::Mosaic => vec![
-                    ModeSpec {
-                        w: u(34.0),
-                        label: "像素".into(),
-                        tip: "GPU 像素马赛克",
-                        cmd: ToolbarCommand::SetMosaicEffect(0),
-                        active: matches!(style.mosaic_effect, MosaicEffect::Pixelate),
-                        icon: None,
-                    },
-                    ModeSpec {
-                        w: u(34.0),
-                        label: "模糊".into(),
-                        tip: "GPU 高斯模糊",
-                        cmd: ToolbarCommand::SetMosaicEffect(1),
-                        active: matches!(style.mosaic_effect, MosaicEffect::GaussianBlur),
-                        icon: None,
-                    },
-                    ModeSpec {
-                        w: u(34.0),
-                        label: "纯色".into(),
-                        tip: "纯色遮挡",
-                        cmd: ToolbarCommand::SetMosaicEffect(2),
-                        active: matches!(style.mosaic_effect, MosaicEffect::SolidFill { .. }),
-                        icon: None,
-                    },
-                    ModeSpec {
-                        w: u(34.0),
-                        label: "擦除".into(),
-                        tip: "智能局部修复擦除 [Pro]",
-                        cmd: ToolbarCommand::SetMosaicEffect(3),
-                        active: matches!(style.mosaic_effect, MosaicEffect::SmartErase),
-                        icon: None,
-                    },
-                    ModeSpec {
-                        w: u(34.0),
-                        label: "画笔".into(),
-                        tip: "自由画笔涂抹（滚轮调笔宽，Ctrl+滚轮调强度）",
-                        cmd: ToolbarCommand::SetMosaicRectMode(false),
-                        active: !style.mosaic_is_rect,
-                        icon: None,
-                    },
-                    ModeSpec {
-                        w: u(34.0),
-                        label: "矩形".into(),
-                        tip: "矩形区域打码（滚轮调强度）",
-                        cmd: ToolbarCommand::SetMosaicRectMode(true),
-                        active: style.mosaic_is_rect,
-                        icon: None,
-                    },
-                ],
+                AnnotationToolKind::Mosaic => Vec::new(),
                 AnnotationToolKind::AutoMosaic => vec![
                     ModeSpec {
-                        w: u(34.0),
-                        label: "像素".into(),
+                        w: u(44.0 * chrome_scale),
+                        label: "马赛克".into(),
                         tip: "像素马赛克",
                         cmd: ToolbarCommand::SetMosaicEffect(0),
                         active: matches!(style.mosaic_effect, MosaicEffect::Pixelate),
@@ -2499,14 +2530,40 @@ impl ToolbarLayout {
                 ],
             };
 
-            let show_palette = !matches!(
-                active_tool,
-                AnnotationToolKind::Eraser | AnnotationToolKind::Mosaic | AnnotationToolKind::AutoMosaic
-            ) || matches!(style.mosaic_effect, MosaicEffect::SolidFill { .. });
+            let show_palette = match active_tool {
+                AnnotationToolKind::Eraser => false,
+                AnnotationToolKind::Mosaic | AnnotationToolKind::AutoMosaic => {
+                    matches!(style.mosaic_effect, MosaicEffect::SolidFill { .. })
+                }
+                _ => true,
+            };
 
             let dots_w = 4 * dot_w + 3 * (dot_gap as u32);
-            let modes_w: u32 = mode_specs.iter().map(|m| m.w).sum::<u32>()
-                + (mode_specs.len().saturating_sub(1) as u32) * (ctrl_gap as u32);
+            let eff_readout_w = if active_tool == AnnotationToolKind::Mosaic
+                || active_tool == AnnotationToolKind::AutoMosaic
+            {
+                if active_tool == AnnotationToolKind::Mosaic && !style.mosaic_is_rect {
+                    u((48.0 * chrome_scale).round())
+                } else {
+                    u((56.0 * chrome_scale).round())
+                }
+            } else {
+                readout_w
+            };
+            let seg_pad = px((2.0 * chrome_scale).round()).max(2);
+            let seg_gap = px((2.0 * chrome_scale).round()).max(2);
+            let mosaic_shape_btn_w = u((80.0 * chrome_scale).round());
+            let mosaic_fx_widths = [
+                u((46.0 * chrome_scale).round()),
+                u((38.0 * chrome_scale).round()),
+                u((38.0 * chrome_scale).round()),
+                u((38.0 * chrome_scale).round()),
+            ];
+            let mosaic_shape_track_w =
+                (seg_pad * 2) as u32 + mosaic_shape_btn_w * 2 + seg_gap as u32;
+            let mosaic_fx_track_w = (seg_pad * 2) as u32
+                + mosaic_fx_widths.iter().sum::<u32>()
+                + (seg_gap as u32) * 3;
             let pal_w = if show_palette {
                 (palette.len() as u32) * sw_w
                     + (palette.len().saturating_sub(1) as u32) * (sw_gap as u32)
@@ -2514,7 +2571,27 @@ impl ToolbarLayout {
             } else {
                 0
             };
-            let pop_w = (pad * 2) as u32 + dots_w + px(4.0) as u32 + readout_w + (div_slot as u32) + modes_w + pal_w;
+            let pop_w = if active_tool == AnnotationToolKind::Mosaic {
+                (pad * 2) as u32
+                    + mosaic_shape_track_w
+                    + (div_slot as u32)
+                    + mosaic_fx_track_w
+                    + (div_slot as u32)
+                    + dots_w
+                    + px(4.0) as u32
+                    + eff_readout_w
+                    + pal_w
+            } else {
+                let modes_w: u32 = mode_specs.iter().map(|m| m.w).sum::<u32>()
+                    + (mode_specs.len().saturating_sub(1) as u32) * (ctrl_gap as u32);
+                (pad * 2) as u32
+                    + dots_w
+                    + px(4.0) as u32
+                    + eff_readout_w
+                    + (div_slot as u32)
+                    + modes_w
+                    + pal_w
+            };
 
             // Center horizontally beneath/above the active tool button!
             let desired_x = active_tool_center_x
@@ -2549,64 +2626,224 @@ impl ToolbarLayout {
             let py_ctrl = pop_y + ((pop_h_px as i32 - ctrl_h as i32) / 2);
             let py_dot = pop_y + ((pop_h_px as i32 - dot_w as i32) / 2);
 
-            // A. 4 Proportional Size Dots (S / M / L / XL)
-            let active_tier = style.nearest_size_tier();
-            for tier in 0u8..4 {
-                let mut b = ToolbarButton::new_text(
-                    PhysicalRect::new(px_cur, py_dot, dot_w, dot_w),
-                    "",
-                    "点击切换粗细/大小预设（滚轮精确微调）",
-                    ToolbarCommand::SetSizeTier(tier),
-                    tier == active_tier,
-                );
-                b.size_dot_tier = Some(tier);
-                layout.buttons.push(b);
-                px_cur += dot_w as i32 + dot_gap;
-            }
-            px_cur += px(4.0) - dot_gap;
+            if active_tool == AnnotationToolKind::Mosaic {
+                let track_h = ctrl_h + (seg_pad as u32) * 2;
+                let track_y = pop_y + ((pop_h_px as i32 - track_h as i32) / 2);
 
-            // B. Live Monospace Readout Pill (`6px`, `20pt`, `70%`, `1.5×`)
-            let mut readout_btn = ToolbarButton::new_text(
-                PhysicalRect::new(px_cur, py_ctrl, readout_w, ctrl_h),
-                style.primary_param_short_text(),
-                "当前参数（滚动鼠标滚轮微调 · Ctrl+滚轮调透明度/强度）",
-                ToolbarCommand::PrimaryParamPill,
-                false,
-            );
-            readout_btn.is_mono_pill = true;
-            layout.buttons.push(readout_btn);
-            px_cur += readout_w as i32 + div_slot;
-
-            // C. Tool-Specific One-Click Segmented Mode Controls
-            for ms in mode_specs.drain(..) {
-                let mut b = ToolbarButton::new_text(
-                    PhysicalRect::new(px_cur, py_ctrl, ms.w, ctrl_h),
-                    ms.label,
-                    ms.tip,
-                    ms.cmd,
-                    ms.active,
-                );
-                b.icon_kind = ms.icon;
-                layout.buttons.push(b);
-                px_cur += ms.w as i32 + ctrl_gap;
-            }
-
-            // D. Curated High-Contrast Color Swatches (9 Common / 6 Highlighter)
-            if show_palette {
-                px_cur += div_slot - ctrl_gap;
-                let active_col = style.current_color();
-                let sw_y = pop_y + ((pop_h_px as i32 - sw_w as i32) / 2);
-                for &col in palette {
-                    let mut b = ToolbarButton::new_text(
-                        PhysicalRect::new(px_cur, sw_y, sw_w, sw_w),
-                        "",
-                        "选择颜色（按 C 吸取屏幕像素色）",
-                        ToolbarCommand::PickColor(col),
-                        col == active_col,
+                // Group 1 — 覆盖方式 (Shape): `涂抹画笔` | `拖动方框` inside recessed glass pill track
+                layout.style_segment_tracks.push(PhysicalRect::new(
+                    px_cur,
+                    track_y,
+                    mosaic_shape_track_w,
+                    track_h,
+                ));
+                let mut sx = px_cur + seg_pad;
+                for (is_rect, icon, label, tip) in [
+                    (
+                        false,
+                        ToolbarIconKind::MosaicBrush,
+                        "涂抹画笔",
+                        "涂抹画笔：自由涂抹打码 · 滚轮调笔刷粗细 (Tab 快速切换)",
+                    ),
+                    (
+                        true,
+                        ToolbarIconKind::MosaicRect,
+                        "拖动方框",
+                        "拖动方框：拖拽独立方框打码 · 可选中移动/缩放 (Tab 快速切换)",
+                    ),
+                ] {
+                    let mut b = ToolbarButton::new_icon(
+                        PhysicalRect::new(sx, py_ctrl, mosaic_shape_btn_w, ctrl_h),
+                        icon,
+                        label,
+                        tip,
+                        ToolbarCommand::SetMosaicRectMode(is_rect),
+                        style.mosaic_is_rect == is_rect,
+                        true,
                     );
-                    b.swatch_color = Some(col);
+                    b.is_icon_label_pill = true;
+                    b.is_segment_item = true;
                     layout.buttons.push(b);
-                    px_cur += sw_w as i32 + sw_gap;
+                    sx += mosaic_shape_btn_w as i32 + seg_gap;
+                }
+                px_cur += mosaic_shape_track_w as i32;
+                layout.style_dividers.push(px_cur + div_slot / 2);
+                px_cur += div_slot;
+
+                // Group 2 — 效果类型 (Effect): `马赛克` | `模糊` | `纯色` | `擦除`
+                layout.style_segment_tracks.push(PhysicalRect::new(
+                    px_cur,
+                    track_y,
+                    mosaic_fx_track_w,
+                    track_h,
+                ));
+                let mut fx_x = px_cur + seg_pad;
+                let fx_items = [
+                    (
+                        mosaic_fx_widths[0],
+                        "马赛克",
+                        "GPU 像素马赛克",
+                        ToolbarCommand::SetMosaicEffect(0),
+                        matches!(style.mosaic_effect, MosaicEffect::Pixelate),
+                    ),
+                    (
+                        mosaic_fx_widths[1],
+                        "模糊",
+                        "GPU 实时高斯模糊",
+                        ToolbarCommand::SetMosaicEffect(1),
+                        matches!(style.mosaic_effect, MosaicEffect::GaussianBlur),
+                    ),
+                    (
+                        mosaic_fx_widths[2],
+                        "纯色",
+                        "纯色遮挡（可从右侧色板选色）",
+                        ToolbarCommand::SetMosaicEffect(2),
+                        matches!(style.mosaic_effect, MosaicEffect::SolidFill { .. }),
+                    ),
+                    (
+                        mosaic_fx_widths[3],
+                        "擦除",
+                        "智能局部修复擦除 [Pro]",
+                        ToolbarCommand::SetMosaicEffect(3),
+                        matches!(style.mosaic_effect, MosaicEffect::SmartErase),
+                    ),
+                ];
+                for (w_fx, lbl, tip, cmd, active) in fx_items {
+                    let mut b = ToolbarButton::new_text(
+                        PhysicalRect::new(fx_x, py_ctrl, w_fx, ctrl_h),
+                        lbl,
+                        tip,
+                        cmd,
+                        active,
+                    );
+                    b.is_segment_item = true;
+                    layout.buttons.push(b);
+                    fx_x += w_fx as i32 + seg_gap;
+                }
+                px_cur += mosaic_fx_track_w as i32;
+                layout.style_dividers.push(px_cur + div_slot / 2);
+                px_cur += div_slot;
+
+                // Group 3 — 尺寸与强度 (4 Proportional Dots + Live Readout Pill)
+                let active_tier = style.nearest_size_tier();
+                let dot_tip = if !style.mosaic_is_rect {
+                    "切换笔刷粗细预设（滚轮调笔刷 8–120 px · Ctrl+滚轮调强度 4–40）"
+                } else {
+                    "切换打码强度预设（滚轮微调 4–40 · 选中方框实时更新）"
+                };
+                for tier in 0u8..4 {
+                    let mut b = ToolbarButton::new_text(
+                        PhysicalRect::new(px_cur, py_dot, dot_w, dot_w),
+                        "",
+                        dot_tip,
+                        ToolbarCommand::SetSizeTier(tier),
+                        tier == active_tier,
+                    );
+                    b.size_dot_tier = Some(tier);
+                    layout.buttons.push(b);
+                    px_cur += dot_w as i32 + dot_gap;
+                }
+                px_cur += px(4.0) - dot_gap;
+
+                let readout_tip = if !style.mosaic_is_rect {
+                    "笔刷粗细（滚轮调粗细 8–120 px · Ctrl+滚轮调强度 4–40）"
+                } else {
+                    "打码强度（滚轮调强度 4–40 · 选中方框实时生效）"
+                };
+                let mut readout_btn = ToolbarButton::new_text(
+                    PhysicalRect::new(px_cur, py_ctrl, eff_readout_w, ctrl_h),
+                    style.primary_param_short_text(),
+                    readout_tip,
+                    ToolbarCommand::PrimaryParamPill,
+                    false,
+                );
+                readout_btn.is_mono_pill = true;
+                layout.buttons.push(readout_btn);
+                px_cur += eff_readout_w as i32;
+
+                // Group 4 — Curated Color Swatches when `纯色` redaction fill is active
+                if show_palette {
+                    layout.style_dividers.push(px_cur + div_slot / 2);
+                    px_cur += div_slot;
+                    let active_col = style.current_color();
+                    let sw_y = pop_y + ((pop_h_px as i32 - sw_w as i32) / 2);
+                    for &col in palette {
+                        let mut b = ToolbarButton::new_text(
+                            PhysicalRect::new(px_cur, sw_y, sw_w, sw_w),
+                            "",
+                            "选择纯色遮挡颜色（按 C 吸取屏幕像素色）",
+                            ToolbarCommand::PickColor(col),
+                            col == active_col,
+                        );
+                        b.swatch_color = Some(col);
+                        layout.buttons.push(b);
+                        px_cur += sw_w as i32 + sw_gap;
+                    }
+                }
+            } else {
+                // A. 4 Proportional Size Dots (S / M / L / XL)
+                let active_tier = style.nearest_size_tier();
+                for tier in 0u8..4 {
+                    let mut b = ToolbarButton::new_text(
+                        PhysicalRect::new(px_cur, py_dot, dot_w, dot_w),
+                        "",
+                        "点击切换粗细/大小预设（滚轮精确微调）",
+                        ToolbarCommand::SetSizeTier(tier),
+                        tier == active_tier,
+                    );
+                    b.size_dot_tier = Some(tier);
+                    layout.buttons.push(b);
+                    px_cur += dot_w as i32 + dot_gap;
+                }
+                px_cur += px(4.0) - dot_gap;
+
+                // B. Live Monospace Readout Pill (`6px`, `20pt`, `70%`, `1.5×`)
+                let mut readout_btn = ToolbarButton::new_text(
+                    PhysicalRect::new(px_cur, py_ctrl, eff_readout_w, ctrl_h),
+                    style.primary_param_short_text(),
+                    "当前参数（滚动鼠标滚轮微调 · Ctrl+滚轮调透明度/强度）",
+                    ToolbarCommand::PrimaryParamPill,
+                    false,
+                );
+                readout_btn.is_mono_pill = true;
+                layout.buttons.push(readout_btn);
+                px_cur += eff_readout_w as i32;
+                layout.style_dividers.push(px_cur + div_slot / 2);
+                px_cur += div_slot;
+
+                // C. Tool-Specific One-Click Segmented Mode Controls
+                for ms in mode_specs.drain(..) {
+                    let mut b = ToolbarButton::new_text(
+                        PhysicalRect::new(px_cur, py_ctrl, ms.w, ctrl_h),
+                        ms.label,
+                        ms.tip,
+                        ms.cmd,
+                        ms.active,
+                    );
+                    b.icon_kind = ms.icon;
+                    layout.buttons.push(b);
+                    px_cur += ms.w as i32 + ctrl_gap;
+                }
+
+                // D. Curated High-Contrast Color Swatches (9 Common / 6 Highlighter)
+                if show_palette {
+                    let div_start = px_cur - ctrl_gap;
+                    layout.style_dividers.push(div_start + div_slot / 2);
+                    px_cur = div_start + div_slot;
+                    let active_col = style.current_color();
+                    let sw_y = pop_y + ((pop_h_px as i32 - sw_w as i32) / 2);
+                    for &col in palette {
+                        let mut b = ToolbarButton::new_text(
+                            PhysicalRect::new(px_cur, sw_y, sw_w, sw_w),
+                            "",
+                            "选择颜色（按 C 吸取屏幕像素色）",
+                            ToolbarCommand::PickColor(col),
+                            col == active_col,
+                        );
+                        b.swatch_color = Some(col);
+                        layout.buttons.push(b);
+                        px_cur += sw_w as i32 + sw_gap;
+                    }
                 }
             }
         }
@@ -2663,6 +2900,7 @@ impl ToolbarLayout {
                     btn.is_tile_button = true;
                     btn.closes_more_popover = true;
                     btn.accent = sp.accent;
+                    btn.is_danger_hover = sp.id == ToolbarModuleId::Close;
                     btn.module_id = Some(sp.id);
                     layout.buttons.push(btn);
                 }
@@ -3641,8 +3879,8 @@ fn draw_toolbar_icon_d2d(
                 d2d.DrawLine(pt(6.8, 9.2), pt(2.8, 13.2), b, sw, ss);
             }
             ToolbarIconKind::Close => {
-                d2d.DrawLine(pt(4.0, 4.0), pt(12.0, 12.0), b, sw, ss);
-                d2d.DrawLine(pt(12.0, 4.0), pt(4.0, 12.0), b, sw, ss);
+                d2d.DrawLine(pt(3.8, 3.8), pt(12.2, 12.2), b, sw * 1.18, ss);
+                d2d.DrawLine(pt(12.2, 3.8), pt(3.8, 12.2), b, sw * 1.18, ss);
             }
             ToolbarIconKind::CopyCheck => {
                 d2d.DrawLine(pt(3.0, 8.4), pt(6.6, 12.0), b, sw * 1.25, ss);
@@ -3721,6 +3959,65 @@ fn draw_toolbar_icon_d2d(
                     let p0 = pt(8.0 + ca * 4.3, 8.0 + sa * 4.3);
                     let p1 = pt(8.0 + ca * 6.2, 8.0 + sa * 6.2);
                     d2d.DrawLine(p0, p1, b, sw * 1.05, ss);
+                }
+            }
+            ToolbarIconKind::MosaicBrush => {
+                // Crisp paint brush handle + soft rounded bristle head + brush stroke dab
+                d2d.DrawLine(pt(13.2, 2.8), pt(7.8, 8.2), b, sw * 1.15, ss);
+                // Ferrule collar
+                d2d.DrawLine(pt(6.6, 7.0), pt(9.0, 9.4), b, sw * 0.9, ss);
+                // Rounded brush bristle tip
+                let tip = D2D1_ELLIPSE {
+                    point: pt(5.3, 10.6),
+                    radiusX: 2.3 * u,
+                    radiusY: 2.1 * u,
+                };
+                d2d.FillEllipse(&tip, cache.brush(color, alpha_mult * 0.88));
+                // Tapered bottom-left paint swoop
+                d2d.DrawLine(pt(3.8, 12.2), pt(2.2, 13.4), b, sw * 0.95, ss);
+                // Subtle mosaic dab dots along lower-right
+                for (dx, dy) in [(9.8, 12.6), (12.6, 12.6)] {
+                    let d = D2D1_ELLIPSE {
+                        point: pt(dx, dy),
+                        radiusX: 0.95 * u,
+                        radiusY: 0.95 * u,
+                    };
+                    d2d.FillEllipse(&d, cache.brush(color, alpha_mult * 0.65));
+                }
+            }
+            ToolbarIconKind::MosaicRect => {
+                // Crisp dashed selection rectangle + 2x2 interior mosaic blocks
+                let dash = cache.get_ui_dash_style(factory, 2.2, 1.8);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 2.0 * u,
+                        top: oy + 2.6 * u,
+                        right: ox + 14.0 * u,
+                        bottom: oy + 13.4 * u,
+                    },
+                    radiusX: 1.8 * u,
+                    radiusY: 1.8 * u,
+                };
+                d2d.DrawRoundedRectangle(
+                    &rr,
+                    cache.brush(color, alpha_mult),
+                    sw * 0.94,
+                    dash.as_deref(),
+                );
+                let mb = cache.brush(color, alpha_mult * 0.85);
+                for (rx, ry) in [(5.0, 5.2), (8.2, 5.2), (5.0, 8.2), (8.2, 8.2)] {
+                    let filled = (rx < 7.0) == (ry < 7.0);
+                    let cell = D2D_RECT_F {
+                        left: ox + rx * u,
+                        top: oy + ry * u,
+                        right: ox + (rx + 2.8) * u,
+                        bottom: oy + (ry + 2.8) * u,
+                    };
+                    if filled {
+                        d2d.FillRectangle(&cell, mb);
+                    } else {
+                        d2d.FillRectangle(&cell, cache.brush(color, alpha_mult * 0.28));
+                    }
                 }
             }
         }
@@ -4071,6 +4368,45 @@ pub fn render_toolbar_and_infobar_d2d_cached(
                 let pr = to_local_rect(pop, mon_origin);
                 draw_liquid_glass_panel(d2d, cache, pr, 10.0 * s, s, dark, op);
 
+                // Recessed Liquid Glass segmented-control tracks (e.g., Mosaic Shape & Effect groups)
+                let seg_track_bg = if dark {
+                    RgbaColor::rgba(0, 0, 0, 72)
+                } else {
+                    RgbaColor::rgba(15, 23, 42, 16)
+                };
+                let seg_track_rim = if dark {
+                    RgbaColor::rgba(255, 255, 255, 26)
+                } else {
+                    RgbaColor::rgba(15, 23, 42, 22)
+                };
+                for &track in &layout.style_segment_tracks {
+                    if !track.intersects(mon_bounds) {
+                        continue;
+                    }
+                    let tr = to_local_rect(track, mon_origin);
+                    let trr = D2D1_ROUNDED_RECT {
+                        rect: tr,
+                        radiusX: (8.5 * chrome_scale).clamp(7.0, 12.0) * s,
+                        radiusY: (8.5 * chrome_scale).clamp(7.0, 12.0) * s,
+                    };
+                    unsafe {
+                        d2d.FillRoundedRectangle(&trr, cache.brush(seg_track_bg, op));
+                        d2d.DrawRoundedRectangle(&trr, cache.brush(seg_track_rim, op), 1.0, None);
+                    }
+                }
+
+                // Crisp 1px vertical hairline dividers between Style Sub-Toolbar sections
+                let div_inset = ((pr.bottom - pr.top) * 0.24).max(7.0 * s);
+                let div_top = pr.top + div_inset;
+                let div_bot = pr.bottom - div_inset;
+                let sdb = cache.brush(divider_col, op);
+                for &dx in &layout.style_dividers {
+                    let lx = (dx - mon_origin.x) as f32 + 0.5;
+                    unsafe {
+                        d2d.DrawLine(d2d_pt!(lx, div_top), d2d_pt!(lx, div_bot), sdb, 1.0, None);
+                    }
+                }
+
                 // Seamless ▲ / ▼ Liquid Glass pointer caret aimed right at active tool icon!
                 if let Some(cx_world) = layout.popover_caret_x {
                     let cx = (cx_world - mon_origin.x) as f32;
@@ -4201,7 +4537,27 @@ pub fn render_toolbar_and_infobar_d2d_cached(
                     radiusY: 9.0 * s,
                 };
                 unsafe {
-                    if btn.active {
+                    if btn.is_danger_hover {
+                        if hovered {
+                            let hover_red = if dark {
+                                RgbaColor::rgb(255, 69, 58)
+                            } else {
+                                RgbaColor::rgb(232, 17, 35)
+                            };
+                            d2d.FillRoundedRectangle(&trr, cache.brush(hover_red, op));
+                        } else {
+                            d2d.FillRoundedRectangle(
+                                &trr,
+                                cache.brush(RgbaColor::rgba(255, 86, 78, 36), op),
+                            );
+                            d2d.DrawRoundedRectangle(
+                                &trr,
+                                cache.brush(RgbaColor::rgba(255, 86, 78, 87), op),
+                                1.0,
+                                None,
+                            );
+                        }
+                    } else if btn.active {
                         d2d.FillRoundedRectangle(&trr, cache.brush(active_soft, op));
                         d2d.DrawRoundedRectangle(&trr, cache.brush(accent, op * 0.88), 1.1, None);
                     } else if hovered {
@@ -4223,14 +4579,24 @@ pub fn render_toolbar_and_infobar_d2d_cached(
                         d2d.FillRoundedRectangle(&trr, cache.brush(tile_bg, op));
                     }
                 }
-                let fg_col = if btn.active {
+                let fg_col = if btn.is_danger_hover {
+                    if hovered {
+                        RgbaColor::WHITE
+                    } else if dark {
+                        RgbaColor::rgb(255, 86, 78)
+                    } else {
+                        RgbaColor::rgb(209, 36, 47)
+                    }
+                } else if btn.active {
                     if dark { RgbaColor::WHITE } else { accent }
                 } else if btn.enabled {
                     text_col
                 } else {
                     RgbaColor::rgba(text_col.r, text_col.g, text_col.b, 95)
                 };
-                let label_col = if btn.active {
+                let label_col = if btn.is_danger_hover {
+                    fg_col
+                } else if btn.active {
                     fg_col
                 } else if btn.enabled {
                     if dark {
@@ -4274,40 +4640,87 @@ pub fn render_toolbar_and_infobar_d2d_cached(
                 continue;
             }
 
-            // D. Icon + Text Horizontal Pill Button (e.g., `⚙ 定制模块` in `···` Popover footer)
+            // D. Icon + Text Horizontal Pill Button (e.g., `🖌 涂抹画笔`, `⬚ 拖动方框`, `⚙ 定制模块`)
             if btn.is_icon_label_pill {
-                let rx = 7.0 * s;
+                let rx = if btn.is_segment_item {
+                    (6.5 * chrome_scale).clamp(5.5, 10.0) * s
+                } else {
+                    7.0 * s
+                };
                 let rr = D2D1_ROUNDED_RECT {
                     rect: r,
                     radiusX: rx,
                     radiusY: rx,
                 };
-                let bg = if hovered { active_soft } else { pill_recess };
-                let rim = if hovered { accent } else { divider_col };
                 unsafe {
-                    d2d.FillRoundedRectangle(&rr, cache.brush(bg, op));
-                    d2d.DrawRoundedRectangle(&rr, cache.brush(rim, op * 0.9), 1.0, None);
+                    if btn.is_segment_item {
+                        if btn.active {
+                            let seg_fill = if dark {
+                                RgbaColor::rgba(accent.r, accent.g, accent.b, 224)
+                            } else {
+                                RgbaColor::rgba(accent.r, accent.g, accent.b, 232)
+                            };
+                            d2d.FillRoundedRectangle(&rr, cache.brush(seg_fill, op));
+                            // Subtle top specular highlight on active segment
+                            d2d.DrawLine(
+                                d2d_pt!(r.left + rx, r.top + 1.0),
+                                d2d_pt!(r.right - rx, r.top + 1.0),
+                                cache.brush(RgbaColor::rgba(255, 255, 255, 92), op),
+                                1.0,
+                                None,
+                            );
+                        } else if hovered {
+                            d2d.FillRoundedRectangle(&rr, cache.brush(hover_col, op));
+                        }
+                    } else {
+                        let bg = if hovered { active_soft } else { pill_recess };
+                        let rim = if hovered { accent } else { divider_col };
+                        d2d.FillRoundedRectangle(&rr, cache.brush(bg, op));
+                        d2d.DrawRoundedRectangle(&rr, cache.brush(rim, op * 0.9), 1.0, None);
+                    }
                 }
-                let fg_col = if hovered {
+                let fg_col = if btn.is_segment_item {
+                    if btn.active {
+                        RgbaColor::WHITE
+                    } else if hovered {
+                        text_col
+                    } else if dark {
+                        RgbaColor::rgb(206, 214, 228)
+                    } else {
+                        RgbaColor::rgb(52, 62, 78)
+                    }
+                } else if hovered {
                     if dark { RgbaColor::WHITE } else { accent }
                 } else {
                     text_col
                 };
                 let h_f = (r.bottom - r.top).max(16.0);
-                let icon_w = h_f.min(24.0 * chrome_scale * s);
+                let icon_w = if btn.is_segment_item {
+                    (17.0 * chrome_scale * s).min(h_f)
+                } else {
+                    h_f.min(24.0 * chrome_scale * s)
+                };
+                let left_pad = if btn.is_segment_item { 6.5 * s } else { 6.0 * s };
                 let icon_box = D2D_RECT_F {
-                    left: r.left + 6.0 * s,
+                    left: r.left + left_pad,
                     top: r.top,
-                    right: r.left + 6.0 * s + icon_w,
+                    right: r.left + left_pad + icon_w,
                     bottom: r.bottom,
                 };
                 let text_box = D2D_RECT_F {
                     left: icon_box.right + 1.0 * s,
                     top: r.top,
-                    right: r.right - 6.0 * s,
+                    right: r.right - 5.0 * s,
                     bottom: r.bottom,
                 };
                 if let Some(icon) = btn.icon_kind {
+                    let ico_col = if btn.is_segment_item {
+                        fg_col
+                    } else if hovered {
+                        accent
+                    } else {
+                        fg_col
+                    };
                     draw_toolbar_icon_d2d(
                         d2d,
                         factory,
@@ -4315,19 +4728,25 @@ pub fn render_toolbar_and_infobar_d2d_cached(
                         cache,
                         icon_box,
                         icon,
-                        if hovered { accent } else { fg_col },
+                        ico_col,
                         op,
                         s,
-                        (14.5 * chrome_scale).clamp(13.0, 20.0),
+                        if btn.is_segment_item {
+                            (13.5 * chrome_scale).clamp(12.0, 18.0)
+                        } else {
+                            (14.5 * chrome_scale).clamp(13.0, 20.0)
+                        },
                     );
                 }
                 cache.draw_text_cached(d2d, &btn.label, &ui_fmt, &text_box, fg_col, op);
                 continue;
             }
 
-            // E. Standard Pill / Primary Copy CTA / Monospace Readout Pill
-            let rx = if btn.accent {
+            // E. Standard Pill / Primary Copy CTA / Danger Close Pill / Monospace Readout Pill / Text Segment Item
+            let rx = if btn.accent || btn.is_danger_hover {
                 (9.0 * chrome_scale).clamp(8.0, 12.0) * s
+            } else if btn.is_segment_item {
+                (6.5 * chrome_scale).clamp(5.5, 10.0) * s
             } else {
                 (7.5 * chrome_scale).clamp(6.5, 11.0) * s
             };
@@ -4357,11 +4776,43 @@ pub fn render_toolbar_and_infobar_d2d_cached(
                         1.0,
                         None,
                     );
-                } else if btn.is_danger_hover && hovered {
-                    d2d.FillRoundedRectangle(
-                        &rr,
-                        cache.brush(RgbaColor::rgba(255, 86, 78, 50), op),
-                    );
+                } else if btn.is_danger_hover {
+                    if hovered {
+                        // Vibrant Apple/Win11 danger red hover fill + subtle top specular highlight
+                        let danger_hover = if dark {
+                            RgbaColor::rgb(255, 69, 58)
+                        } else {
+                            RgbaColor::rgb(232, 17, 35)
+                        };
+                        d2d.FillRoundedRectangle(&rr, cache.brush(danger_hover, op));
+                        d2d.DrawLine(
+                            d2d_pt!(r.left + rx, r.top + 1.0),
+                            d2d_pt!(r.right - rx, r.top + 1.0),
+                            cache.brush(RgbaColor::rgba(255, 255, 255, 82), op),
+                            1.0,
+                            None,
+                        );
+                    } else {
+                        // Liquid Glass translucent rose pill `rgba(255,86,78,0.14)` + 1px border `rgba(255,86,78,0.34)`
+                        d2d.FillRoundedRectangle(
+                            &rr,
+                            cache.brush(RgbaColor::rgba(255, 86, 78, 36), op),
+                        );
+                        d2d.DrawRoundedRectangle(
+                            &rr,
+                            cache.brush(RgbaColor::rgba(255, 86, 78, 87), op),
+                            1.0,
+                            None,
+                        );
+                    }
+                } else if btn.is_segment_item && btn.active {
+                    let seg_fill = if dark {
+                        RgbaColor::rgba(accent.r, accent.g, accent.b, 86)
+                    } else {
+                        RgbaColor::rgba(accent.r, accent.g, accent.b, 42)
+                    };
+                    d2d.FillRoundedRectangle(&rr, cache.brush(seg_fill, op));
+                    d2d.DrawRoundedRectangle(&rr, cache.brush(accent, op * 0.92), 1.0, None);
                 } else if btn.active {
                     d2d.FillRoundedRectangle(&rr, cache.brush(active_soft, op));
                     d2d.DrawRoundedRectangle(&rr, cache.brush(accent, op * 0.85), 1.0, None);
@@ -4375,12 +4826,26 @@ pub fn render_toolbar_and_infobar_d2d_cached(
 
             let fg_col = if btn.accent {
                 RgbaColor::WHITE
-            } else if btn.is_danger_hover && hovered {
-                RgbaColor::rgb(255, 86, 78)
+            } else if btn.is_danger_hover {
+                if hovered {
+                    RgbaColor::WHITE
+                } else if dark {
+                    RgbaColor::rgb(255, 86, 78)
+                } else {
+                    RgbaColor::rgb(209, 36, 47)
+                }
             } else if btn.active {
                 if dark { RgbaColor::WHITE } else { accent }
             } else if btn.enabled {
-                text_col
+                if btn.is_segment_item && !hovered {
+                    if dark {
+                        RgbaColor::rgb(206, 214, 228)
+                    } else {
+                        RgbaColor::rgb(52, 62, 78)
+                    }
+                } else {
+                    text_col
+                }
             } else {
                 RgbaColor::rgba(text_col.r, text_col.g, text_col.b, 95)
             };
@@ -4393,7 +4858,11 @@ pub fn render_toolbar_and_infobar_d2d_cached(
                 };
                 draw_toolbar_icon_d2d(d2d, factory, dwrite, cache, r, icon, fg_col, op, s, draw_px);
             } else if !btn.label.is_empty() {
-                let fmt = if btn.is_mono_pill { &mono_fmt } else { &ui_fmt };
+                let fmt = if btn.is_mono_pill && btn.label.is_ascii() {
+                    &mono_fmt
+                } else {
+                    &ui_fmt
+                };
                 cache.draw_text_cached(d2d, &btn.label, fmt, &r, fg_col, op);
             }
         }
@@ -5232,7 +5701,8 @@ pub fn render_toolbar_preview_png(
                 bottom: card_r.rect.top + 104.0,
             };
             let title = format!(
-                "SwiftPin v0.3.0 · 模块化可调大小液态玻璃工具栏（{} · {}px 图标）",
+                "SwiftPin v{} · 模块化可调大小液态玻璃工具栏（{} · {}px 图标）",
+                env!("CARGO_PKG_VERSION"),
                 config.screenshot.toolbar_modules.preset.display_name_zh(),
                 config.screenshot.toolbar_modules.clamped_icon_size().round() as u8
             );
@@ -5384,6 +5854,671 @@ pub fn render_toolbar_preview_png(
     drop(cache);
     drop(staging_bmp);
     drop(target_bmp);
+    drop(dwrite);
+    drop(factory);
+    drop(d2d);
+    gpu.release_resources();
+    Ok(())
+}
+
+/// Offline 150% HiDPI showcase renderer for the dual-mode Mosaic / Blur (`涂抹画笔 | 拖动方框`)
+/// experience: renders a real frozen desktop card through the full Direct2D 1.1 GPU annotation
+/// pipeline with BOTH multiple independent Mosaic/Blur/Solid Rectangles AND smooth freehand
+/// Brush Mosaic/Blur strokes, plus the anchored Liquid Glass Mosaic Style Sub-Toolbar, live
+/// cursor preview, and transient mode HUD toast!
+pub fn render_mosaic_preview_png(
+    config: &AppConfig,
+    rect_mode: bool,
+    solid_fill: bool,
+    out_path: &Path,
+) -> Result<(), RenderError> {
+    use crate::gpu_annot::{
+        prepare_scene_gpu_caches, render_cursor_tool_preview_d2d, render_scene_gpu,
+        render_wheel_hud_d2d, WheelHudState,
+    };
+    use core_types::annotation::{
+        AnnotationKind, AnnotationScene, MosaicAnnotation, MosaicRegion,
+    };
+    use core_types::geometry::PointF;
+
+    let mut gpu = GpuContext::new_lazy();
+    gpu.ensure_initialized()?;
+
+    let d2d = gpu
+        .d2d1_context()
+        .ok_or_else(|| RenderError::D2D1("missing D2D1 context".into()))?
+        .clone();
+    let factory = gpu
+        .d2d1_factory()
+        .ok_or_else(|| RenderError::D2D1("missing D2D1 factory".into()))?
+        .clone();
+    let dwrite = gpu
+        .dwrite_factory()
+        .ok_or_else(|| RenderError::DWrite("missing DWrite factory".into()))?
+        .clone();
+
+    let s = 1.5f32;
+    let w = 1520u32;
+    let h = 960u32;
+    let dark = !matches!(config.appearance.theme_mode, ThemeMode::Light);
+    let accent = config.appearance.accent_color;
+
+    let mon = MonitorInfo {
+        id: 1,
+        device_name: r"\\.\DISPLAY1".into(),
+        adapter_index: 0,
+        output_index: 0,
+        bounds: PhysicalRect::new(0, 0, w, h),
+        work_area: PhysicalRect::new(0, 0, w, h),
+        dpi_x: 144,
+        dpi_y: 144,
+        is_primary: true,
+        is_hdr: false,
+        refresh_hz: 144,
+    };
+    let desktop = VirtualDesktop::from_monitors(vec![mon.clone()]);
+    let sel = PhysicalRect::new(140, 82, 1240, 540);
+
+    let mut style = ActiveToolStyle::from_config(config);
+    style.active_tool = Some(AnnotationToolKind::Mosaic);
+    style.mosaic_is_rect = rect_mode;
+    style.mosaic_brush_width = 28.0;
+    style.mosaic_strength = 14;
+    style.mosaic_effect = if solid_fill {
+        MosaicEffect::SolidFill {
+            color: style
+                .common_palette
+                .iter()
+                .copied()
+                .find(|c| c.r <= 40 && c.g <= 40 && c.b <= 40)
+                .unwrap_or(RgbaColor::rgb(30, 30, 30)),
+        }
+    } else if rect_mode {
+        MosaicEffect::GaussianBlur
+    } else {
+        MosaicEffect::Pixelate
+    };
+
+    let layout = ToolbarLayout::compute_full(
+        sel,
+        &desktop,
+        &style,
+        ToolbarComputeParams {
+            show_toolbar: true,
+            show_secondary: false,
+            show_info_bar: true,
+            can_undo: true,
+            can_redo: false,
+            dpi_scale: s,
+            icon_size: config.appearance.toolbar_icon_size,
+            toolbar_modules: config.screenshot.toolbar_modules.clone(),
+            capture_mode: CaptureShapeMode::Rectangle,
+            bool_op: RegionBoolOp::Add,
+            display_unit: DisplayUnit::Px,
+            corner_radius: 12,
+            frame_effect: None,
+            editing_dims: false,
+            editing_watermark: false,
+        },
+    );
+
+    let target_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        colorContext: ManuallyDrop::new(None),
+    };
+    let staging_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: ManuallyDrop::new(None),
+    };
+
+    let frozen_bmp = unsafe {
+        d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &target_props)
+    }
+    .map_err(|e| RenderError::D2D1(format!("CreateBitmap(frozen) failed: {e}")))?;
+    let target_bmp = unsafe {
+        d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &target_props)
+    }
+    .map_err(|e| RenderError::D2D1(format!("CreateBitmap(target) failed: {e}")))?;
+    let staging_bmp = unsafe {
+        d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &staging_props)
+    }
+    .map_err(|e| RenderError::D2D1(format!("CreateBitmap(staging) failed: {e}")))?;
+
+    let mut cache = MonitorRenderCache::new(&d2d)
+        .map_err(|e| RenderError::D2D1(format!("MonitorRenderCache::new failed: {e}")))?;
+
+    // Pass 1: Render crisp mock sensitive desktop content into `frozen_bmp` so real GPU
+    // Pixelate & GaussianBlur operate on genuine high-contrast UI/text pixels!
+    unsafe {
+        d2d.SetTarget(&frozen_bmp);
+        d2d.SetDpi(96.0, 96.0);
+        d2d.BeginDraw();
+        d2d.SetTransform(&crate::gpu_annot::to_d2d_mat!(
+            crate::gpu_annot::mat_identity()
+        ));
+
+        let bg_base = if dark {
+            RgbaColor::rgb(13, 18, 30)
+        } else {
+            RgbaColor::rgb(228, 236, 248)
+        };
+        d2d.Clear(Some(&d2d_color(bg_base, 1.0)));
+
+        let orb1 = D2D1_ELLIPSE {
+            point: d2d_pt!(w as f32 * 0.20, h as f32 * 0.24),
+            radiusX: 460.0,
+            radiusY: 320.0,
+        };
+        d2d.FillEllipse(&orb1, cache.brush(RgbaColor::rgb(46, 118, 255), 0.16));
+        let orb2 = D2D1_ELLIPSE {
+            point: d2d_pt!(w as f32 * 0.80, h as f32 * 0.72),
+            radiusX: 520.0,
+            radiusY: 340.0,
+        };
+        d2d.FillEllipse(&orb2, cache.brush(RgbaColor::rgb(139, 92, 246), 0.14));
+
+        // High-contrast mock credentials/chat card inside selection
+        let card_l = (sel.left() + 24) as f32;
+        let card_t = (sel.top() + 20) as f32;
+        let card_r = (sel.right() - 24) as f32;
+        let card_b = (sel.bottom() - 20) as f32;
+        let card_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: card_l,
+                top: card_t,
+                right: card_r,
+                bottom: card_b,
+            },
+            radiusX: 16.0,
+            radiusY: 16.0,
+        };
+        d2d.FillRoundedRectangle(
+            &card_rr,
+            cache.brush(
+                if dark {
+                    RgbaColor::rgba(26, 33, 50, 242)
+                } else {
+                    RgbaColor::rgba(255, 255, 255, 246)
+                },
+                1.0,
+            ),
+        );
+        d2d.DrawRoundedRectangle(
+            &card_rr,
+            cache.brush(RgbaColor::rgba(255, 255, 255, 36), 1.0),
+            1.2,
+            None,
+        );
+
+        let fg = if dark {
+            RgbaColor::rgb(238, 244, 255)
+        } else {
+            RgbaColor::rgb(20, 28, 42)
+        };
+        let muted = if dark {
+            RgbaColor::rgb(148, 163, 184)
+        } else {
+            RgbaColor::rgb(82, 96, 118)
+        };
+
+        if let Some(hdr_fmt) = cache.get_text_format(
+            &dwrite,
+            "Microsoft YaHei UI",
+            24.0,
+            DWRITE_FONT_WEIGHT_BOLD,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        ) {
+            let hr = D2D_RECT_F {
+                left: card_l + 30.0,
+                top: card_t + 18.0,
+                right: card_r - 30.0,
+                bottom: card_t + 62.0,
+            };
+            cache.draw_text_cached(
+                &d2d,
+                "隐私打码实景演示 · 拖动多方框 (Pixelate / Blur / Solid) + 自由涂抹画笔",
+                &hdr_fmt,
+                &hr,
+                fg,
+                1.0,
+            );
+        }
+
+        // Left column: 3 structured credential rows (targets for 3 independent Rect boxes!)
+        let row_specs = [
+            ("手机号", "138-8888-6666", "拖动方框 · 像素马赛克", RgbaColor::rgb(59, 130, 246)),
+            ("企业邮箱", "alice.chen@swiftpin.app", "拖动方框 · GPU 高斯模糊", RgbaColor::rgb(16, 185, 129)),
+            ("API 密钥", "sk-live-9481-ABCD-7720", "拖动方框 · 纯色遮挡", RgbaColor::rgb(245, 158, 11)),
+        ];
+        if let Some(row_fmt) = cache.get_text_format(
+            &dwrite,
+            "Microsoft YaHei UI",
+            20.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        ) {
+            if let Some(tag_fmt) = cache.get_text_format(
+                &dwrite,
+                "Microsoft YaHei UI",
+                14.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            ) {
+                for (idx, (k, v, hint, badge_col)) in row_specs.iter().enumerate() {
+                    let ry = card_t + 84.0 + idx as f32 * 124.0;
+                    let row_r = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: card_l + 30.0,
+                            top: ry,
+                            right: card_l + 575.0,
+                            bottom: ry + 96.0,
+                        },
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    };
+                    d2d.FillRoundedRectangle(
+                        &row_r,
+                        cache.brush(RgbaColor::rgba(255, 255, 255, if dark { 14 } else { 18 }), 1.0),
+                    );
+                    let accent_bar = D2D_RECT_F {
+                        left: card_l + 30.0,
+                        top: ry + 14.0,
+                        right: card_l + 36.0,
+                        bottom: ry + 82.0,
+                    };
+                    d2d.FillRectangle(&accent_bar, cache.brush(*badge_col, 0.95));
+                    let kr = D2D_RECT_F {
+                        left: card_l + 52.0,
+                        top: ry + 8.0,
+                        right: card_l + 555.0,
+                        bottom: ry + 36.0,
+                    };
+                    cache.draw_text_cached(&d2d, &format!("{k}  ({hint})"), &tag_fmt, &kr, muted, 1.0);
+                    let vr = D2D_RECT_F {
+                        left: card_l + 52.0,
+                        top: ry + 42.0,
+                        right: card_l + 555.0,
+                        bottom: ry + 86.0,
+                    };
+                    cache.draw_text_cached(&d2d, v, &row_fmt, &vr, fg, 1.0);
+                }
+            }
+        }
+
+        // Right column: vibrant UI grid + readable text rows (targets for smooth freehand Brush strokes!)
+        let right_l = card_l + 610.0;
+        let right_t = card_t + 84.0;
+        let right_r = card_r - 30.0;
+        let right_b = card_b - 28.0;
+        let right_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: right_l,
+                top: right_t,
+                right: right_r,
+                bottom: right_b,
+            },
+            radiusX: 12.0,
+            radiusY: 12.0,
+        };
+        d2d.FillRoundedRectangle(&right_rr, cache.brush(RgbaColor::rgba(15, 23, 42, 165), 1.0));
+
+        // Vibrant color tiles behind Brush #1 so pixelation vs crisp surroundings is unmistakable
+        let colors = [
+            RgbaColor::rgb(239, 68, 68),
+            RgbaColor::rgb(245, 158, 11),
+            RgbaColor::rgb(34, 197, 94),
+            RgbaColor::rgb(59, 130, 246),
+            RgbaColor::rgb(168, 85, 247),
+            RgbaColor::rgb(236, 72, 153),
+        ];
+        for r_i in 0..5 {
+            for c_i in 0..10 {
+                let col = colors[(r_i * 3 + c_i) % colors.len()];
+                let tile = D2D_RECT_F {
+                    left: right_l + 24.0 + c_i as f32 * 50.0,
+                    top: right_t + 26.0 + r_i as f32 * 30.0,
+                    right: right_l + 68.0 + c_i as f32 * 50.0,
+                    bottom: right_t + 50.0 + r_i as f32 * 30.0,
+                };
+                d2d.FillRectangle(&tile, cache.brush(col, 0.92));
+            }
+        }
+        if let Some(txt_fmt) = cache.get_text_format(
+            &dwrite,
+            "Microsoft YaHei UI",
+            19.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        ) {
+            for (i, line) in [
+                "自由涂抹画笔 · 像素马赛克 (仅笔迹轨迹打码)",
+                "周围文字保持 100% 锐利清晰，绝无全包围框泄露！",
+                "自由涂抹画笔 · GPU 高斯模糊 (144 FPS 零延迟)",
+                "支持多条画笔与多个方框自由混排 + Ctrl+Z 撤销",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let lr = D2D_RECT_F {
+                    left: right_l + 24.0,
+                    top: right_t + 196.0 + i as f32 * 44.0,
+                    right: right_r - 20.0,
+                    bottom: right_t + 236.0 + i as f32 * 44.0,
+                };
+                cache.draw_text_cached(&d2d, line, &txt_fmt, &lr, fg, 1.0);
+            }
+        }
+
+        d2d.EndDraw(None, None)
+            .map_err(|e| RenderError::D2D1(format!("EndDraw(frozen) failed: {e}")))?;
+    }
+
+    // Build real AnnotationScene showcasing 3 independent Rects + 2 smooth freehand Brush strokes!
+    let mut scene = AnnotationScene::default();
+    // Rect #1: Pixelate over phone number
+    scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+        region: MosaicRegion::Rect {
+            bounds: RectF::new(72.0, 140.0, 320.0, 48.0),
+            corner_radius: 6.0,
+            rotation_deg: 0.0,
+        },
+        effect: MosaicEffect::Pixelate,
+        strength: 12,
+    }));
+    // Rect #2: GPU GaussianBlur over email
+    let rect2_bounds = RectF::new(72.0, 264.0, 380.0, 48.0);
+    let _rect2_id = scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+        region: MosaicRegion::Rect {
+            bounds: rect2_bounds,
+            corner_radius: 6.0,
+            rotation_deg: 0.0,
+        },
+        effect: MosaicEffect::GaussianBlur,
+        strength: 14,
+    }));
+    // Rect #3: SolidFill over API key
+    scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+        region: MosaicRegion::Rect {
+            bounds: RectF::new(72.0, 388.0, 360.0, 48.0),
+            corner_radius: 6.0,
+            rotation_deg: 0.0,
+        },
+        effect: MosaicEffect::SolidFill {
+            color: RgbaColor::rgb(28, 28, 30),
+        },
+        strength: 12,
+    }));
+    // Brush #1: Freehand curved Pixelate brush stroke across vibrant tiles!
+    scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+        region: MosaicRegion::BrushStroke {
+            points: vec![
+                PointF::new(675.0, 145.0),
+                PointF::new(780.0, 185.0),
+                PointF::new(895.0, 140.0),
+                PointF::new(1025.0, 210.0),
+                PointF::new(1110.0, 175.0),
+            ],
+            width: 32.0,
+        },
+        effect: MosaicEffect::Pixelate,
+        strength: 12,
+    }));
+    // Brush #2: Freehand curved GaussianBlur brush stroke across text row 3!
+    scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+        region: MosaicRegion::BrushStroke {
+            points: vec![
+                PointF::new(675.0, 405.0),
+                PointF::new(795.0, 392.0),
+                PointF::new(930.0, 412.0),
+                PointF::new(1070.0, 398.0),
+            ],
+            width: 34.0,
+        },
+        effect: MosaicEffect::GaussianBlur,
+        strength: 14,
+    }));
+
+    // Prepare GPU caches (pixelate tiles + GaussianBlur ROIs) before final render pass
+    prepare_scene_gpu_caches(
+        &d2d,
+        &target_bmp,
+        &dwrite,
+        &mut cache,
+        &frozen_bmp,
+        &mon,
+        sel,
+        &scene,
+        None,
+        None,
+    );
+
+    let cursor_local = if rect_mode {
+        PointF::new(sel.left() as f32 + 462.0, sel.top() as f32 + 308.0)
+    } else {
+        PointF::new(sel.left() as f32 + 1025.0, sel.top() as f32 + 210.0)
+    };
+    let hud_toast = WheelHudState::new_toast(
+        "",
+        if rect_mode {
+            "马赛克 · 拖动方框"
+        } else {
+            "马赛克 · 涂抹画笔"
+        },
+        accent,
+    );
+    let hud_sample_now = hud_toast.updated_at + std::time::Duration::from_millis(160);
+
+    unsafe {
+        d2d.SetTarget(&target_bmp);
+        d2d.SetDpi(96.0, 96.0);
+        d2d.BeginDraw();
+        d2d.SetTransform(&crate::gpu_annot::to_d2d_mat!(
+            crate::gpu_annot::mat_identity()
+        ));
+
+        // 1. Copy base frozen desktop
+        d2d.DrawBitmap(
+            &frozen_bmp,
+            None,
+            1.0,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            None,
+            None,
+        );
+
+        // 2. Render all 5 Mosaic annotations (3 Rects + 2 Brush strokes) on the GPU!
+        render_scene_gpu(
+            &d2d,
+            &factory,
+            &dwrite,
+            &mut cache,
+            &frozen_bmp,
+            &mon,
+            sel,
+            None,
+            &scene,
+            None,
+            true,
+            None,
+        );
+        d2d.SetTransform(&crate::gpu_annot::to_d2d_mat!(
+            crate::gpu_annot::mat_identity()
+        ));
+
+        // 3. Dim mask outside selection
+        let mask_col = RgbaColor::rgba(6, 10, 18, if dark { 142 } else { 96 });
+        let sl = sel.left() as f32;
+        let st = sel.top() as f32;
+        let sr_x = sel.right() as f32;
+        let sb = sel.bottom() as f32;
+        let mb = cache.brush(mask_col, 1.0);
+        d2d.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: st }, mb);
+        d2d.FillRectangle(&D2D_RECT_F { left: 0.0, top: sb, right: w as f32, bottom: h as f32 }, mb);
+        d2d.FillRectangle(&D2D_RECT_F { left: 0.0, top: st, right: sl, bottom: sb }, mb);
+        d2d.FillRectangle(&D2D_RECT_F { left: sr_x, top: st, right: w as f32, bottom: sb }, mb);
+
+        // 4. Luminous selection border
+        let sel_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left: sl, top: st, right: sr_x, bottom: sb },
+            radiusX: 12.0,
+            radiusY: 12.0,
+        };
+        d2d.DrawRoundedRectangle(&sel_rr, cache.brush(accent, 0.24), 7.5, None);
+        d2d.DrawRoundedRectangle(&sel_rr, cache.brush(accent, 1.0), 2.4, None);
+
+        // 5. Show selection chrome on Rect #2 in rect_mode so independent editability shines!
+        if rect_mode {
+            let r2 = selection_local_to_monitor_d2d(rect2_bounds, sel.origin(), mon.bounds.origin());
+            let dash = cache.get_ui_dash_style(&factory, 4.0, 3.0);
+            d2d.DrawRectangle(&r2, cache.brush(accent, 1.0), 1.8, dash.as_deref());
+            for (hx, hy) in [
+                (r2.left, r2.top),
+                ((r2.left + r2.right) * 0.5, r2.top),
+                (r2.right, r2.top),
+                (r2.right, (r2.top + r2.bottom) * 0.5),
+                (r2.right, r2.bottom),
+                ((r2.left + r2.right) * 0.5, r2.bottom),
+                (r2.left, r2.bottom),
+                (r2.left, (r2.top + r2.bottom) * 0.5),
+            ] {
+                let h_ell = D2D1_ELLIPSE {
+                    point: d2d_pt!(hx, hy),
+                    radiusX: 4.5,
+                    radiusY: 4.5,
+                };
+                d2d.FillEllipse(&h_ell, cache.brush(RgbaColor::WHITE, 1.0));
+                d2d.DrawEllipse(&h_ell, cache.brush(accent, 1.0), 1.6, None);
+            }
+        }
+
+        // 6. Live cursor preview ring (Brush) or dashed marquee badge (Rect) + transient HUD toast
+        render_cursor_tool_preview_d2d(
+            &d2d,
+            &factory,
+            &dwrite,
+            &mut cache,
+            cursor_local,
+            s,
+            AnnotationToolKind::Mosaic,
+            &style,
+            1,
+            true,
+        );
+        render_wheel_hud_d2d(
+            &d2d,
+            &dwrite,
+            &mut cache,
+            &hud_toast,
+            cursor_local,
+            w as f32,
+            h as f32,
+            s,
+            if rect_mode { 10.0 } else { style.mosaic_brush_width * 0.5 },
+            dark,
+            accent,
+            hud_sample_now,
+        );
+
+        // 7. Primary Liquid Glass Toolbar + Anchored Mosaic Style Sub-Toolbar!
+        render_toolbar_and_infobar_d2d_cached(
+            &d2d,
+            &factory,
+            &dwrite,
+            &mut cache,
+            &layout,
+            mon.bounds.origin(),
+            mon.bounds,
+            PhysicalPoint::new(-100, -100),
+            s,
+            accent,
+            config.appearance.theme_mode,
+            None,
+            None,
+            1.0,
+        );
+
+        d2d.EndDraw(None, None)
+            .map_err(|e| RenderError::D2D1(format!("EndDraw(mosaic preview) failed: {e}")))?;
+
+        staging_bmp
+            .CopyFromBitmap(None, &target_bmp, None)
+            .map_err(|e| RenderError::D2D1(format!("CopyFromBitmap failed: {e}")))?;
+        let mapped = staging_bmp
+            .Map(D2D1_MAP_OPTIONS_READ)
+            .map_err(|e| RenderError::D2D1(format!("Map(staging) failed: {e}")))?;
+
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for row in 0..(h as usize) {
+            let src_ptr = mapped.bits.add(row * (mapped.pitch as usize));
+            let src_row = std::slice::from_raw_parts(src_ptr, (w as usize) * 4);
+            let dst_row = &mut rgba[row * (w as usize) * 4..(row + 1) * (w as usize) * 4];
+            for (spx, dpx) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let a = spx[3];
+                if a == 255 {
+                    dpx[0] = spx[2];
+                    dpx[1] = spx[1];
+                    dpx[2] = spx[0];
+                    dpx[3] = 255;
+                } else if a == 0 {
+                    dpx[0] = 0;
+                    dpx[1] = 0;
+                    dpx[2] = 0;
+                    dpx[3] = 0;
+                } else {
+                    let af = a as f32 / 255.0;
+                    dpx[0] = ((spx[2] as f32 / af).min(255.0)).round() as u8;
+                    dpx[1] = ((spx[1] as f32 / af).min(255.0)).round() as u8;
+                    dpx[2] = ((spx[0] as f32 / af).min(255.0)).round() as u8;
+                    dpx[3] = a;
+                }
+            }
+        }
+        let _ = staging_bmp.Unmap();
+
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    RenderError::Export(format!("create_dir_all failed: {e}"))
+                })?;
+            }
+        }
+        let file = std::fs::File::create(out_path)
+            .map_err(|e| RenderError::Export(format!("create mosaic preview png failed: {e}")))?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| RenderError::Export(format!("png header failed: {e}")))?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|e| RenderError::Export(format!("png write failed: {e}")))?;
+    }
+
+    drop(cache);
+    drop(staging_bmp);
+    drop(target_bmp);
+    drop(frozen_bmp);
     drop(dwrite);
     drop(factory);
     drop(d2d);

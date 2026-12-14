@@ -20,7 +20,8 @@ use core_types::config::{
     CaptureEngineMode, CaptureWheelAction, ClipboardImageFileMode, CloudSyncBackend, DialogStyle,
     DuplicatePinPolicy, ExplorerContextMenuMode, FloatingBarMode, GlobalMouseSettings,
     GuideDisplayTrigger, HandleDisplayPolicy, HighlighterAngleMode, KeyChord, ModifierKeys,
-    MouseChord, MouseTrigger, NameConflictPolicy, OcrDoubleClickScope, PencilCursorStyle,
+    MosaicMode, MosaicShape, MouseChord, MouseTrigger, NameConflictPolicy, OcrDoubleClickScope,
+    PencilCursorStyle,
     PerformanceSettings, PinMouseBindings, PinPlacement, PinRestoreOrder, PinSettings,
     PinTitlePosition, ProxyConfig, QrDetectMode, RecToolbarVisibility, ReleaseChannel,
     ReplacePinPolicy, ResidencyProfile, SaveNotifyClickAction, SaveSettings, ScreenshotSettings,
@@ -170,6 +171,9 @@ macro_rules! d2d_pt {
 // 1. Metadata, Dirty-Field Detection & Pure Helpers (100% Backward Compatible)
 // ============================================================================
 
+/// Compile-time application version badge (e.g. `"v0.3.1"`), synced directly from `Cargo.toml`.
+const APP_VERSION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// Complete descriptor list for all 13 SwiftPin / PixPin Settings tabs (Simplified Chinese).
 pub const SETTINGS_TABS: [SettingsTabInfo; 13] = [
     SettingsTabInfo {
@@ -261,7 +265,7 @@ pub const SETTINGS_TABS: [SettingsTabInfo; 13] = [
         key: "performance",
         title: "性能与关于",
         title_zh: "性能与关于",
-        section_count: 3,
+        section_count: 4,
     },
 ];
 
@@ -1951,6 +1955,7 @@ enum SpecialAction {
     SyncNow,
     ProbeHwEncoders,
     RefreshMemoryTelemetry,
+    CheckForUpdates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2335,6 +2340,8 @@ struct SettingsUiState {
     builtin_status_tone: StatusTone,
     sync_status_msg: String,
     sync_status_tone: StatusTone,
+    update_status_msg: Option<String>,
+    update_status_tone: StatusTone,
     mem_ws_kb: usize,
     mem_priv_kb: usize,
     hw_encoders: Option<Vec<String>>,
@@ -2403,6 +2410,8 @@ impl SettingsUiState {
             builtin_status_tone: StatusTone::Neutral,
             sync_status_msg,
             sync_status_tone: StatusTone::Neutral,
+            update_status_msg: None,
+            update_status_tone: StatusTone::Accent,
             mem_ws_kb,
             mem_priv_kb,
             hw_encoders: None,
@@ -3955,7 +3964,7 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
         },
         badge: match state.active_tab {
             SettingsTabId::GlobalMouse => Some("Pro 免费解锁"),
-            SettingsTabId::Performance => Some("v0.3.0"),
+            SettingsTabId::Performance => Some(APP_VERSION_TAG),
             _ => None,
         },
     };
@@ -4093,9 +4102,78 @@ fn populate_tab_cards(state: &SettingsUiState, tab: SettingsTabId, b: &mut Canva
     }
 }
 
+fn add_software_update_card(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    let c = &state.config.system;
+    b.begin_card(
+        "软件更新",
+        "GitHub Releases 自动与手动在线更新，内置 SHA-256 完整性校验与无黑窗原子热替换",
+        Some(APP_VERSION_TAG),
+    );
+    b.add_segmented(
+        "更新方式",
+        "自动更新将在后台静默下载校验后提示重启；弹窗提示在发现新版时提醒",
+        "system.update_policy",
+        &["自动更新", "弹窗提示", "不检查"],
+        match c.update_policy {
+            UpdatePolicy::AutoUpgrade => 0,
+            UpdatePolicy::NotifyDialog => 1,
+            UpdatePolicy::Disabled => 2,
+        },
+        false,
+        |cfg, i| {
+            cfg.system.update_policy = match i {
+                0 => UpdatePolicy::AutoUpgrade,
+                2 => UpdatePolicy::Disabled,
+                _ => UpdatePolicy::NotifyDialog,
+            };
+        },
+    );
+    b.add_segmented(
+        "更新通道",
+        "正式版追踪稳定 GitHub Release；测试版可抢先体验预发布版本",
+        "system.release_channel",
+        &["正式版", "测试版"],
+        usize::from(c.release_channel == ReleaseChannel::Beta),
+        false,
+        |cfg, i| {
+            cfg.system.release_channel = if i == 1 {
+                ReleaseChannel::Beta
+            } else {
+                ReleaseChannel::Stable
+            };
+        },
+    );
+    let status_text = state.update_status_msg.clone().unwrap_or_else(|| {
+        if let Some(ref skipped) = c.skipped_version
+            && !skipped.trim().is_empty()
+        {
+            format!("当前版本 {APP_VERSION_TAG} · 已跳过版本 v{skipped} · 更新源 GitHub Releases")
+        } else {
+            format!("当前版本 {APP_VERSION_TAG} · 更新源 GitHub Releases (Hukerr/SwiftPin)")
+        }
+    });
+    let status_tone = if state.update_status_msg.is_some() {
+        state.update_status_tone
+    } else {
+        StatusTone::Accent
+    };
+    b.add_status_banner(
+        status_text,
+        status_tone,
+        Some((
+            "立即检查更新".into(),
+            BtnVariant::PrimaryGlass,
+            SpecialAction::CheckForUpdates,
+        )),
+    );
+    b.end_card();
+}
+
 // ---------- Tab 1: 系统 ----------
 fn build_tab_system(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     let c = &state.config.system;
+
+    add_software_update_card(state, b);
 
     b.begin_card("常规与系统集成", "语言偏好、开机启动与资源管理器右键快捷入口", None);
     let lang_idx = if c.ui_language.eq_ignore_ascii_case("en-US")
@@ -4568,7 +4646,7 @@ fn build_tab_system(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     );
     b.end_card();
 
-    b.begin_card("任务栏托盘、更新与网络代理", "托盘点击手势、版本更新及 HTTP/SOCKS5 网络代理", None);
+    b.begin_card("任务栏托盘与网络代理", "托盘点击手势、HTTP/SOCKS5 网络代理与诊断遥测", None);
     let tray_opts = [
         "截图",
         "贴图",
@@ -4604,40 +4682,6 @@ fn build_tab_system(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
         tray_action_to_idx(c.tray_middle_click),
         196.0,
         DropdownSetter::Config(|cfg, i| cfg.system.tray_middle_click = idx_to_tray_action(i), false),
-    );
-    b.add_segmented(
-        "软件更新方式",
-        "",
-        "system.update_policy",
-        &["自动升级", "弹窗提示", "不检查"],
-        match c.update_policy {
-            UpdatePolicy::AutoUpgrade => 0,
-            UpdatePolicy::NotifyDialog => 1,
-            UpdatePolicy::Disabled => 2,
-        },
-        false,
-        |cfg, i| {
-            cfg.system.update_policy = match i {
-                0 => UpdatePolicy::AutoUpgrade,
-                2 => UpdatePolicy::Disabled,
-                _ => UpdatePolicy::NotifyDialog,
-            };
-        },
-    );
-    b.add_segmented(
-        "更新通道",
-        "",
-        "system.release_channel",
-        &["正式版", "测试版"],
-        usize::from(c.release_channel == ReleaseChannel::Beta),
-        false,
-        |cfg, i| {
-            cfg.system.release_channel = if i == 1 {
-                ReleaseChannel::Beta
-            } else {
-                ReleaseChannel::Stable
-            };
-        },
     );
     let (proxy_idx, proxy_host, proxy_port) = match &c.proxy {
         ProxyConfig::System => (0, String::new(), String::new()),
@@ -5952,6 +5996,42 @@ fn build_tab_annotation(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
         },
     );
     b.add_toggle("矩形橡皮擦启用二次编辑", "", "annotation.rect_eraser_secondary_edit", an.rect_eraser_secondary_edit, false, |c, v| c.annotation.rect_eraser_secondary_edit = v);
+    b.add_segmented(
+        "马赛克默认覆盖方式",
+        "截图标注时按 Tab 可在涂抹画笔与拖动方框之间一键切换",
+        "annotation.default_mosaic_shape",
+        &["涂抹画笔", "拖动方框"],
+        usize::from(an.default_mosaic_shape == MosaicShape::Rect),
+        false,
+        |c, i| {
+            c.annotation.default_mosaic_shape = if i == 1 {
+                MosaicShape::Rect
+            } else {
+                MosaicShape::Brush
+            };
+        },
+    );
+    b.add_segmented(
+        "马赛克默认效果",
+        "控制 Shift+7 激活马赛克工具时的默认打码类型",
+        "annotation.default_mosaic_mode",
+        &["马赛克", "模糊", "纯色", "擦除"],
+        match an.default_mosaic_mode {
+            MosaicMode::Pixelate => 0,
+            MosaicMode::GaussianBlur => 1,
+            MosaicMode::SolidFill => 2,
+            MosaicMode::SmartErase => 3,
+        },
+        false,
+        |c, i| {
+            c.annotation.default_mosaic_mode = match i {
+                1 => MosaicMode::GaussianBlur,
+                2 => MosaicMode::SolidFill,
+                3 => MosaicMode::SmartErase,
+                _ => MosaicMode::Pixelate,
+            };
+        },
+    );
     b.add_toggle_ex("自动马赛克智能识别手机号 / 邮箱 / 二维码", "本地离线隐私检测，一键自动打码", "annotation.auto_mosaic_privacy_enabled", an.auto_mosaic_privacy_enabled, true, Some("Pro 免费"), false, |c, v| c.annotation.auto_mosaic_privacy_enabled = v);
     b.add_toggle("每次截图自动附加默认水印", "", "annotation.auto_add_watermark", an.auto_add_watermark, false, |c, v| c.annotation.auto_add_watermark = v);
     b.end_card();
@@ -6654,7 +6734,13 @@ fn build_tab_performance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     );
     b.end_card();
 
-    b.begin_card("关于 SwiftPin 瞬贴", "原生 Rust + Win32 / Direct2D 1.1 / DirectWrite / DXGI", Some("v0.3.0"));
+    add_software_update_card(state, b);
+
+    b.begin_card(
+        "关于 SwiftPin 瞬贴",
+        "原生 Rust + Win32 / Direct2D 1.1 / DirectWrite / DXGI",
+        Some(APP_VERSION_TAG),
+    );
     b.add_info_text(
         "软件定位与永久免费承诺",
         "SwiftPin 瞬贴是一款面向 Windows 11 的超低内存 (< 5 MB)、毫秒级唤醒原生截图、贴图、标注、OCR 与录屏效率套件。\n永久免费、零广告、零水印，全部 16 项 Pro 级高级特性（AI 翻译、表格/公式/文档识别、智能隐私马赛克、全局鼠标手势、双向云同步与录屏剪辑）完整开放。",
@@ -7686,6 +7772,10 @@ unsafe fn draw_toolbar_module_vector_icon(
             ToolbarModuleId::Copy => {
                 draw_path(&[(0.18, 0.54), (0.42, 0.78), (0.84, 0.26)], false);
             }
+            ToolbarModuleId::Close => {
+                rt.DrawLine(p(0.22, 0.22), p(0.78, 0.78), brush, sw * 1.15, st);
+                rt.DrawLine(p(0.78, 0.22), p(0.22, 0.78), brush, sw * 1.15, st);
+            }
         }
     }
 }
@@ -7837,10 +7927,26 @@ unsafe fn draw_toolbar_live_preview_strip(
             }
             let br = Rect::new(cx, btn_y, cell_s, cell_s);
             let is_copy = id == ToolbarModuleId::Copy;
+            let is_close = id == ToolbarModuleId::Close;
             let icon_col = if is_copy {
                 rt.FillRoundedRectangle(&br.to_rounded(btn_rx), cache.brush(theme.accent));
                 draw_glass_specular_top(rt, cache, br, btn_rx * 0.7, GlassColor::rgba(255, 255, 255, 0.35), scale);
                 GlassColor::rgb(255, 255, 255)
+            } else if is_close {
+                let rose_fill = GlassColor::rgba(0xFF, 0x56, 0x4E, if theme.is_dark { 0.16 } else { 0.12 });
+                let rose_border = GlassColor::rgba(0xFF, 0x56, 0x4E, if theme.is_dark { 0.38 } else { 0.34 });
+                rt.FillRoundedRectangle(&br.to_rounded(btn_rx), cache.brush(rose_fill));
+                rt.DrawRoundedRectangle(
+                    &br.inset(0.5, 0.5).to_rounded((btn_rx - 0.5).max(1.0)),
+                    cache.brush(rose_border),
+                    1.0,
+                    None,
+                );
+                if theme.is_dark {
+                    GlassColor::rgb(0xFF, 0x56, 0x4E)
+                } else {
+                    GlassColor::rgb(0xD1, 0x24, 0x2F)
+                }
             } else if matches!(id, ToolbarModuleId::Ocr | ToolbarModuleId::Translate) {
                 rt.FillRoundedRectangle(&br.to_rounded(btn_rx), cache.brush(theme.accent_soft));
                 theme.accent
@@ -8110,11 +8216,11 @@ fn paint_settings_frame(
         let brand_txt_r = Rect::new(logo_r.right() + 9.0, layout.brand_rect.y, 108.0, TOPBAR_H);
         cache.draw_text(rt, "瞬贴 SwiftPin", &fonts.brand_title, brand_txt_r, theme.text_ink);
 
-        // Monospace version chip
-        let ver_r = Rect::new(layout.brand_rect.right() - 56.0, layout.brand_rect.y + 14.0, 44.0, 20.0);
+        // Monospace version chip (synced automatically with Cargo.toml)
+        let ver_r = Rect::new(layout.brand_rect.right() - 58.0, layout.brand_rect.y + 14.0, 48.0, 20.0);
         rt.FillRoundedRectangle(&ver_r.to_rounded(6.0), cache.brush(theme.panel_alt));
         rt.DrawRoundedRectangle(&ver_r.inset(0.5, 0.5).to_rounded(5.5), cache.brush(theme.card_border), 0.85, None);
-        cache.draw_text(rt, "v0.3.0", &fonts.mono_center, ver_r, theme.text_subtle);
+        cache.draw_text(rt, APP_VERSION_TAG, &fonts.mono_center, ver_r, theme.text_subtle);
 
         // Brand bottom hairline
         let brand_div_y = snap(layout.brand_rect.bottom(), scale);
@@ -8893,7 +8999,7 @@ fn paint_settings_frame(
                             *bvar,
                             state.hover == Some(HitTarget::ActionBtn(*bact)),
                             state.pressed == Some(HitTarget::ActionBtn(*bact)),
-                            false,
+                            matches!(*bvar, BtnVariant::PrimaryGlass | BtnVariant::PrimarySolid),
                             scale,
                         );
                         text_right = br.x - 10.0;
@@ -9142,6 +9248,16 @@ fn paint_settings_frame(
 
                     // Crisp vector icon badge
                     let (badge_bg, badge_bd, glyph_col, name_col) = match visibility {
+                        ToolbarModuleVisibility::Visible if *id == ToolbarModuleId::Close => (
+                            GlassColor::rgba(0xFF, 0x56, 0x4E, if theme.is_dark { 0.16 } else { 0.12 }),
+                            GlassColor::rgba(0xFF, 0x56, 0x4E, 0.42),
+                            if theme.is_dark {
+                                GlassColor::rgb(0xFF, 0x56, 0x4E)
+                            } else {
+                                GlassColor::rgb(0xD1, 0x24, 0x2F)
+                            },
+                            theme.text_ink,
+                        ),
                         ToolbarModuleVisibility::Visible => (
                             theme.accent_soft,
                             theme.accent.with_alpha(0.38),
@@ -10231,6 +10347,7 @@ enum DeferredAction {
     PickColor(ColorPickerTarget),
     BrowseFolder(FolderTarget),
     OpenFolder(FolderTarget),
+    CheckForUpdates,
     Special(SpecialAction),
 }
 
@@ -10666,7 +10783,11 @@ impl LiveSettingsWindow {
                 self.rebuild_layout();
             }
             HitTarget::ActionBtn(act) => {
-                self.pending_actions.push_back(DeferredAction::Special(act));
+                if act == SpecialAction::CheckForUpdates {
+                    self.pending_actions.push_back(DeferredAction::CheckForUpdates);
+                } else {
+                    self.pending_actions.push_back(DeferredAction::Special(act));
+                }
             }
             HitTarget::ListRow(list_id, ri) => match list_id {
                 ListId::ShortcutActions => {
@@ -11159,6 +11280,35 @@ fn drain_deferred_actions(
                 let _ = std::fs::create_dir_all(&folder);
                 open_uri_or_folder_win32(hwnd, &folder.to_string_lossy());
             }
+            DeferredAction::CheckForUpdates => {
+                let cfg = {
+                    let mut win = cell.borrow_mut();
+                    win.state.commit_active_input_draft();
+                    win.state.config.clone()
+                };
+                // Apply latest channel/policy/proxy before opening the modal update dialog,
+                // strictly OUTSIDE any RefCell borrow!
+                host.on_apply_config(cfg);
+                let toast_msg = host.on_open_update_check();
+                let mut win = cell.borrow_mut();
+                if !toast_msg.trim().is_empty() {
+                    let tone = if toast_msg.contains("失败") || toast_msg.contains("错误") {
+                        StatusTone::Danger
+                    } else if toast_msg.contains("最新")
+                        || toast_msg.contains("成功")
+                        || toast_msg.contains("✓")
+                    {
+                        StatusTone::Ok
+                    } else {
+                        StatusTone::Accent
+                    };
+                    win.state.update_status_msg = Some(toast_msg.clone());
+                    win.state.update_status_tone = tone;
+                    win.trigger_toast(hwnd, toast_msg, tone);
+                }
+                win.rebuild_layout();
+                win.invalidate(hwnd);
+            }
             DeferredAction::Special(special) => match special {
                 SpecialAction::ClearAllGlobalMouse => {
                     let mut win = cell.borrow_mut();
@@ -11465,6 +11615,12 @@ fn drain_deferred_actions(
                     win.rebuild_layout();
                     win.trigger_toast(hwnd, "已刷新实时内存遥测数据", StatusTone::Accent);
                     win.invalidate(hwnd);
+                }
+                SpecialAction::CheckForUpdates => {
+                    // Routed directly through DeferredAction::CheckForUpdates; re-queue if ever triggered directly.
+                    cell.borrow_mut()
+                        .pending_actions
+                        .push_back(DeferredAction::CheckForUpdates);
                 }
             },
         }
@@ -12951,12 +13107,15 @@ mod tests {
 
         // 4. Preset switching (`MinimalDaily` -> `UltraClean` -> `FullPro`)
         state.config.screenshot.toolbar_modules.apply_preset(ToolbarPreset::UltraClean);
-        assert_eq!(state.config.screenshot.toolbar_modules.visible_modules().len(), 9);
+        assert_eq!(state.config.screenshot.toolbar_modules.visible_modules().len(), 10);
+        assert!(state.config.screenshot.toolbar_modules.visible_modules().contains(&ToolbarModuleId::Close));
         assert_eq!(state.config.screenshot.toolbar_modules.icon_size_px, 32);
         state.config.screenshot.toolbar_modules.apply_preset(ToolbarPreset::FullPro);
-        assert!(state.config.screenshot.toolbar_modules.visible_modules().len() >= 20);
+        assert!(state.config.screenshot.toolbar_modules.visible_modules().len() >= 21);
+        assert!(state.config.screenshot.toolbar_modules.visible_modules().contains(&ToolbarModuleId::Close));
         state.config.screenshot.toolbar_modules.apply_preset(ToolbarPreset::MinimalDaily);
-        assert_eq!(state.config.screenshot.toolbar_modules.visible_modules().len(), 13);
+        assert_eq!(state.config.screenshot.toolbar_modules.visible_modules().len(), 14);
+        assert!(state.config.screenshot.toolbar_modules.visible_modules().contains(&ToolbarModuleId::Close));
 
         // 5. 3-state visibility toggle (`主栏` | `更多` | `隐藏`) & UI-group reorder (`↑` / `↓`)
         state
@@ -13037,5 +13196,55 @@ mod tests {
         let bytes = std::fs::read(&tmp_dark).expect("read Tab 2 preview PNG");
         assert!(bytes.len() > 25_000 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         let _ = std::fs::remove_file(&tmp_dark);
+    }
+
+    #[test]
+    fn software_update_card_and_dynamic_version_work_on_tab0_and_tab12() {
+        assert_eq!(APP_VERSION_TAG, concat!("v", env!("CARGO_PKG_VERSION")));
+        assert!(APP_VERSION_TAG.starts_with("v0.3."));
+
+        for tab in [SettingsTabId::System, SettingsTabId::Performance] {
+            let cfg = AppConfig::default();
+            let state = SettingsUiState::new(cfg, tab, Some(true), false, String::new(), 240, 1900);
+            let layout = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
+
+            let upd_card = layout
+                .cards
+                .iter()
+                .find(|c| c.title == "软件更新")
+                .unwrap_or_else(|| panic!("软件更新 card missing on {tab:?}"));
+            assert_eq!(upd_card.badge, Some(APP_VERSION_TAG));
+
+            let has_mode = layout
+                .widgets
+                .iter()
+                .any(|w| w.config_key == "system.update_policy" && w.label == "更新方式");
+            let has_channel = layout
+                .widgets
+                .iter()
+                .any(|w| w.config_key == "system.release_channel" && w.label == "更新通道");
+            let has_check_btn = layout.widgets.iter().any(|w| {
+                matches!(
+                    &w.kind,
+                    WidgetKind::StatusBanner {
+                        action_btn: Some((lbl, _, SpecialAction::CheckForUpdates)),
+                        ..
+                    } if lbl == "立即检查更新"
+                )
+            });
+            assert!(has_mode, "更新方式 missing on {tab:?}");
+            assert!(has_channel, "更新通道 missing on {tab:?}");
+            assert!(has_check_btn, "立即检查更新 CTA missing on {tab:?}");
+
+            if tab == SettingsTabId::Performance {
+                assert_eq!(layout.hero.badge, Some(APP_VERSION_TAG));
+                let about_card = layout
+                    .cards
+                    .iter()
+                    .find(|c| c.title == "关于 SwiftPin 瞬贴")
+                    .expect("About card exists");
+                assert_eq!(about_card.badge, Some(APP_VERSION_TAG));
+            }
+        }
     }
 }

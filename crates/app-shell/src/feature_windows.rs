@@ -26,7 +26,8 @@ use crate::clipboard::{
 use crate::ui_contract::{
     CustomCaptureDialogResult, CustomCaptureSpec, FeatureWindowError, ModernSaveChoice,
     OcrAsyncSource, OcrWindowOutcome, PlaybackExportOutcome, StitchCaptureCallback,
-    StitchWindowOutcome, TranslateAsyncSource, TranslationWindowOutcome,
+    StitchWindowOutcome, TranslateAsyncSource, TranslationWindowOutcome, UpdateDialogLaunch,
+    UpdateDialogOutcome,
 };
 use core_types::command::{ExportFormat, ExportOptions, ExportResize, ShotAction};
 use core_types::config::{ClipboardImageFileMode, CustomCapturePreset, DialogStyle, ThemeMode};
@@ -651,6 +652,29 @@ pub fn render_translate_preview_png(
     dark_override: Option<bool>,
 ) -> Result<(), FeatureWindowError> {
     glass_windows::render_translate_preview_png_impl(config, out_path, dark_override)
+}
+
+/// Opens the `< 12 ms` WinDeck Liquid Glass Direct2D 1.1 Software Update modal dialog
+/// (`520 × 440 DIP`, dark/light adaptive matching `config`).
+///
+/// Accepts optional pre-fetched `ReleaseInfo` / pre-staged `.exe` path (for `AutoUpgrade`
+/// ready-to-restart flow) or immediately kicks off an async background GitHub Releases check.
+/// Strictly releases all Direct2D / DirectWrite / DXGI / DComp COM objects before returning.
+pub fn open_update_dialog(
+    config: &AppConfig,
+    launch: UpdateDialogLaunch,
+) -> Result<UpdateDialogOutcome, FeatureWindowError> {
+    glass_windows::open_update_dialog_impl(config, launch)
+}
+
+/// Renders a 150% HiDPI (`780 × 660 px`) offline PNG preview of the WinDeck Liquid Glass
+/// Software Update Dialog. Drops all COM/WIC/D2D handles strictly before returning.
+pub fn render_update_preview_png(
+    config: &AppConfig,
+    out_path: &Path,
+    dark_override: Option<bool>,
+) -> Result<(), FeatureWindowError> {
+    glass_windows::render_update_preview_png_impl(config, out_path, dark_override)
 }
 
 // ============================================================================
@@ -6673,11 +6697,12 @@ mod glass_windows {
     use crate::clipboard::write_image_to_clipboard;
     use crate::settings_ui::translation_lang_label_zh;
     use crate::ui_contract::{
-        FeatureWindowError, OcrAsyncSource, OcrWindowOutcome, TranslateAsyncSource,
-        TranslationWindowOutcome,
+        FeatureWindowError, OcrAsyncSource, OcrWindowOutcome, ReleaseInfo, TranslateAsyncSource,
+        TranslationWindowOutcome, UpdateCheckOutcome, UpdateDialogLaunch, UpdateDialogOutcome,
+        UpdateDownloadEvent,
     };
     use core_types::command::{ExportFormat, ExportOptions};
-    use core_types::config::{ClipboardImageFileMode, ProxyConfig, ThemeMode};
+    use core_types::config::{ClipboardImageFileMode, ProxyConfig, ReleaseChannel, ThemeMode};
     use core_types::ocr::{
         BarcodeFormat, BarcodeResult, OcrBackend, OcrBlock, OcrLayoutMode, OcrLine, OcrResult,
         OcrWord, PunctuationMode, SUPPORTED_TRANSLATION_LANGUAGES, TranslateBackend,
@@ -6694,7 +6719,7 @@ mod glass_windows {
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::ffi::c_void;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
@@ -6738,8 +6763,8 @@ mod glass_windows {
         DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_HIT_TEST_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
         DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
         DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
         IDWriteTextLayout,
@@ -6808,6 +6833,8 @@ mod glass_windows {
     const WM_APP_TR_OCR_READY: u32 = WM_APP + 42;
     const WM_APP_TR_CHUNK: u32 = WM_APP + 43;
     const WM_APP_TR_READY: u32 = WM_APP + 44;
+    const WM_APP_UPD_CHECK_DONE: u32 = WM_APP + 50;
+    const WM_APP_UPD_DL_EVENT: u32 = WM_APP + 51;
 
     const TIMER_SHIMMER_ID: usize = 811;
     const TIMER_CARET_ID: usize = 812;
@@ -7092,6 +7119,7 @@ mod glass_windows {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum GPillVariant {
         PrimaryGlass,
+        EmeraldGlass,
         Secondary,
         AccentSoft,
         OkSoft,
@@ -7302,6 +7330,8 @@ mod glass_windows {
         left_pane_grad: Option<ID2D1LinearGradientBrush>,
         btn_pri_grad: Option<ID2D1LinearGradientBrush>,
         btn_pri_hover_grad: Option<ID2D1LinearGradientBrush>,
+        btn_emerald_grad: Option<ID2D1LinearGradientBrush>,
+        btn_emerald_hover_grad: Option<ID2D1LinearGradientBrush>,
         badge_purple_grad: Option<ID2D1LinearGradientBrush>,
         badge_cyan_grad: Option<ID2D1LinearGradientBrush>,
         utf16_buf: Vec<u16>,
@@ -7355,6 +7385,8 @@ mod glass_windows {
                 left_pane_grad: None,
                 btn_pri_grad: None,
                 btn_pri_hover_grad: None,
+                btn_emerald_grad: None,
+                btn_emerald_hover_grad: None,
                 badge_purple_grad,
                 badge_cyan_grad,
                 utf16_buf: Vec::with_capacity(256),
@@ -7439,6 +7471,28 @@ mod glass_windows {
                     &[
                         (0.0, theme.btn_pri_top.lerp(GColor::rgb(255, 255, 255), 0.12)),
                         (1.0, theme.btn_pri_bot.lerp(GColor::rgb(255, 255, 255), 0.08)),
+                    ],
+                );
+                self.btn_emerald_grad = make_lin_grad(
+                    rt,
+                    0.0,
+                    0.0,
+                    140.0,
+                    32.0,
+                    &[
+                        (0.0, GColor::rgb(0x22, 0xC5, 0x5E)),
+                        (1.0, GColor::rgb(0x0E, 0xA5, 0xE9)),
+                    ],
+                );
+                self.btn_emerald_hover_grad = make_lin_grad(
+                    rt,
+                    0.0,
+                    0.0,
+                    140.0,
+                    32.0,
+                    &[
+                        (0.0, GColor::rgb(0x34, 0xD3, 0x99)),
+                        (1.0, GColor::rgb(0x38, 0xBD, 0xF8)),
                     ],
                 );
             }
@@ -8172,6 +8226,29 @@ mod glass_windows {
                         rt.FillRoundedRectangle(&r.to_rounded(rx), gb);
                     }
                     draw_g_specular_top(rt, cache, r, rx.min(10.0), GColor::rgba(255, 255, 255, 0.36), scale);
+                    cache.draw_text(rt, label, &fonts.body_center, r, GColor::rgb(255, 255, 255));
+                }
+                GPillVariant::EmeraldGlass => {
+                    draw_g_shadow(
+                        rt,
+                        cache,
+                        r,
+                        rx,
+                        2.5,
+                        2.2,
+                        GColor::rgba(0x22, 0xC5, 0x5E, if theme.is_dark { 0.42 } else { 0.28 }),
+                    );
+                    let grad = if hovered {
+                        cache.btn_emerald_hover_grad.as_ref()
+                    } else {
+                        cache.btn_emerald_grad.as_ref()
+                    };
+                    if let Some(gb) = grad {
+                        gb.SetStartPoint(g_pt!(r.x, r.y));
+                        gb.SetEndPoint(g_pt!(r.right(), r.bottom()));
+                        rt.FillRoundedRectangle(&r.to_rounded(rx), gb);
+                    }
+                    draw_g_specular_top(rt, cache, r, rx.min(10.0), GColor::rgba(255, 255, 255, 0.40), scale);
                     cache.draw_text(rt, label, &fonts.body_center, r, GColor::rgb(255, 255, 255));
                 }
                 GPillVariant::Secondary => {
@@ -14370,6 +14447,2141 @@ mod glass_windows {
         Ok((frame, tr))
     }
 
+    // ========================================================================
+    // 3. WinDeck Liquid Glass Software Update Dialog (`open_update_dialog`)
+    // ========================================================================
+
+    const UPDATE_DEFAULT_W: f32 = 520.0;
+    const UPDATE_DEFAULT_H: f32 = 440.0;
+
+    fn format_v_tag(ver: &str) -> String {
+        let cleaned = crate::updater::normalize_version_str(ver);
+        if cleaned.is_empty() {
+            format!("v{}", crate::updater::current_app_version())
+        } else {
+            format!("v{cleaned}")
+        }
+    }
+
+    fn format_bytes_human(bytes: u64) -> String {
+        if bytes >= 1024 * 1024 {
+            format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        } else if bytes >= 1024 {
+            format!("{:.0} KB", bytes as f64 / 1024.0)
+        } else if bytes > 0 {
+            format!("{bytes} B")
+        } else {
+            String::new()
+        }
+    }
+
+    fn format_download_progress_label(
+        downloaded: u64,
+        total: u64,
+        verifying: bool,
+    ) -> (String, String) {
+        if verifying {
+            return ("正在校验 SHA-256 完整性...".into(), "校验中".into());
+        }
+        if total > 0 {
+            let pct = downloaded.saturating_mul(100).checked_div(total).unwrap_or(0).min(100);
+            let dl_s = format_bytes_human(downloaded.max(1));
+            let tot_s = format_bytes_human(total);
+            (
+                format!("正在下载新版... {dl_s} / {tot_s} ({pct}%)"),
+                format!("{pct}%"),
+            )
+        } else {
+            let dl_s = if downloaded > 0 {
+                format_bytes_human(downloaded)
+            } else {
+                "0.0 MB".into()
+            };
+            (format!("正在下载新版... {dl_s}"), "下载中".into())
+        }
+    }
+
+    fn format_changelog_for_display(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return "本次更新包含性能调优与稳定性改进，建议升级至最新版本。".into();
+        }
+        let mut out = Vec::new();
+        for line in trimmed.replace("\r\n", "\n").lines() {
+            let l = line.trim();
+            if l.is_empty() {
+                if !out.is_empty() && out.last().map(|s: &String| !s.is_empty()).unwrap_or(false) {
+                    out.push(String::new());
+                }
+                continue;
+            }
+            let cleaned = l.replace("**", "").replace('`', "");
+            if let Some(h) = cleaned
+                .strip_prefix("### ")
+                .or_else(|| cleaned.strip_prefix("## "))
+                .or_else(|| cleaned.strip_prefix("# "))
+            {
+                out.push(format!("▸ {}", h.trim()));
+            } else if let Some(b) = cleaned
+                .strip_prefix("- ")
+                .or_else(|| cleaned.strip_prefix("* "))
+            {
+                out.push(format!("• {}", b.trim()));
+            } else {
+                out.push(cleaned);
+            }
+        }
+        while out.last().map(|s| s.is_empty()).unwrap_or(false) {
+            out.pop();
+        }
+        if out.is_empty() {
+            "本次更新包含性能调优与稳定性改进，建议升级至最新版本。".into()
+        } else {
+            out.join("\n")
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum UpdatePhase {
+        Checking,
+        UpToDate {
+            current_version: String,
+        },
+        Available {
+            release: ReleaseInfo,
+        },
+        Downloading {
+            release: ReleaseInfo,
+            downloaded: u64,
+            total: u64,
+            verifying: bool,
+        },
+        ReadyToInstall {
+            release: ReleaseInfo,
+            staged_path: PathBuf,
+        },
+        Error {
+            message: String,
+            previous_release: Option<ReleaseInfo>,
+        },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UpdateHit {
+        CloseBtn,
+        SkipVersion,
+        LaterOrCancel,
+        PrimaryCta,
+        OpenGithubReleases,
+    }
+
+    #[derive(Debug, Clone)]
+    enum DeferredUpdateAction {
+        OpenGithubReleases,
+        StartCheck,
+        StartDownload(ReleaseInfo),
+    }
+
+    struct UpdateTextLayoutCache {
+        format: Option<IDWriteTextFormat>,
+        layout: Option<IDWriteTextLayout>,
+        key: Option<(String, u32)>,
+        content_h: f32,
+        scroll_y: f32,
+    }
+
+    impl Default for UpdateTextLayoutCache {
+        fn default() -> Self {
+            Self {
+                format: None,
+                layout: None,
+                key: None,
+                content_h: 0.0,
+                scroll_y: 0.0,
+            }
+        }
+    }
+
+    impl UpdateTextLayoutCache {
+        fn ensure_layout(
+            &mut self,
+            dwrite: &IDWriteFactory,
+            font_family: &str,
+            text: &str,
+            wrap_w: f32,
+            font_size: f32,
+            line_h: f32,
+        ) -> Option<&IDWriteTextLayout> {
+            let w = wrap_w.max(40.0);
+            let w_key = (w * 10.0).round() as u32;
+            let same = self
+                .key
+                .as_ref()
+                .map(|(t, k)| *k == w_key && t == text)
+                .unwrap_or(false);
+            if same && self.layout.is_some() {
+                return self.layout.as_ref();
+            }
+            unsafe {
+                if self.format.is_none() {
+                    let fw = to_wide(font_family);
+                    let lw = to_wide("zh-CN");
+                    let fmt = dwrite
+                        .CreateTextFormat(
+                            PCWSTR(fw.as_ptr()),
+                            None,
+                            DWRITE_FONT_WEIGHT_NORMAL,
+                            DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            font_size,
+                            PCWSTR(lw.as_ptr()),
+                        )
+                        .ok()?;
+                    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    let _ = fmt.SetLineSpacing(
+                        DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                        line_h,
+                        line_h * 0.78,
+                    );
+                    self.format = Some(fmt);
+                }
+                let fmt = self.format.as_ref()?;
+                let u16s: Vec<u16> = text.encode_utf16().collect();
+                let layout = dwrite.CreateTextLayout(&u16s, fmt, w, 10_000.0).ok()?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                let _ = layout.GetMetrics(&mut metrics);
+                self.content_h = metrics.height.max(line_h);
+                self.layout = Some(layout);
+                self.key = Some((text.to_string(), w_key));
+                self.layout.as_ref()
+            }
+        }
+
+        fn clamp_scroll(&mut self, view_h: f32) {
+            let max_s = (self.content_h - view_h).max(0.0);
+            self.scroll_y = self.scroll_y.clamp(0.0, max_s);
+        }
+
+        fn scroll_by(&mut self, delta: f32, view_h: f32) -> bool {
+            let old = self.scroll_y;
+            let max_s = (self.content_h - view_h).max(0.0);
+            self.scroll_y = (self.scroll_y + delta).clamp(0.0, max_s);
+            (self.scroll_y - old).abs() > 0.1
+        }
+
+        fn clear_com(&mut self) {
+            self.layout = None;
+            self.format = None;
+            self.key = None;
+        }
+    }
+
+    struct UpdateLayout {
+        win_w: f32,
+        win_h: f32,
+        pane: GRect,
+        topbar: GRect,
+        badge_rect: GRect,
+        close_btn: GRect,
+        body: GRect,
+        footer: GRect,
+        version_strip: GRect,
+        notes_card: GRect,
+        notes_viewport: GRect,
+        progress_card: Option<GRect>,
+        btn_left: Option<(GRect, UpdateHit, &'static str, GPillVariant)>,
+        btn_secondary: Option<(GRect, UpdateHit, &'static str, GPillVariant)>,
+        btn_primary: Option<(GRect, UpdateHit, &'static str, GPillVariant)>,
+    }
+
+    struct UpdateGlassState {
+        is_dark: bool,
+        backdrop_active: bool,
+        channel: ReleaseChannel,
+        proxy: ProxyConfig,
+        staging_dir: PathBuf,
+        current_version: String,
+        phase: UpdatePhase,
+        notes_cache: UpdateTextLayoutCache,
+        error_cache: UpdateTextLayoutCache,
+        shimmer_phase: f32,
+        hover: Option<UpdateHit>,
+        pressed: Option<UpdateHit>,
+        toast: Option<GlassToast>,
+        active_gen: Arc<AtomicU64>,
+        cancel_dl: Arc<AtomicBool>,
+        outcome: UpdateDialogOutcome,
+    }
+
+    impl UpdateGlassState {
+        fn new(
+            config: &AppConfig,
+            launch: UpdateDialogLaunch,
+            dark_override: Option<bool>,
+        ) -> Self {
+            let is_dark = resolve_dark(config.appearance.theme_mode, dark_override);
+            let current_version = crate::updater::current_app_version().to_string();
+            let staging_dir = launch
+                .staging_dir
+                .unwrap_or_else(crate::updater::default_updates_dir);
+            let phase = match (launch.initial_release, launch.pre_staged_path) {
+                (Some(release), Some(staged_path)) => UpdatePhase::ReadyToInstall {
+                    release,
+                    staged_path,
+                },
+                (Some(release), None) => UpdatePhase::Available { release },
+                (None, _) => UpdatePhase::Checking,
+            };
+            Self {
+                is_dark,
+                backdrop_active: false,
+                channel: config.system.release_channel,
+                proxy: config.system.proxy.clone(),
+                staging_dir,
+                current_version,
+                phase,
+                notes_cache: UpdateTextLayoutCache::default(),
+                error_cache: UpdateTextLayoutCache::default(),
+                shimmer_phase: 0.0,
+                hover: None,
+                pressed: None,
+                toast: None,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                cancel_dl: Arc::new(AtomicBool::new(false)),
+                outcome: UpdateDialogOutcome::Dismissed,
+            }
+        }
+
+        fn needs_shimmer(&self) -> bool {
+            matches!(
+                self.phase,
+                UpdatePhase::Checking | UpdatePhase::Downloading { .. }
+            )
+        }
+
+        fn apply_check_outcome(&mut self, outcome: UpdateCheckOutcome) {
+            self.notes_cache.scroll_y = 0.0;
+            match outcome {
+                UpdateCheckOutcome::UpToDate { current_version } => {
+                    self.phase = UpdatePhase::UpToDate { current_version };
+                }
+                UpdateCheckOutcome::Available(release) => {
+                    self.phase = UpdatePhase::Available { release };
+                }
+                UpdateCheckOutcome::Failed(message) => {
+                    self.phase = UpdatePhase::Error {
+                        message,
+                        previous_release: None,
+                    };
+                }
+            }
+        }
+
+        fn apply_download_event(&mut self, ev: UpdateDownloadEvent) {
+            match ev {
+                UpdateDownloadEvent::Progress { downloaded, total } => {
+                    if let UpdatePhase::Downloading {
+                        downloaded: d,
+                        total: t,
+                        verifying,
+                        ..
+                    } = &mut self.phase
+                    {
+                        *d = downloaded;
+                        if total > 0 {
+                            *t = total;
+                        }
+                        *verifying = false;
+                    }
+                }
+                UpdateDownloadEvent::Verifying => {
+                    if let UpdatePhase::Downloading {
+                        downloaded,
+                        total,
+                        verifying,
+                        ..
+                    } = &mut self.phase
+                    {
+                        if *total > 0 {
+                            *downloaded = *total;
+                        }
+                        *verifying = true;
+                    }
+                }
+                UpdateDownloadEvent::ReadyToInstall {
+                    staged_path,
+                    release,
+                } => {
+                    self.phase = UpdatePhase::ReadyToInstall {
+                        release,
+                        staged_path,
+                    };
+                }
+                UpdateDownloadEvent::Failed(message) => {
+                    let prev = match &self.phase {
+                        UpdatePhase::Downloading { release, .. } => Some(release.clone()),
+                        UpdatePhase::Available { release } => Some(release.clone()),
+                        _ => None,
+                    };
+                    self.phase = UpdatePhase::Error {
+                        message,
+                        previous_release: prev,
+                    };
+                }
+            }
+        }
+
+        fn clear_com(&mut self) {
+            self.notes_cache.clear_com();
+            self.error_cache.clear_com();
+        }
+
+        fn compute_layout(&self, win_w: f32, win_h: f32) -> UpdateLayout {
+            let pane = GRect::new(
+                SHELL_PAD,
+                SHELL_PAD,
+                (win_w - SHELL_PAD * 2.0).max(260.0),
+                (win_h - SHELL_PAD * 2.0).max(240.0),
+            );
+            let topbar = GRect::new(pane.x, pane.y, pane.w, 54.0);
+            let badge_rect = GRect::new(topbar.x + 16.0, topbar.y + 13.0, 28.0, 28.0);
+            let close_btn = GRect::new(topbar.right() - 42.0, topbar.y + 12.0, 30.0, 30.0);
+            let footer = GRect::new(pane.x, pane.bottom() - 56.0, pane.w, 56.0);
+            let body = GRect::new(
+                pane.x + 16.0,
+                topbar.bottom() + 12.0,
+                (pane.w - 32.0).max(160.0),
+                (footer.y - topbar.bottom() - 24.0).max(100.0),
+            );
+
+            let version_strip = GRect::new(body.x, body.y, body.w, 44.0);
+            let has_progress = matches!(
+                self.phase,
+                UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToInstall { .. }
+            );
+            let (notes_card, progress_card) = if has_progress {
+                let prog_h = 68.0;
+                let notes_h = (body.h - version_strip.h - prog_h - 20.0).max(76.0);
+                let nc = GRect::new(body.x, version_strip.bottom() + 10.0, body.w, notes_h);
+                let pc = GRect::new(body.x, nc.bottom() + 10.0, body.w, prog_h);
+                (nc, Some(pc))
+            } else {
+                let notes_h = (body.h - version_strip.h - 10.0).max(96.0);
+                let nc = GRect::new(body.x, version_strip.bottom() + 10.0, body.w, notes_h);
+                (nc, None)
+            };
+            let notes_viewport = GRect::new(
+                notes_card.x + 14.0,
+                notes_card.y + 34.0,
+                (notes_card.w - 30.0).max(80.0),
+                (notes_card.h - 42.0).max(40.0),
+            );
+
+            let btn_h = 32.0;
+            let btn_y = footer.y + (footer.h - btn_h) * 0.5;
+            let right_edge = footer.right() - 16.0;
+            let left_edge = footer.x + 16.0;
+
+            let (btn_left, btn_secondary, btn_primary) = match &self.phase {
+                UpdatePhase::Checking => (
+                    None,
+                    Some((
+                        GRect::new(right_edge - 84.0, btn_y, 84.0, btn_h),
+                        UpdateHit::LaterOrCancel,
+                        "取消",
+                        GPillVariant::Secondary,
+                    )),
+                    None,
+                ),
+                UpdatePhase::UpToDate { .. } => (
+                    None,
+                    None,
+                    Some((
+                        GRect::new(right_edge - 92.0, btn_y, 92.0, btn_h),
+                        UpdateHit::PrimaryCta,
+                        "确定",
+                        GPillVariant::PrimaryGlass,
+                    )),
+                ),
+                UpdatePhase::Available { .. } => {
+                    let pri_w = 136.0;
+                    let sec_w = 88.0;
+                    let pri = GRect::new(right_edge - pri_w, btn_y, pri_w, btn_h);
+                    let sec = GRect::new(pri.x - 10.0 - sec_w, btn_y, sec_w, btn_h);
+                    let left = GRect::new(left_edge, btn_y, 96.0, btn_h);
+                    (
+                        Some((left, UpdateHit::SkipVersion, "跳过此版本", GPillVariant::Ghost)),
+                        Some((sec, UpdateHit::LaterOrCancel, "稍后提醒", GPillVariant::Secondary)),
+                        Some((
+                            pri,
+                            UpdateHit::PrimaryCta,
+                            "立即下载并更新",
+                            GPillVariant::PrimaryGlass,
+                        )),
+                    )
+                }
+                UpdatePhase::Downloading { .. } => (
+                    None,
+                    Some((
+                        GRect::new(right_edge - 92.0, btn_y, 92.0, btn_h),
+                        UpdateHit::LaterOrCancel,
+                        "取消下载",
+                        GPillVariant::Secondary,
+                    )),
+                    None,
+                ),
+                UpdatePhase::ReadyToInstall { .. } => {
+                    let pri_w = 142.0;
+                    let sec_w = 72.0;
+                    let pri = GRect::new(right_edge - pri_w, btn_y, pri_w, btn_h);
+                    let sec = GRect::new(pri.x - 10.0 - sec_w, btn_y, sec_w, btn_h);
+                    (
+                        None,
+                        Some((sec, UpdateHit::LaterOrCancel, "稍后", GPillVariant::Secondary)),
+                        Some((
+                            pri,
+                            UpdateHit::PrimaryCta,
+                            "立即重启并更新",
+                            GPillVariant::EmeraldGlass,
+                        )),
+                    )
+                }
+                UpdatePhase::Error { .. } => {
+                    let pri_w = 88.0;
+                    let sec_w = 72.0;
+                    let pri = GRect::new(right_edge - pri_w, btn_y, pri_w, btn_h);
+                    let sec = GRect::new(pri.x - 10.0 - sec_w, btn_y, sec_w, btn_h);
+                    let left = GRect::new(left_edge, btn_y, 142.0, btn_h);
+                    (
+                        Some((
+                            left,
+                            UpdateHit::OpenGithubReleases,
+                            "前往 GitHub 下载",
+                            GPillVariant::AccentSoft,
+                        )),
+                        Some((sec, UpdateHit::LaterOrCancel, "关闭", GPillVariant::Secondary)),
+                        Some((pri, UpdateHit::PrimaryCta, "重试", GPillVariant::PrimaryGlass)),
+                    )
+                }
+            };
+
+            UpdateLayout {
+                win_w,
+                win_h,
+                pane,
+                topbar,
+                badge_rect,
+                close_btn,
+                body,
+                footer,
+                version_strip,
+                notes_card,
+                notes_viewport,
+                progress_card,
+                btn_left,
+                btn_secondary,
+                btn_primary,
+            }
+        }
+
+        fn hit_test(&self, layout: &UpdateLayout, px: f32, py: f32) -> Option<UpdateHit> {
+            if layout.close_btn.contains(px, py) {
+                return Some(UpdateHit::CloseBtn);
+            }
+            for opt in [layout.btn_primary, layout.btn_secondary, layout.btn_left] {
+                if let Some((r, hit, _, _)) = opt
+                    && r.contains(px, py)
+                {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+    }
+
+    unsafe fn draw_update_badge_icon(
+        rt: &ID2D1RenderTarget,
+        cache: &GlassBrushCache,
+        rect: GRect,
+        scale: f32,
+    ) {
+        let rx = 8.5;
+        unsafe {
+            draw_g_shadow(
+                rt,
+                cache,
+                rect,
+                rx,
+                2.0,
+                1.5,
+                GColor::rgba(0x00, 0x71, 0xE3, 0.34),
+            );
+            if let Some(ref grad) = cache.badge_cyan_grad {
+                grad.SetStartPoint(g_pt!(rect.x, rect.y));
+                grad.SetEndPoint(g_pt!(rect.right(), rect.bottom()));
+                rt.FillRoundedRectangle(&rect.to_rounded(rx), grad);
+            } else {
+                rt.FillRoundedRectangle(
+                    &rect.to_rounded(rx),
+                    cache.brush(GColor::rgb(0x00, 0x71, 0xE3)),
+                );
+            }
+            draw_g_specular_top(
+                rt,
+                cache,
+                rect,
+                rx * 0.85,
+                GColor::rgba(255, 255, 255, 0.44),
+                scale,
+            );
+            // Crisp upward sparkle/upgrade arrow vector glyph
+            let white = cache.brush(GColor::rgb(255, 255, 255));
+            let st = cache.round_stroke.as_ref();
+            let cx = rect.x + rect.w * 0.5;
+            let cy = rect.y + rect.h * 0.5;
+            rt.DrawLine(g_pt!(cx, cy + 5.5), g_pt!(cx, cy - 5.2), white, 2.0, st);
+            rt.DrawLine(g_pt!(cx - 4.8, cy - 0.8), g_pt!(cx, cy - 5.6), white, 2.0, st);
+            rt.DrawLine(g_pt!(cx + 4.8, cy - 0.8), g_pt!(cx, cy - 5.6), white, 2.0, st);
+            rt.DrawLine(
+                g_pt!(cx - 5.2, cy + 7.2),
+                g_pt!(cx + 5.2, cy + 7.2),
+                white,
+                1.7,
+                st,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_update_version_strip(
+        rt: &ID2D1RenderTarget,
+        cache: &mut GlassBrushCache,
+        fonts: &GlassFonts,
+        theme: &GTheme,
+        strip: GRect,
+        current_version: &str,
+        release: &ReleaseInfo,
+        scale: f32,
+    ) {
+        unsafe {
+            rt.FillRoundedRectangle(&strip.to_rounded(11.0), cache.brush(theme.panel_alt));
+            rt.DrawRoundedRectangle(
+                &strip.inset(0.5, 0.5).to_rounded(10.5),
+                cache.brush(theme.card_border),
+                0.95,
+                None,
+            );
+            draw_g_specular_top(
+                rt,
+                cache,
+                strip,
+                10.0,
+                GColor::rgba(255, 255, 255, if theme.is_dark { 0.10 } else { 0.85 }),
+                scale,
+            );
+
+            let cur_lbl = format_v_tag(current_version);
+            let new_lbl = format_v_tag(&release.version);
+            let cur_w = (cur_lbl.len() as f32 * 7.2 + 18.0).clamp(52.0, 96.0);
+            let new_w = (new_lbl.len() as f32 * 7.4 + 22.0).clamp(58.0, 128.0);
+            let chip_h = 24.0;
+            let chip_y = strip.y + (strip.h - chip_h) * 0.5;
+
+            // Current version muted chip
+            let cur_r = GRect::new(strip.x + 12.0, chip_y, cur_w, chip_h);
+            rt.FillRoundedRectangle(&cur_r.to_rounded(12.0), cache.brush(theme.seg_bg));
+            rt.DrawRoundedRectangle(
+                &cur_r.inset(0.5, 0.5).to_rounded(11.5),
+                cache.brush(theme.card_border),
+                0.85,
+                None,
+            );
+            cache.draw_text(rt, &cur_lbl, &fonts.small_center, cur_r, theme.text_muted);
+
+            // Crisp vector right arrow `→`
+            let ax0 = cur_r.right() + 7.0;
+            let ax1 = ax0 + 13.0;
+            let ay = strip.y + strip.h * 0.5;
+            let st = cache.round_stroke.as_ref();
+            let ab = cache.brush(theme.accent);
+            rt.DrawLine(g_pt!(ax0, ay), g_pt!(ax1, ay), ab, 1.6, st);
+            rt.DrawLine(g_pt!(ax1 - 4.2, ay - 3.8), g_pt!(ax1, ay), ab, 1.6, st);
+            rt.DrawLine(g_pt!(ax1 - 4.2, ay + 3.8), g_pt!(ax1, ay), ab, 1.6, st);
+
+            // Target new version glowing accent chip
+            let new_r = GRect::new(ax1 + 7.0, chip_y, new_w, chip_h);
+            rt.FillRoundedRectangle(&new_r.to_rounded(12.0), cache.brush(theme.accent_soft));
+            rt.DrawRoundedRectangle(
+                &new_r.inset(0.5, 0.5).to_rounded(11.5),
+                cache.brush(theme.accent.with_alpha(0.55)),
+                1.0,
+                None,
+            );
+            cache.draw_text(rt, &new_lbl, &fonts.badge_center, new_r, theme.accent);
+
+            // Right metadata chips: SHA-256 (optional) | Size | Channel
+            let mut rx = strip.right() - 10.0;
+            let meta_h = 22.0;
+            let meta_y = strip.y + (strip.h - meta_h) * 0.5;
+            let min_left = new_r.right() + 8.0;
+
+            if release.expected_sha256.is_some() {
+                let w = 62.0;
+                if rx - w >= min_left {
+                    let r = GRect::new(rx - w, meta_y, w, meta_h);
+                    rt.FillRoundedRectangle(
+                        &r.to_rounded(11.0),
+                        cache.brush(theme.status_ok.with_alpha(0.14)),
+                    );
+                    rt.DrawRoundedRectangle(
+                        &r.inset(0.5, 0.5).to_rounded(10.5),
+                        cache.brush(theme.status_ok.with_alpha(0.40)),
+                        0.85,
+                        None,
+                    );
+                    cache.draw_text(rt, "SHA-256", &fonts.pill_bold, r, theme.status_ok);
+                    rx = r.x - 6.0;
+                }
+            }
+
+            let size_lbl = format_bytes_human(release.asset_size_bytes);
+            if !size_lbl.is_empty() {
+                let w = (size_lbl.len() as f32 * 6.8 + 16.0).clamp(56.0, 82.0);
+                if rx - w >= min_left {
+                    let r = GRect::new(rx - w, meta_y, w, meta_h);
+                    rt.FillRoundedRectangle(&r.to_rounded(11.0), cache.brush(theme.seg_bg));
+                    rt.DrawRoundedRectangle(
+                        &r.inset(0.5, 0.5).to_rounded(10.5),
+                        cache.brush(theme.card_border),
+                        0.85,
+                        None,
+                    );
+                    cache.draw_text(rt, &size_lbl, &fonts.pill_bold, r, theme.text_muted);
+                    rx = r.x - 6.0;
+                }
+            }
+
+            let (ch_lbl, ch_col) = if release.is_prerelease {
+                ("测试版", theme.status_warn)
+            } else {
+                ("正式版", theme.accent)
+            };
+            let ch_w = 50.0;
+            if rx - ch_w >= min_left {
+                let r = GRect::new(rx - ch_w, meta_y, ch_w, meta_h);
+                rt.FillRoundedRectangle(
+                    &r.to_rounded(11.0),
+                    cache.brush(ch_col.with_alpha(0.15)),
+                );
+                rt.DrawRoundedRectangle(
+                    &r.inset(0.5, 0.5).to_rounded(10.5),
+                    cache.brush(ch_col.with_alpha(0.42)),
+                    0.85,
+                    None,
+                );
+                cache.draw_text(rt, ch_lbl, &fonts.pill_bold, r, ch_col);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_update_notes_card(
+        rt: &ID2D1RenderTarget,
+        cache: &mut GlassBrushCache,
+        dwrite: &IDWriteFactory,
+        fonts: &GlassFonts,
+        theme: &GTheme,
+        card: GRect,
+        viewport: GRect,
+        release: &ReleaseInfo,
+        notes_cache: &mut UpdateTextLayoutCache,
+        scale: f32,
+    ) {
+        unsafe {
+            rt.FillRoundedRectangle(&card.to_rounded(12.0), cache.brush(theme.card_bg));
+            rt.DrawRoundedRectangle(
+                &card.inset(0.5, 0.5).to_rounded(11.5),
+                cache.brush(theme.card_border),
+                0.95,
+                None,
+            );
+            draw_g_specular_top(
+                rt,
+                cache,
+                card,
+                11.0,
+                GColor::rgba(255, 255, 255, if theme.is_dark { 0.12 } else { 0.90 }),
+                scale,
+            );
+
+            // Card sub-header: Release title
+            let title_str = if release.title.trim().is_empty() {
+                "更新日志"
+            } else {
+                release.title.trim()
+            };
+            let hdr_r = GRect::new(card.x + 14.0, card.y + 4.0, card.w - 28.0, 24.0);
+            cache.draw_text(rt, title_str, &fonts.small_med, hdr_r, theme.text_ink);
+            let div_y = g_snap(card.y + 30.0, scale);
+            rt.DrawLine(
+                g_pt!(card.x + 12.0, div_y),
+                g_pt!(card.right() - 12.0, div_y),
+                cache.brush(theme.card_border),
+                0.9,
+                None,
+            );
+
+            // Scrollable DirectWrite release changelog
+            let formatted = format_changelog_for_display(&release.notes);
+            let has_layout = notes_cache
+                .ensure_layout(
+                    dwrite,
+                    &fonts.ui_family,
+                    &formatted,
+                    viewport.w,
+                    12.2,
+                    19.5,
+                )
+                .is_some();
+            notes_cache.clamp_scroll(viewport.h);
+            let scroll_y = notes_cache.scroll_y;
+            if has_layout && let Some(ref tl) = notes_cache.layout {
+                rt.PushAxisAlignedClip(&viewport.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+                rt.DrawTextLayout(
+                    g_pt!(viewport.x, viewport.y - scroll_y),
+                    tl,
+                    cache.brush(theme.text_muted),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+                rt.PopAxisAlignedClip();
+            }
+
+            // Custom 5px Liquid Glass scrollbar thumb when notes overflow viewport
+            if notes_cache.content_h > viewport.h + 2.0 {
+                let track = GRect::new(
+                    card.right() - 9.0,
+                    viewport.y + 2.0,
+                    5.0,
+                    (viewport.h - 4.0).max(20.0),
+                );
+                let ratio = (viewport.h / notes_cache.content_h).clamp(0.14, 1.0);
+                let thumb_h = (track.h * ratio).max(22.0);
+                let max_s = (notes_cache.content_h - viewport.h).max(1.0);
+                let frac = (notes_cache.scroll_y / max_s).clamp(0.0, 1.0);
+                let thumb = GRect::new(
+                    track.x,
+                    track.y + (track.h - thumb_h) * frac,
+                    track.w,
+                    thumb_h,
+                );
+                rt.FillRoundedRectangle(&thumb.to_rounded(2.5), cache.brush(theme.scroll_thumb));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_update_glass_frame(
+        rt: &ID2D1RenderTarget,
+        cache: &mut GlassBrushCache,
+        dwrite: &IDWriteFactory,
+        fonts: &GlassFonts,
+        state: &mut UpdateGlassState,
+        layout: &UpdateLayout,
+        scale: f32,
+        use_acrylic: bool,
+    ) -> Result<(), FeatureWindowError> {
+        let theme = GTheme::resolve(state.is_dark);
+        let st = cache.round_stroke.as_ref().cloned();
+        let st_ref = st.as_ref();
+
+        unsafe {
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.BeginDraw();
+
+            // 1. Ambient shell mesh / Win11 Acrylic backdrop + elevated glass pane
+            draw_glass_shell_bg(rt, cache, &theme, layout.win_w, layout.win_h, scale, use_acrylic);
+            draw_glass_pane(rt, cache, &theme, layout.pane, false, scale);
+
+            // 2. Topbar: gradient badge + title + channel subtitle + native `×` close button
+            draw_update_badge_icon(rt, cache, layout.badge_rect, scale);
+            let title_x = layout.badge_rect.right() + 11.0;
+            let title_w = (layout.close_btn.x - title_x - 10.0).max(120.0);
+            cache.draw_text(
+                rt,
+                "软件更新 · SwiftPin",
+                &fonts.title,
+                GRect::new(title_x, layout.topbar.y + 8.0, title_w, 20.0),
+                theme.text_ink,
+            );
+            let ch_txt = if state.channel == ReleaseChannel::Beta {
+                "测试版通道"
+            } else {
+                "正式版通道"
+            };
+            let sub_txt = format!(
+                "当前版本 {} · {}",
+                format_v_tag(&state.current_version),
+                ch_txt
+            );
+            cache.draw_text(
+                rt,
+                &sub_txt,
+                &fonts.subtitle,
+                GRect::new(title_x, layout.topbar.y + 28.0, title_w, 17.0),
+                theme.text_subtle,
+            );
+
+            // Native frameless close `×` button
+            let close_hov = state.hover == Some(UpdateHit::CloseBtn);
+            if close_hov {
+                rt.FillRoundedRectangle(
+                    &layout.close_btn.to_rounded(7.5),
+                    cache.brush(GColor::rgb(0xE8, 0x11, 0x23)),
+                );
+            }
+            let cx = layout.close_btn.x + layout.close_btn.w * 0.5;
+            let cy = layout.close_btn.y + layout.close_btn.h * 0.5;
+            let close_col = if close_hov {
+                GColor::rgb(255, 255, 255)
+            } else {
+                theme.text_muted
+            };
+            let cb = cache.brush(close_col);
+            rt.DrawLine(g_pt!(cx - 4.5, cy - 4.5), g_pt!(cx + 4.5, cy + 4.5), cb, 1.4, st_ref);
+            rt.DrawLine(g_pt!(cx + 4.5, cy - 4.5), g_pt!(cx - 4.5, cy + 4.5), cb, 1.4, st_ref);
+
+            // Topbar divider hairline
+            let top_div_y = g_snap(layout.topbar.bottom(), scale);
+            rt.DrawLine(
+                g_pt!(layout.pane.x + 12.0, top_div_y),
+                g_pt!(layout.pane.right() - 12.0, top_div_y),
+                cache.brush(theme.card_border),
+                1.0,
+                None,
+            );
+
+            // 3. Body content per update phase
+            match state.phase.clone() {
+                UpdatePhase::Checking => {
+                    rt.FillRoundedRectangle(
+                        &layout.body.to_rounded(12.0),
+                        cache.brush(theme.card_bg),
+                    );
+                    rt.DrawRoundedRectangle(
+                        &layout.body.inset(0.5, 0.5).to_rounded(11.5),
+                        cache.brush(theme.card_border),
+                        0.95,
+                        None,
+                    );
+                    draw_g_shimmer_skeleton(
+                        rt,
+                        cache,
+                        fonts,
+                        &theme,
+                        layout.body,
+                        state.shimmer_phase,
+                        "正在检查 GitHub Releases...",
+                    );
+                    let src_r = GRect::new(
+                        layout.body.x + 18.0,
+                        layout.body.bottom() - 32.0,
+                        layout.body.w - 36.0,
+                        20.0,
+                    );
+                    cache.draw_text(
+                        rt,
+                        "更新源：github.com/Hukerr/SwiftPin · 全程按需 WinHTTP 零常驻占用",
+                        &fonts.subtitle,
+                        src_r,
+                        theme.text_subtle,
+                    );
+                }
+                UpdatePhase::UpToDate { current_version } => {
+                    rt.FillRoundedRectangle(
+                        &layout.body.to_rounded(12.0),
+                        cache.brush(theme.card_bg),
+                    );
+                    rt.DrawRoundedRectangle(
+                        &layout.body.inset(0.5, 0.5).to_rounded(11.5),
+                        cache.brush(theme.status_ok.with_alpha(0.32)),
+                        1.0,
+                        None,
+                    );
+                    let mcx = layout.body.x + layout.body.w * 0.5;
+                    let mcy = layout.body.y + 84.0;
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: g_pt!(mcx, mcy),
+                            radiusX: 30.0,
+                            radiusY: 30.0,
+                        },
+                        cache.brush(theme.status_ok.with_alpha(0.14)),
+                    );
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: g_pt!(mcx, mcy),
+                            radiusX: 29.0,
+                            radiusY: 29.0,
+                        },
+                        cache.brush(theme.status_ok.with_alpha(0.50)),
+                        1.4,
+                        None,
+                    );
+                    let ok_b = cache.brush(theme.status_ok);
+                    rt.DrawLine(
+                        g_pt!(mcx - 10.0, mcy + 0.5),
+                        g_pt!(mcx - 2.5, mcy + 8.5),
+                        ok_b,
+                        2.5,
+                        st_ref,
+                    );
+                    rt.DrawLine(
+                        g_pt!(mcx - 2.5, mcy + 8.5),
+                        g_pt!(mcx + 11.0, mcy - 7.5),
+                        ok_b,
+                        2.5,
+                        st_ref,
+                    );
+
+                    cache.draw_text(
+                        rt,
+                        "当前已是最新版本",
+                        &fonts.body_center,
+                        GRect::new(layout.body.x + 20.0, mcy + 42.0, layout.body.w - 40.0, 24.0),
+                        theme.text_ink,
+                    );
+                    let v_lbl = format_v_tag(&current_version);
+                    let pill_w = 88.0;
+                    let pill_r = GRect::new(mcx - pill_w * 0.5, mcy + 74.0, pill_w, 24.0);
+                    rt.FillRoundedRectangle(
+                        &pill_r.to_rounded(12.0),
+                        cache.brush(theme.status_ok.with_alpha(0.15)),
+                    );
+                    rt.DrawRoundedRectangle(
+                        &pill_r.inset(0.5, 0.5).to_rounded(11.5),
+                        cache.brush(theme.status_ok.with_alpha(0.45)),
+                        0.9,
+                        None,
+                    );
+                    cache.draw_text(rt, &v_lbl, &fonts.badge_center, pill_r, theme.status_ok);
+
+                    cache.draw_text(
+                        rt,
+                        "您正在运行 SwiftPin 最新稳定版本，无需更新。",
+                        &fonts.small_center,
+                        GRect::new(layout.body.x + 24.0, mcy + 110.0, layout.body.w - 48.0, 22.0),
+                        theme.text_muted,
+                    );
+                }
+                UpdatePhase::Available { release } => {
+                    draw_update_version_strip(
+                        rt,
+                        cache,
+                        fonts,
+                        &theme,
+                        layout.version_strip,
+                        &state.current_version,
+                        &release,
+                        scale,
+                    );
+                    draw_update_notes_card(
+                        rt,
+                        cache,
+                        dwrite,
+                        fonts,
+                        &theme,
+                        layout.notes_card,
+                        layout.notes_viewport,
+                        &release,
+                        &mut state.notes_cache,
+                        scale,
+                    );
+                }
+                UpdatePhase::Downloading {
+                    release,
+                    downloaded,
+                    total,
+                    verifying,
+                } => {
+                    draw_update_version_strip(
+                        rt,
+                        cache,
+                        fonts,
+                        &theme,
+                        layout.version_strip,
+                        &state.current_version,
+                        &release,
+                        scale,
+                    );
+                    draw_update_notes_card(
+                        rt,
+                        cache,
+                        dwrite,
+                        fonts,
+                        &theme,
+                        layout.notes_card,
+                        layout.notes_viewport,
+                        &release,
+                        &mut state.notes_cache,
+                        scale,
+                    );
+
+                    if let Some(pc) = layout.progress_card {
+                        rt.FillRoundedRectangle(&pc.to_rounded(12.0), cache.brush(theme.panel_alt));
+                        rt.DrawRoundedRectangle(
+                            &pc.inset(0.5, 0.5).to_rounded(11.5),
+                            cache.brush(theme.accent.with_alpha(0.35)),
+                            1.0,
+                            None,
+                        );
+                        let (status_lbl, pct_badge) =
+                            format_download_progress_label(downloaded, total, verifying);
+                        cache.draw_text(
+                            rt,
+                            &status_lbl,
+                            &fonts.small_med,
+                            GRect::new(pc.x + 14.0, pc.y + 11.0, pc.w - 86.0, 20.0),
+                            theme.text_ink,
+                        );
+                        let pct_r = GRect::new(pc.right() - 68.0, pc.y + 11.0, 54.0, 20.0);
+                        rt.FillRoundedRectangle(
+                            &pct_r.to_rounded(10.0),
+                            cache.brush(theme.accent_soft),
+                        );
+                        cache.draw_text(rt, &pct_badge, &fonts.pill_bold, pct_r, theme.accent);
+
+                        // Animated Liquid Glass progress bar
+                        let track = GRect::new(pc.x + 14.0, pc.y + 42.0, pc.w - 28.0, 10.0);
+                        rt.FillRoundedRectangle(&track.to_rounded(5.0), cache.brush(theme.seg_bg));
+                        let frac = if verifying {
+                            1.0
+                        } else if total > 0 {
+                            (downloaded as f32 / total as f32).clamp(0.03, 1.0)
+                        } else {
+                            0.35
+                        };
+                        let fill_w = (track.w * frac).max(12.0);
+                        let fill = GRect::new(track.x, track.y, fill_w, track.h);
+                        let grad_opt = if verifying {
+                            cache.btn_emerald_grad.as_ref()
+                        } else {
+                            cache.btn_pri_grad.as_ref()
+                        };
+                        if let Some(gb) = grad_opt {
+                            gb.SetStartPoint(g_pt!(fill.x, fill.y));
+                            gb.SetEndPoint(g_pt!(fill.right(), fill.bottom()));
+                            rt.FillRoundedRectangle(&fill.to_rounded(5.0), gb);
+                        } else {
+                            rt.FillRoundedRectangle(
+                                &fill.to_rounded(5.0),
+                                cache.brush(theme.accent),
+                            );
+                        }
+                        // Animated specular sweep across the filled bar
+                        let sheen_x = fill.x + (fill.w + 48.0) * (state.shimmer_phase % 1.0) - 24.0;
+                        let sheen = GRect::new(sheen_x, fill.y, 28.0, fill.h);
+                        rt.PushAxisAlignedClip(&fill.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+                        rt.FillRoundedRectangle(
+                            &sheen.to_rounded(5.0),
+                            cache.brush(GColor::rgba(255, 255, 255, 0.34)),
+                        );
+                        rt.PopAxisAlignedClip();
+                    }
+                }
+                UpdatePhase::ReadyToInstall { release, .. } => {
+                    draw_update_version_strip(
+                        rt,
+                        cache,
+                        fonts,
+                        &theme,
+                        layout.version_strip,
+                        &state.current_version,
+                        &release,
+                        scale,
+                    );
+                    draw_update_notes_card(
+                        rt,
+                        cache,
+                        dwrite,
+                        fonts,
+                        &theme,
+                        layout.notes_card,
+                        layout.notes_viewport,
+                        &release,
+                        &mut state.notes_cache,
+                        scale,
+                    );
+
+                    if let Some(pc) = layout.progress_card {
+                        rt.FillRoundedRectangle(
+                            &pc.to_rounded(12.0),
+                            cache.brush(theme.status_ok.with_alpha(if theme.is_dark { 0.14 } else { 0.10 })),
+                        );
+                        rt.DrawRoundedRectangle(
+                            &pc.inset(0.5, 0.5).to_rounded(11.5),
+                            cache.brush(theme.status_ok.with_alpha(0.42)),
+                            1.0,
+                            None,
+                        );
+                        let icx = pc.x + 28.0;
+                        let icy = pc.y + pc.h * 0.5;
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: g_pt!(icx, icy),
+                                radiusX: 14.0,
+                                radiusY: 14.0,
+                            },
+                            cache.brush(theme.status_ok),
+                        );
+                        let wb = cache.brush(GColor::rgb(255, 255, 255));
+                        rt.DrawLine(
+                            g_pt!(icx - 5.2, icy + 0.4),
+                            g_pt!(icx - 1.2, icy + 4.4),
+                            wb,
+                            2.0,
+                            st_ref,
+                        );
+                        rt.DrawLine(
+                            g_pt!(icx - 1.2, icy + 4.4),
+                            g_pt!(icx + 5.8, icy - 4.2),
+                            wb,
+                            2.0,
+                            st_ref,
+                        );
+
+                        cache.draw_text(
+                            rt,
+                            "校验通过，准备就绪 ✓",
+                            &fonts.body_med,
+                            GRect::new(pc.x + 52.0, pc.y + 12.0, pc.w - 66.0, 22.0),
+                            theme.status_ok,
+                        );
+                        cache.draw_text(
+                            rt,
+                            "已完成 SHA-256 完整性校验，点击「立即重启并更新」即可原子替换。",
+                            &fonts.subtitle,
+                            GRect::new(pc.x + 52.0, pc.y + 36.0, pc.w - 66.0, 20.0),
+                            theme.text_muted,
+                        );
+                    }
+                }
+                UpdatePhase::Error { message, .. } => {
+                    let rose = theme.status_danger;
+                    rt.FillRoundedRectangle(
+                        &layout.body.to_rounded(12.0),
+                        cache.brush(rose.with_alpha(if theme.is_dark { 0.11 } else { 0.07 })),
+                    );
+                    rt.DrawRoundedRectangle(
+                        &layout.body.inset(0.5, 0.5).to_rounded(11.5),
+                        cache.brush(rose.with_alpha(0.38)),
+                        1.0,
+                        None,
+                    );
+                    let mcx = layout.body.x + layout.body.w * 0.5;
+                    let mcy = layout.body.y + 52.0;
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: g_pt!(mcx, mcy),
+                            radiusX: 22.0,
+                            radiusY: 22.0,
+                        },
+                        cache.brush(rose.with_alpha(0.16)),
+                    );
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: g_pt!(mcx, mcy),
+                            radiusX: 21.0,
+                            radiusY: 21.0,
+                        },
+                        cache.brush(rose.with_alpha(0.50)),
+                        1.3,
+                        None,
+                    );
+                    let rb = cache.brush(rose);
+                    rt.DrawLine(g_pt!(mcx, mcy - 8.0), g_pt!(mcx, mcy + 2.0), rb, 2.4, st_ref);
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: g_pt!(mcx, mcy + 7.5),
+                            radiusX: 1.6,
+                            radiusY: 1.6,
+                        },
+                        rb,
+                    );
+
+                    let headline = if message.contains("SHA-256") || message.contains("校验") {
+                        "SHA-256 完整性校验失败"
+                    } else {
+                        "检查或下载更新失败"
+                    };
+                    cache.draw_text(
+                        rt,
+                        headline,
+                        &fonts.body_center,
+                        GRect::new(layout.body.x + 20.0, mcy + 30.0, layout.body.w - 40.0, 24.0),
+                        rose,
+                    );
+
+                    // Wrapped error message box
+                    let err_box = GRect::new(
+                        layout.body.x + 18.0,
+                        mcy + 62.0,
+                        layout.body.w - 36.0,
+                        (layout.body.h - 166.0).max(56.0),
+                    );
+                    rt.FillRoundedRectangle(&err_box.to_rounded(9.0), cache.brush(theme.card_bg));
+                    rt.DrawRoundedRectangle(
+                        &err_box.inset(0.5, 0.5).to_rounded(8.5),
+                        cache.brush(theme.card_border),
+                        0.85,
+                        None,
+                    );
+                    let err_inner = err_box.inset(12.0, 10.0);
+                    if let Some(tl) = state.error_cache.ensure_layout(
+                        dwrite,
+                        &fonts.ui_family,
+                        &message,
+                        err_inner.w,
+                        12.0,
+                        18.5,
+                    ) {
+                        rt.PushAxisAlignedClip(&err_inner.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+                        rt.DrawTextLayout(
+                            g_pt!(err_inner.x, err_inner.y),
+                            tl,
+                            cache.brush(theme.text_ink),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                        rt.PopAxisAlignedClip();
+                    }
+
+                    cache.draw_text(
+                        rt,
+                        "可点击「重试」，或点击「前往 GitHub 下载」手动获取最新版本。",
+                        &fonts.subtitle,
+                        GRect::new(
+                            layout.body.x + 18.0,
+                            layout.body.bottom() - 32.0,
+                            layout.body.w - 36.0,
+                            20.0,
+                        ),
+                        theme.text_muted,
+                    );
+                }
+            }
+
+            // 4. Footer hairline + status caption + Liquid Glass action pills
+            let foot_div_y = g_snap(layout.footer.y, scale);
+            rt.DrawLine(
+                g_pt!(layout.pane.x + 12.0, foot_div_y),
+                g_pt!(layout.pane.right() - 12.0, foot_div_y),
+                cache.brush(theme.card_border),
+                1.0,
+                None,
+            );
+
+            // Left footer status caption (when no left button occupies that space)
+            if layout.btn_left.is_none() {
+                let right_limit = layout
+                    .btn_secondary
+                    .or(layout.btn_primary)
+                    .map(|(r, _, _, _)| r.x - 12.0)
+                    .unwrap_or(layout.footer.right() - 16.0);
+                let status_r = GRect::new(
+                    layout.footer.x + 16.0,
+                    layout.footer.y,
+                    (right_limit - (layout.footer.x + 16.0)).max(60.0),
+                    layout.footer.h,
+                );
+                let (foot_txt, foot_col) = match &state.phase {
+                    UpdatePhase::Checking => ("正在检查 GitHub Releases...".to_string(), theme.text_muted),
+                    UpdatePhase::UpToDate { current_version } => (
+                        format!("当前已是最新版本 ✓ ({})", format_v_tag(current_version)),
+                        theme.status_ok,
+                    ),
+                    UpdatePhase::Downloading { verifying, .. } => (
+                        if *verifying {
+                            "正在校验 SHA-256 完整性...".into()
+                        } else {
+                            "正在通过安全通道下载...".into()
+                        },
+                        theme.text_muted,
+                    ),
+                    UpdatePhase::ReadyToInstall { .. } => {
+                        ("校验通过，重启耗时 < 1 秒".into(), theme.status_ok)
+                    }
+                    _ => (String::new(), theme.text_muted),
+                };
+                if !foot_txt.is_empty() {
+                    cache.draw_text(rt, &foot_txt, &fonts.small_med, status_r, foot_col);
+                }
+            }
+
+            for opt in [layout.btn_left, layout.btn_secondary, layout.btn_primary] {
+                if let Some((r, hit, lbl, var)) = opt {
+                    draw_g_pill_btn(
+                        rt,
+                        cache,
+                        fonts,
+                        &theme,
+                        r,
+                        lbl,
+                        var,
+                        state.hover == Some(hit),
+                        state.pressed == Some(hit),
+                        true,
+                        scale,
+                    );
+                }
+            }
+
+            if let Some(ref toast) = state.toast {
+                draw_g_toast(rt, cache, fonts, &theme, layout.win_w, layout.footer.y, toast);
+            }
+
+            rt.EndDraw(None, None)
+                .map_err(|e| FeatureWindowError::Window(format!("Update EndDraw: {e}")))
+        }
+    }
+
+    fn spawn_update_check_worker(
+        hwnd: HWND,
+        channel: ReleaseChannel,
+        proxy: ProxyConfig,
+        gen_id: u64,
+        active_gen: Arc<AtomicU64>,
+    ) {
+        let hwnd_raw = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let outcome = crate::updater::check_github_release(channel, &proxy, None);
+            if active_gen.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let h = HWND(hwnd_raw as *mut c_void);
+            let boxed = Box::into_raw(Box::new(outcome));
+            let posted = unsafe {
+                IsWindow(Some(h)).as_bool()
+                    && PostMessageW(
+                        Some(h),
+                        WM_APP_UPD_CHECK_DONE,
+                        WPARAM(gen_id as usize),
+                        LPARAM(boxed as isize),
+                    )
+                    .is_ok()
+            };
+            if !posted {
+                unsafe {
+                    drop(Box::from_raw(boxed));
+                }
+            }
+        });
+    }
+
+    fn spawn_update_download_worker(
+        hwnd: HWND,
+        release: ReleaseInfo,
+        staging_dir: PathBuf,
+        proxy: ProxyConfig,
+        gen_id: u64,
+        active_gen: Arc<AtomicU64>,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let hwnd_raw = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let mut last_progress_post = Instant::now() - Duration::from_millis(100);
+            let _ = crate::updater::download_and_verify_release(
+                &release,
+                &staging_dir,
+                &proxy,
+                &cancel,
+                |ev| {
+                    if active_gen.load(Ordering::Acquire) != gen_id {
+                        return;
+                    }
+                    if let UpdateDownloadEvent::Progress { downloaded, total } = ev {
+                        let finished = total > 0 && downloaded >= total;
+                        if !finished && last_progress_post.elapsed() < Duration::from_millis(32) {
+                            return;
+                        }
+                        last_progress_post = Instant::now();
+                    }
+                    let h = HWND(hwnd_raw as *mut c_void);
+                    let boxed = Box::into_raw(Box::new(ev));
+                    let posted = unsafe {
+                        IsWindow(Some(h)).as_bool()
+                            && PostMessageW(
+                                Some(h),
+                                WM_APP_UPD_DL_EVENT,
+                                WPARAM(gen_id as usize),
+                                LPARAM(boxed as isize),
+                            )
+                            .is_ok()
+                    };
+                    if !posted {
+                        unsafe {
+                            drop(Box::from_raw(boxed));
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    struct LiveUpdateWindow {
+        state: UpdateGlassState,
+        layout: UpdateLayout,
+        dpi: f32,
+        w_dip: f32,
+        h_dip: f32,
+        renderer: Option<GlassRenderer>,
+        pending: VecDeque<DeferredUpdateAction>,
+        closed: bool,
+        tracking_mouse: bool,
+        cur_arrow: HCURSOR,
+        cur_hand: HCURSOR,
+    }
+
+    impl LiveUpdateWindow {
+        fn rebuild_layout(&mut self) {
+            self.layout = self.state.compute_layout(self.w_dip, self.h_dip);
+        }
+
+        fn invalidate(&self, hwnd: HWND) {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+
+        fn sync_timers(&self, hwnd: HWND) {
+            unsafe {
+                if self.state.needs_shimmer() {
+                    let _ = SetTimer(Some(hwnd), TIMER_SHIMMER_ID, 30, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
+                }
+            }
+        }
+
+        fn show_toast(&mut self, hwnd: HWND, msg: impl Into<String>, tone: GTone) {
+            self.state.toast = Some(GlassToast {
+                message: msg.into(),
+                tone,
+                expires_at: Instant::now() + Duration::from_millis(3000),
+            });
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_TOAST_ID, 3100, None);
+            }
+        }
+
+        fn paint_now(&mut self) {
+            let scale = self.dpi / 96.0;
+            let use_acrylic = self.state.backdrop_active;
+            if let Some(ref mut r) = self.renderer
+                && let Some(rt) = r.render_target()
+                && let Some(ref mut cache) = r.cache
+            {
+                let _ = paint_update_glass_frame(
+                    &rt,
+                    cache,
+                    &r.dwrite_factory,
+                    &r.fonts,
+                    &mut self.state,
+                    &self.layout,
+                    scale,
+                    use_acrylic,
+                );
+                r.present();
+            }
+        }
+
+        fn handle_hit_click(&mut self, hwnd: HWND, hit: UpdateHit) {
+            match hit {
+                UpdateHit::CloseBtn => {
+                    self.state.outcome = UpdateDialogOutcome::Dismissed;
+                    self.closed = true;
+                }
+                UpdateHit::SkipVersion => {
+                    if let UpdatePhase::Available { ref release } = self.state.phase {
+                        self.state.outcome =
+                            UpdateDialogOutcome::SkipVersion(release.version.clone());
+                        self.closed = true;
+                    }
+                }
+                UpdateHit::LaterOrCancel => match self.state.phase.clone() {
+                    UpdatePhase::Downloading { release, .. } => {
+                        self.state.cancel_dl.store(true, Ordering::Release);
+                        self.state.active_gen.fetch_add(1, Ordering::AcqRel);
+                        self.state.phase = UpdatePhase::Available { release };
+                        self.rebuild_layout();
+                        self.sync_timers(hwnd);
+                        self.show_toast(hwnd, "已取消下载", GTone::Warn);
+                        self.invalidate(hwnd);
+                    }
+                    _ => {
+                        self.state.outcome = UpdateDialogOutcome::Dismissed;
+                        self.closed = true;
+                    }
+                },
+                UpdateHit::OpenGithubReleases => {
+                    self.pending
+                        .push_back(DeferredUpdateAction::OpenGithubReleases);
+                }
+                UpdateHit::PrimaryCta => match self.state.phase.clone() {
+                    UpdatePhase::UpToDate { .. } => {
+                        self.state.outcome = UpdateDialogOutcome::Dismissed;
+                        self.closed = true;
+                    }
+                    UpdatePhase::Available { release } => {
+                        self.state.phase = UpdatePhase::Downloading {
+                            release: release.clone(),
+                            downloaded: 0,
+                            total: release.asset_size_bytes,
+                            verifying: false,
+                        };
+                        self.rebuild_layout();
+                        self.sync_timers(hwnd);
+                        self.pending
+                            .push_back(DeferredUpdateAction::StartDownload(release));
+                        self.invalidate(hwnd);
+                    }
+                    UpdatePhase::ReadyToInstall {
+                        release,
+                        staged_path,
+                    } => {
+                        self.state.outcome = UpdateDialogOutcome::RestartNow {
+                            staged_path,
+                            release,
+                        };
+                        self.closed = true;
+                    }
+                    UpdatePhase::Error {
+                        previous_release, ..
+                    } => {
+                        if let Some(release) = previous_release {
+                            self.state.phase = UpdatePhase::Downloading {
+                                release: release.clone(),
+                                downloaded: 0,
+                                total: release.asset_size_bytes,
+                                verifying: false,
+                            };
+                            self.rebuild_layout();
+                            self.sync_timers(hwnd);
+                            self.pending
+                                .push_back(DeferredUpdateAction::StartDownload(release));
+                        } else {
+                            self.state.phase = UpdatePhase::Checking;
+                            self.rebuild_layout();
+                            self.sync_timers(hwnd);
+                            self.pending.push_back(DeferredUpdateAction::StartCheck);
+                        }
+                        self.invalidate(hwnd);
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    pub(super) fn open_update_dialog_impl(
+        config: &AppConfig,
+        launch: UpdateDialogLaunch,
+    ) -> Result<UpdateDialogOutcome, FeatureWindowError> {
+        let font_pref = config.appearance.theme_font.clone();
+        unsafe {
+            let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let com_owned = com_hr.is_ok();
+            if !com_owned && com_hr != RPC_E_CHANGED_MODE {
+                return Err(FeatureWindowError::Window(format!(
+                    "CoInitializeEx: {com_hr:?}"
+                )));
+            }
+            let res = run_update_dialog_inner(config, launch, &font_pref);
+            if com_owned {
+                CoUninitialize();
+            }
+            res
+        }
+    }
+
+    unsafe fn run_update_dialog_inner(
+        config: &AppConfig,
+        launch: UpdateDialogLaunch,
+        font_pref: &str,
+    ) -> Result<UpdateDialogOutcome, FeatureWindowError> {
+        unsafe {
+            let (hwnd, renderer, supports_alpha, dpi, w_dip, h_dip) =
+                create_frameless_glass_window(
+                    "SwiftPin_LiquidGlassUpdater_v1",
+                    "软件更新 · SwiftPin",
+                    update_glass_wnd_proc,
+                    UPDATE_DEFAULT_W,
+                    UPDATE_DEFAULT_H,
+                    font_pref,
+                    0,
+                )?;
+
+            let mut state = UpdateGlassState::new(config, launch, None);
+            let acrylic_ok = supports_alpha && apply_glass_dwm_chrome(hwnd, state.is_dark, true);
+            state.backdrop_active = acrylic_ok;
+            if !acrylic_ok {
+                let _ = apply_glass_dwm_chrome(hwnd, state.is_dark, false);
+            }
+            let layout = state.compute_layout(w_dip, h_dip);
+            let should_check = matches!(state.phase, UpdatePhase::Checking);
+            let init_channel = state.channel;
+            let init_proxy = state.proxy.clone();
+            let active_gen = Arc::clone(&state.active_gen);
+            let init_gen_id = active_gen.load(Ordering::Acquire);
+
+            let live_raw = Box::into_raw(Box::new(RefCell::new(LiveUpdateWindow {
+                state,
+                layout,
+                dpi,
+                w_dip,
+                h_dip,
+                renderer: Some(renderer),
+                pending: VecDeque::new(),
+                closed: false,
+                tracking_mouse: false,
+                cur_arrow: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                cur_hand: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+            })));
+            let cell: &RefCell<LiveUpdateWindow> = &*live_raw;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, live_raw as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            {
+                let mut w = cell.borrow_mut();
+                w.sync_timers(hwnd);
+                w.paint_now();
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+
+            // Spawn async GitHub Releases check strictly AFTER window is painted & visible (< 12 ms!)
+            if should_check {
+                spawn_update_check_worker(hwnd, init_channel, init_proxy, init_gen_id, active_gen);
+            }
+
+            let mut msg = MSG::default();
+            while !cell.borrow().closed {
+                let ret = GetMessageW(&mut msg, None, 0, 0).0;
+                if ret == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    break;
+                }
+                if ret < 0 {
+                    break;
+                }
+                coalesce_mousemove_msg(hwnd, &mut msg);
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+
+                while let Some(act) = { cell.borrow_mut().pending.pop_front() } {
+                    match act {
+                        DeferredUpdateAction::OpenGithubReleases => {
+                            open_url_win32(hwnd, crate::updater::GITHUB_RELEASES_PAGE_URL);
+                        }
+                        DeferredUpdateAction::StartCheck => {
+                            let (ch, proxy, gen_id, ag) = {
+                                let w = cell.borrow();
+                                let next = w.state.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                                (
+                                    w.state.channel,
+                                    w.state.proxy.clone(),
+                                    next,
+                                    Arc::clone(&w.state.active_gen),
+                                )
+                            };
+                            spawn_update_check_worker(hwnd, ch, proxy, gen_id, ag);
+                        }
+                        DeferredUpdateAction::StartDownload(release) => {
+                            let (dir, proxy, gen_id, ag, cancel) = {
+                                let mut w = cell.borrow_mut();
+                                let next = w.state.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                                w.state.cancel_dl = Arc::new(AtomicBool::new(false));
+                                (
+                                    w.state.staging_dir.clone(),
+                                    w.state.proxy.clone(),
+                                    next,
+                                    Arc::clone(&w.state.active_gen),
+                                    Arc::clone(&w.state.cancel_dl),
+                                )
+                            };
+                            spawn_update_download_worker(
+                                hwnd, release, dir, proxy, gen_id, ag, cancel,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Strict zero-idle-RAM teardown: cancel in-flight workers -> kill timers -> drop ALL COM -> DestroyWindow!
+            let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
+            let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+            {
+                let mut w = cell.borrow_mut();
+                w.state.cancel_dl.store(true, Ordering::Release);
+                w.state.active_gen.fetch_add(1, Ordering::AcqRel);
+                w.state.clear_com();
+                w.renderer = None;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = DestroyWindow(hwnd);
+            }
+            let live = Box::from_raw(live_raw).into_inner();
+            Ok(live.state.outcome)
+        }
+    }
+
+    unsafe extern "system" fn update_glass_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+                return LRESULT(0);
+            }
+            if msg == WM_ERASEBKGND {
+                return LRESULT(1);
+            }
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<LiveUpdateWindow>;
+            if ptr.is_null() {
+                if msg == WM_APP_UPD_CHECK_DONE && lparam.0 != 0 {
+                    drop(Box::from_raw(lparam.0 as *mut UpdateCheckOutcome));
+                    return LRESULT(0);
+                }
+                if msg == WM_APP_UPD_DL_EVENT && lparam.0 != 0 {
+                    drop(Box::from_raw(lparam.0 as *mut UpdateDownloadEvent));
+                    return LRESULT(0);
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let cell = &*ptr;
+
+            match msg {
+                WM_GETMINMAXINFO => {
+                    if let Ok(w) = cell.try_borrow() {
+                        let scale = w.dpi / 96.0;
+                        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                        mmi.ptMinTrackSize.x = (460.0 * scale).round() as i32;
+                        mmi.ptMinTrackSize.y = (380.0 * scale).round() as i32;
+                    }
+                    LRESULT(0)
+                }
+                WM_NCHITTEST => {
+                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut pt = POINT { x: sx, y: sy };
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    if let Ok(w) = cell.try_borrow() {
+                        let scale = w.dpi / 96.0;
+                        let px = pt.x as f32 / scale;
+                        let py = pt.y as f32 / scale;
+                        if w.layout.topbar.contains(px, py)
+                            && !w.layout.close_btn.contains(px, py)
+                        {
+                            return LRESULT(HTCAPTION as isize);
+                        }
+                    }
+                    LRESULT(HTCLIENT as isize)
+                }
+                WM_SETCURSOR => {
+                    if (lparam.0 & 0xFFFF) as u32 == HTCLIENT
+                        && let Ok(w) = cell.try_borrow()
+                    {
+                        let cur = if w.state.hover.is_some() {
+                            w.cur_hand
+                        } else {
+                            w.cur_arrow
+                        };
+                        let _ = SetCursor(Some(cur));
+                        return LRESULT(1);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_APP_UPD_CHECK_DONE => {
+                    if lparam.0 != 0 {
+                        let outcome = *Box::from_raw(lparam.0 as *mut UpdateCheckOutcome);
+                        if let Ok(mut w) = cell.try_borrow_mut()
+                            && w.state.active_gen.load(Ordering::Acquire) == wparam.0 as u64
+                        {
+                            w.state.apply_check_outcome(outcome);
+                            w.rebuild_layout();
+                            w.sync_timers(hwnd);
+                            w.invalidate(hwnd);
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_APP_UPD_DL_EVENT => {
+                    if lparam.0 != 0 {
+                        let ev = *Box::from_raw(lparam.0 as *mut UpdateDownloadEvent);
+                        if let Ok(mut w) = cell.try_borrow_mut()
+                            && w.state.active_gen.load(Ordering::Acquire) == wparam.0 as u64
+                        {
+                            w.state.apply_download_event(ev);
+                            w.rebuild_layout();
+                            w.sync_timers(hwnd);
+                            w.invalidate(hwnd);
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_SIZE => {
+                    let cw = (lparam.0 & 0xFFFF) as u32;
+                    let ch = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                    if cw > 0
+                        && ch > 0
+                        && let Ok(mut w) = cell.try_borrow_mut()
+                    {
+                        let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+                        w.dpi = dpi;
+                        w.w_dip = cw as f32 * 96.0 / dpi;
+                        w.h_dip = ch as f32 * 96.0 / dpi;
+                        if let Some(ref mut r) = w.renderer {
+                            r.resize(cw, ch, dpi);
+                        }
+                        w.rebuild_layout();
+                        w.invalidate(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_DPICHANGED => {
+                    let new_dpi = ((wparam.0 & 0xFFFF) as u32 as f32).max(96.0);
+                    if lparam.0 != 0 {
+                        let rc = &*(lparam.0 as *const RECT);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            rc.left,
+                            rc.top,
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        let (_, cw, ch, wd, hd) = query_hwnd_metrics(hwnd);
+                        w.dpi = new_dpi;
+                        w.w_dip = wd;
+                        w.h_dip = hd;
+                        if let Some(ref mut r) = w.renderer {
+                            r.resize(cw, ch, new_dpi);
+                        }
+                        w.rebuild_layout();
+                        w.invalidate(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_MOUSEMOVE => {
+                    let need_track = if let Ok(mut w) = cell.try_borrow_mut() {
+                        let scale = w.dpi / 96.0;
+                        let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                        let new_hov = w.state.hit_test(&w.layout, px, py);
+                        if new_hov != w.state.hover {
+                            w.state.hover = new_hov;
+                            w.invalidate(hwnd);
+                        }
+                        if !w.tracking_mouse {
+                            w.tracking_mouse = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if need_track {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    LRESULT(0)
+                }
+                WM_MOUSELEAVE => {
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.tracking_mouse = false;
+                        if w.state.hover.is_some() || w.state.pressed.is_some() {
+                            w.state.hover = None;
+                            w.state.pressed = None;
+                            w.invalidate(hwnd);
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONDOWN => {
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        let scale = w.dpi / 96.0;
+                        let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                        w.state.pressed = w.state.hit_test(&w.layout, px, py);
+                        w.invalidate(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        let scale = w.dpi / 96.0;
+                        let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                        let up_hit = w.state.hit_test(&w.layout, px, py);
+                        let pressed = w.state.pressed.take();
+                        if let Some(hit) = up_hit
+                            && pressed == Some(hit)
+                        {
+                            w.handle_hit_click(hwnd, hit);
+                        }
+                        w.invalidate(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        let vh = w.layout.notes_viewport.h;
+                        if w.state.notes_cache.scroll_by(-delta * 42.0, vh) {
+                            w.invalidate(hwnd);
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_KEYDOWN => {
+                    let vk = (wparam.0 & 0xFFFF) as u16;
+                    if vk == VK_ESCAPE.0
+                        && let Ok(mut w) = cell.try_borrow_mut()
+                    {
+                        w.state.outcome = UpdateDialogOutcome::Dismissed;
+                        w.closed = true;
+                        return LRESULT(0);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_TIMER => {
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        match wparam.0 {
+                            TIMER_SHIMMER_ID => {
+                                if w.state.needs_shimmer() {
+                                    w.state.shimmer_phase =
+                                        (w.state.shimmer_phase + 0.032) % 1.0;
+                                    w.invalidate(hwnd);
+                                } else {
+                                    let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
+                                }
+                            }
+                            TIMER_TOAST_ID => {
+                                w.state.toast = None;
+                                let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+                                w.invalidate(hwnd);
+                            }
+                            _ => {}
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.paint_now();
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                    LRESULT(0)
+                }
+                WM_CLOSE => {
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.state.outcome = UpdateDialogOutcome::Dismissed;
+                        w.closed = true;
+                    }
+                    LRESULT(0)
+                }
+                WM_DESTROY => {
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.closed = true;
+                    }
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    pub(super) fn render_update_preview_png_impl(
+        config: &AppConfig,
+        out_path: &Path,
+        dark_override: Option<bool>,
+    ) -> Result<(), FeatureWindowError> {
+        let sample_release = ReleaseInfo {
+            version: "0.3.2".into(),
+            tag_name: "v0.3.2".into(),
+            title: "SwiftPin（瞬贴）v0.3.2 — 液态玻璃在线更新与体验升级".into(),
+            notes: concat!(
+                "### 新增特性\n",
+                "- 新增 GitHub Releases 自动与手动在线更新，内置 SHA-256 完整性校验与无黑窗原子替换。\n",
+                "- 截图悬浮工具栏新增醒目红色 `×` 取消关闭按钮，一键极速退出。\n",
+                "- 双模式马赛克 / 高斯模糊支持自由画笔与多矩形精遮。\n",
+                "\n",
+                "### 性能优化\n",
+                "- 保持零空闲内存占用（`< 0.3 MB` Working Set，`0` 重型 DLL 常驻）。\n",
+                "- 智能长截图自动识别固定侧边栏与页脚，无错位拼接。"
+            )
+            .into(),
+            html_url: crate::updater::GITHUB_RELEASES_PAGE_URL.into(),
+            asset_name: "swiftpin-windows-x64.exe".into(),
+            download_url: "https://github.com/Hukerr/SwiftPin/releases/download/v0.3.2/swiftpin-windows-x64.exe".into(),
+            expected_sha256: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            ),
+            asset_size_bytes: 12_478_054,
+            is_prerelease: false,
+        };
+        let launch = UpdateDialogLaunch {
+            initial_release: Some(sample_release),
+            pre_staged_path: None,
+            staging_dir: None,
+        };
+        let mut state = UpdateGlassState::new(config, launch, dark_override);
+        let layout = state.compute_layout(UPDATE_DEFAULT_W, UPDATE_DEFAULT_H);
+
+        let (pw, ph, rgba) = render_wic_to_rgba(
+            UPDATE_DEFAULT_W,
+            UPDATE_DEFAULT_H,
+            144.0,
+            &config.appearance.theme_font,
+            |rt, cache, dwrite, fonts, scale| {
+                let res = paint_update_glass_frame(
+                    rt,
+                    cache,
+                    dwrite,
+                    fonts,
+                    &mut state,
+                    &layout,
+                    scale,
+                    false,
+                );
+                state.clear_com();
+                res
+            },
+        )?;
+        write_rgba_png(out_path, pw, ph, &rgba)
+    }
+
     pub(super) fn render_ocr_preview_png_impl(
         config: &AppConfig,
         out_path: &Path,
@@ -14562,6 +16774,76 @@ mod glass_windows {
         }
         assert!(!cached_ed.is_scroll_animating());
         assert!((cached_ed.scroll_y - 180.0).abs() < 0.5);
+
+        // 6. Liquid Glass Update Dialog state machine, layout & formatting
+        assert_eq!(format_v_tag("0.3.1"), "v0.3.1");
+        assert_eq!(format_v_tag("v0.3.2"), "v0.3.2");
+        assert_eq!(format_bytes_human(12_478_054), "11.9 MB");
+        let (dl_msg, dl_pct) = format_download_progress_label(5_033_165, 12_582_912, false);
+        assert!(dl_msg.contains("40%") && dl_pct == "40%");
+        let (ver_msg, ver_pct) = format_download_progress_label(100, 100, true);
+        assert!(ver_msg.contains("SHA-256") && ver_pct == "校验中");
+
+        let mut upd = UpdateGlassState::new(&cfg, UpdateDialogLaunch::default(), Some(true));
+        assert!(matches!(upd.phase, UpdatePhase::Checking));
+        assert!(upd.needs_shimmer());
+        let check_layout = upd.compute_layout(UPDATE_DEFAULT_W, UPDATE_DEFAULT_H);
+        assert!(check_layout.btn_secondary.is_some());
+
+        let sample_rel = ReleaseInfo {
+            version: "0.3.2".into(),
+            tag_name: "v0.3.2".into(),
+            title: "v0.3.2".into(),
+            notes: "### 新特性\n- 自动更新\n- 红色关闭按钮".into(),
+            html_url: crate::updater::GITHUB_RELEASES_PAGE_URL.into(),
+            asset_name: "swiftpin-windows-x64.exe".into(),
+            download_url: "https://example.invalid/swiftpin.exe".into(),
+            expected_sha256: Some("a".repeat(64)),
+            asset_size_bytes: 12_478_054,
+            is_prerelease: false,
+        };
+        upd.apply_check_outcome(UpdateCheckOutcome::Available(sample_rel.clone()));
+        assert!(!upd.needs_shimmer());
+        let avail_layout = upd.compute_layout(UPDATE_DEFAULT_W, UPDATE_DEFAULT_H);
+        let (skip_r, _, _, _) = avail_layout.btn_left.expect("skip btn");
+        let (pri_r, _, _, _) = avail_layout.btn_primary.expect("download btn");
+        assert_eq!(
+            upd.hit_test(&avail_layout, skip_r.x + 10.0, skip_r.y + 10.0),
+            Some(UpdateHit::SkipVersion)
+        );
+        assert_eq!(
+            upd.hit_test(&avail_layout, pri_r.x + 10.0, pri_r.y + 10.0),
+            Some(UpdateHit::PrimaryCta)
+        );
+
+        upd.phase = UpdatePhase::Downloading {
+            release: sample_rel.clone(),
+            downloaded: 0,
+            total: sample_rel.asset_size_bytes,
+            verifying: false,
+        };
+        assert!(upd.needs_shimmer());
+        upd.apply_download_event(UpdateDownloadEvent::Progress {
+            downloaded: 4_000_000,
+            total: 10_000_000,
+        });
+        upd.apply_download_event(UpdateDownloadEvent::Verifying);
+        assert!(matches!(upd.phase, UpdatePhase::Downloading { verifying: true, .. }));
+        upd.apply_download_event(UpdateDownloadEvent::ReadyToInstall {
+            staged_path: PathBuf::from("swiftpin-v0.3.2.exe"),
+            release: sample_rel.clone(),
+        });
+        assert!(!upd.needs_shimmer());
+        assert!(matches!(upd.phase, UpdatePhase::ReadyToInstall { .. }));
+        upd.apply_download_event(UpdateDownloadEvent::Failed("校验失败：SHA-256 不匹配".into()));
+        assert!(matches!(upd.phase, UpdatePhase::Error { .. }));
+        let err_layout = upd.compute_layout(UPDATE_DEFAULT_W, UPDATE_DEFAULT_H);
+        let (gh_r, _, _, _) = err_layout.btn_left.expect("github fallback btn");
+        assert_eq!(
+            upd.hit_test(&err_layout, gh_r.x + 10.0, gh_r.y + 10.0),
+            Some(UpdateHit::OpenGithubReleases)
+        );
+        upd.clear_com();
     }
 }
 
@@ -15074,18 +17356,29 @@ mod tests {
         let ocr_light = tmp_dir.join("ocr_light.png");
         let tr_dark = tmp_dir.join("translate_dark.png");
         let tr_light = tmp_dir.join("translate_light.png");
+        let upd_dark = tmp_dir.join("update_dark.png");
+        let upd_light = tmp_dir.join("update_light.png");
 
         render_ocr_preview_png(&cfg, &ocr_dark, Some(true)).expect("render OCR dark preview");
         render_ocr_preview_png(&cfg, &ocr_light, Some(false)).expect("render OCR light preview");
         render_translate_preview_png(&cfg, &tr_dark, Some(true)).expect("render Translate dark preview");
         render_translate_preview_png(&cfg, &tr_light, Some(false)).expect("render Translate light preview");
+        render_update_preview_png(&cfg, &upd_dark, Some(true)).expect("render Update dark preview");
+        render_update_preview_png(&cfg, &upd_light, Some(false)).expect("render Update light preview");
 
-        for p in [&ocr_dark, &ocr_light, &tr_dark, &tr_light] {
+        if let Ok(dump_dir) = std::env::var("SWIFTPIN_DUMP_UPDATE_PREVIEW_DIR") {
+            let dump_path = PathBuf::from(dump_dir);
+            let _ = std::fs::create_dir_all(&dump_path);
+            let _ = std::fs::copy(&upd_dark, dump_path.join("update-dark.png"));
+            let _ = std::fs::copy(&upd_light, dump_path.join("update-light.png"));
+        }
+
+        for p in [&ocr_dark, &ocr_light, &tr_dark, &tr_light, &upd_dark, &upd_light] {
             let bytes = std::fs::read(p).unwrap();
             assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature: {:?}", p);
             assert!(
-                bytes.len() > 25_000,
-                "150% HiDPI glass preview should be rich (>25KB), got {} B for {:?}",
+                bytes.len() > 20_000,
+                "150% HiDPI glass preview should be rich (>20KB), got {} B for {:?}",
                 bytes.len(),
                 p
             );

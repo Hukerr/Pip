@@ -32,14 +32,16 @@ use core_types::config::{
 };
 use core_types::ocr::{BarcodeFormat, BarcodeResult};
 use core_types::{AppConfig, BgraFrame, RgbaColor, RgbaFrame};
+use render_canvas::gpu_annot::{prepare_scene_gpu_caches, render_scene_gpu};
 use render_canvas::{
     apply_smart_erase_inpaint, arrow_head_metrics, build_tapered_arrow_polygon, build_wavy_points,
     catmull_rom_to_cubic_beziers, composite_annotations, compute_loupe_position_hysteresis,
     compute_magnifier_metrics, compute_smart_erase_roi, export_image_bytes, export_image_to_file,
-    rdp_simplify, render_stitch_canvas, smooth_ink_ema, step_nonlinear_stroke_width,
-    DirtyMonitorTracker, GpuContext, KeyMods, LoupeQuadrant, NoopOverlayHost, OverlayHost,
-    OverlayState, ToolbarCommand, WheelHudState, CURATED_COMMON_PALETTE,
-    CURATED_HIGHLIGHTER_PALETTE, STROKE_WIDTH_STEPS,
+    rdp_simplify, render_mosaic_preview_png, render_stitch_canvas, smooth_ink_ema,
+    step_nonlinear_stroke_width, DirtyMonitorTracker, GpuContext, KeyMods, LivePreviewRef,
+    LoupeQuadrant, MonitorRenderCache, NoopOverlayHost, OverlayHost, OverlayState, ToolbarCommand,
+    ToolbarIconKind, WheelHudState, CURATED_COMMON_PALETTE, CURATED_HIGHLIGHTER_PALETTE,
+    STROKE_WIDTH_STEPS,
 };
 use std::io::Cursor;
 use std::time::{Duration, Instant};
@@ -3562,13 +3564,13 @@ fn modular_toolbar_presets_custom_visibility_and_reordering() {
     let (_, desktop, _) = make_single_hd_desktop();
     let sel = CaptureRegion::from_rect(PhysicalRect::new(240, 140, 900, 320));
 
-    // 1. MinimalDaily default: 13 visible modules + `···` = 14 primary buttons, 3 zone dividers, 17 `InMoreMenu` tiles
+    // 1. MinimalDaily default: 14 visible modules (incl. Red Close) + `···` = 15 primary buttons, 3 zone dividers, 17 `InMoreMenu` tiles
     let mut cfg = AppConfig::default();
     assert_eq!(cfg.screenshot.toolbar_modules.preset, ToolbarPreset::MinimalDaily);
     assert_eq!(cfg.screenshot.toolbar_modules.icon_size_px, 22);
     let mut st = OverlayState::new(cfg.clone(), desktop.clone(), Some(sel.clone()), None);
     assert!(!st.show_secondary_drawer, "··· popover must start collapsed by default");
-    assert_eq!(st.toolbar_layout.buttons.len(), 14, "MinimalDaily = 13 visible + ···");
+    assert_eq!(st.toolbar_layout.buttons.len(), 15, "MinimalDaily = 14 visible + ···");
     assert_eq!(st.toolbar_layout.primary_dividers.len(), 3);
     assert_eq!(st.toolbar_layout.primary_bar.height, 48, "22px icon -> 38px cell + 10px = 48 DIP");
     let first_btn = &st.toolbar_layout.buttons[0];
@@ -3582,20 +3584,20 @@ fn modular_toolbar_presets_custom_visibility_and_reordering() {
     let tile_count = st.toolbar_layout.buttons.iter().filter(|b| b.is_tile_button).count();
     assert_eq!(tile_count, 17, "MinimalDaily must tuck 17 modules cleanly inside ··· popover");
 
-    // 2. UltraClean preset: 9 visible + `···` = 10 primary buttons, 21 InMoreMenu tiles
+    // 2. UltraClean preset: 10 visible (incl. Red Close) + `···` = 11 primary buttons, 21 InMoreMenu tiles
     cfg.screenshot.toolbar_modules.apply_preset(ToolbarPreset::UltraClean);
     let mut ultra = OverlayState::new(cfg.clone(), desktop.clone(), Some(sel.clone()), None);
-    assert_eq!(ultra.toolbar_layout.buttons.len(), 10);
+    assert_eq!(ultra.toolbar_layout.buttons.len(), 11);
     ultra.execute_toolbar_command(ToolbarCommand::ToggleSecondaryDrawer);
     assert_eq!(
         ultra.toolbar_layout.buttons.iter().filter(|b| b.is_tile_button).count(),
         21
     );
 
-    // 3. FullPro preset: 21 visible + `···` = 22 primary buttons, 9 InMoreMenu tiles
+    // 3. FullPro preset: 22 visible (incl. Red Close) + `···` = 23 primary buttons, 9 InMoreMenu tiles
     cfg.screenshot.toolbar_modules.apply_preset(ToolbarPreset::FullPro);
     let mut full = OverlayState::new(cfg.clone(), desktop.clone(), Some(sel.clone()), None);
-    assert_eq!(full.toolbar_layout.buttons.len(), 22);
+    assert_eq!(full.toolbar_layout.buttons.len(), 23);
     full.execute_toolbar_command(ToolbarCommand::ToggleSecondaryDrawer);
     assert_eq!(
         full.toolbar_layout.buttons.iter().filter(|b| b.is_tile_button).count(),
@@ -4138,5 +4140,714 @@ fn gpu_scratch_bitmap_reuse_for_live_blur_and_multiply_plus_toolbar_preview_png(
     assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10], "valid PNG signature");
     if !keep_dump {
         let _ = std::fs::remove_file(&tmp_png);
+    }
+}
+
+// ============================================================================
+// Dual-Mode Mosaic / Blur (`涂抹画笔` + `拖动方框`) Commercial UX & GPU Parity Tests
+// ============================================================================
+
+#[test]
+fn mosaic_multi_box_rect_workflow_and_mixed_brush_coexistence() {
+    let mut cfg = AppConfig::default();
+    cfg.annotation.default_mosaic_shape = core_types::config::MosaicShape::Rect;
+    cfg.annotation.default_mosaic_mode = core_types::config::MosaicMode::GaussianBlur;
+
+    let desktop = VirtualDesktop::from_monitors(vec![make_test_primary_monitor()]);
+    let sel = CaptureRegion::from_rect(PhysicalRect::new(100, 100, 800, 500));
+    let mut st = OverlayState::new(cfg, desktop, Some(sel), None);
+
+    // Config defaults must initialize ActiveToolStyle directly into `拖动方框` + `GaussianBlur`!
+    assert!(st.tool_style.mosaic_is_rect);
+    assert_eq!(st.tool_style.mosaic_shape(), core_types::config::MosaicShape::Rect);
+    assert_eq!(st.tool_style.mosaic_effect, MosaicEffect::GaussianBlur);
+
+    // Activate Mosaic tool
+    st.select_tool(AnnotationToolKind::Mosaic);
+    assert_eq!(st.tool_style.active_tool, Some(AnnotationToolKind::Mosaic));
+
+    let none = KeyMods::default();
+    let drag_box = |st: &mut OverlayState, x0: i32, y0: i32, x1: i32, y1: i32| {
+        st.handle_mouse_down(PhysicalPoint::new(100 + x0, 100 + y0), none);
+        st.handle_mouse_move(PhysicalPoint::new(100 + (x0 + x1) / 2, 100 + (y0 + y1) / 2), none);
+        st.handle_mouse_move(PhysicalPoint::new(100 + x1, 100 + y1), none);
+        st.handle_mouse_up(PhysicalPoint::new(100 + x1, 100 + y1), none);
+    };
+
+    // 1. Drag 3 completely independent Mosaic Rect boxes in sequence!
+    drag_box(&mut st, 30, 30, 160, 90);
+    let id1 = st.scene.selected_id.expect("Box #1 selected after release");
+    drag_box(&mut st, 220, 40, 380, 120);
+    let id2 = st.scene.selected_id.expect("Box #2 selected after release");
+    drag_box(&mut st, 60, 180, 260, 260);
+    let id3 = st.scene.selected_id.expect("Box #3 selected after release");
+
+    assert_ne!(id1, id2);
+    assert_ne!(id2, id3);
+    assert_eq!(st.scene.items.len(), 3, "All 3 boxes must remain distinct");
+
+    // 2. Accidental 0px click on empty space must NOT push a degenerate 0x0 Mosaic Rect
+    st.handle_mouse_down(PhysicalPoint::new(620, 420), none);
+    st.handle_mouse_up(PhysicalPoint::new(620, 420), none);
+    assert_eq!(st.scene.items.len(), 3, "Stray empty click must not create 0x0 Mosaic Rect");
+
+    // 3. Click inside Box #1 -> selects Box #1, wheel live-updates ONLY Box #1's intensity!
+    let orig_s2 = match &st.scene.items[1].kind {
+        AnnotationKind::Mosaic(m) => m.strength,
+        _ => panic!("expected Mosaic"),
+    };
+    st.handle_mouse_down(PhysicalPoint::new(100 + 80, 100 + 60), none);
+    st.handle_mouse_up(PhysicalPoint::new(100 + 80, 100 + 60), none);
+    assert_eq!(st.scene.selected_id, Some(id1), "Clicking inside Box #1 selects Box #1");
+
+    let s1_before = st.tool_style.mosaic_strength;
+    assert!(st.handle_mouse_wheel(2, none));
+    assert!(st.tool_style.mosaic_strength > s1_before);
+    let hud = st.wheel_hud.as_ref().expect("Wheel HUD must display blur strength");
+    assert_eq!(hud.label, "模糊强度");
+
+    let s1_after = match &st.scene.items[0].kind {
+        AnnotationKind::Mosaic(m) => m.strength,
+        _ => panic!("expected Mosaic"),
+    };
+    let s2_after = match &st.scene.items[1].kind {
+        AnnotationKind::Mosaic(m) => m.strength,
+        _ => panic!("expected Mosaic"),
+    };
+    assert_eq!(s1_after, st.tool_style.mosaic_strength);
+    assert_eq!(s2_after, orig_s2, "Wheel must update ONLY selected Box #1, leaving Box #2 untouched");
+
+    // 4. Move Box #1 by (+20, +10) and verify bounds shifted
+    let b1_before = match &st.scene.items[0].kind {
+        AnnotationKind::Mosaic(MosaicAnnotation {
+            region: MosaicRegion::Rect { bounds, .. },
+            ..
+        }) => *bounds,
+        _ => panic!("expected Mosaic Rect"),
+    };
+    st.handle_mouse_down(PhysicalPoint::new(100 + 80, 100 + 60), none);
+    st.handle_mouse_move(PhysicalPoint::new(100 + 100, 100 + 70), none);
+    st.handle_mouse_up(PhysicalPoint::new(100 + 100, 100 + 70), none);
+    let b1_after = match &st.scene.items[0].kind {
+        AnnotationKind::Mosaic(MosaicAnnotation {
+            region: MosaicRegion::Rect { bounds, .. },
+            ..
+        }) => *bounds,
+        _ => panic!("expected Mosaic Rect"),
+    };
+    assert!((b1_after.x - (b1_before.x + 20.0)).abs() < 1.0);
+    assert!((b1_after.y - (b1_before.y + 10.0)).abs() < 1.0);
+
+    // 5. Switch Box #1 to SmartErase -> queues async inpaint ID!
+    st.execute_toolbar_command(ToolbarCommand::SetMosaicEffect(3));
+    assert!(st.pending_smart_erase_ids().contains(&id1));
+
+    // 6. Delete Box #1 via Delete key -> Boxes #2 and #3 remain intact!
+    st.handle_key_down(0x2E /* VK_DELETE */, none, &[], false);
+    assert_eq!(st.scene.items.len(), 2);
+    assert!(st.scene.items.iter().all(|it| it.id != id1));
+
+    // 7. Switch to Brush mode (`涂抹画笔`) and paint directly OVER Box #2 -> MUST paint Brush stroke
+    //    without hijacking Box #2 or flipping back to Rect mode!
+    st.execute_toolbar_command(ToolbarCommand::SetMosaicEffect(0)); // Pixelate
+    st.execute_toolbar_command(ToolbarCommand::SetMosaicRectMode(false));
+    assert!(!st.tool_style.mosaic_is_rect);
+    st.handle_mouse_down(PhysicalPoint::new(100 + 260, 100 + 70), none);
+    assert!(
+        st.is_freehand_stroke_drag(),
+        "Brush mode drag must be freehand even when starting inside an existing Mosaic Rect!"
+    );
+    st.handle_mouse_move(PhysicalPoint::new(100 + 340, 100 + 95), none);
+    st.handle_mouse_move(PhysicalPoint::new(100 + 440, 100 + 140), none);
+    st.handle_mouse_up(PhysicalPoint::new(100 + 440, 100 + 140), none);
+
+    assert!(!st.tool_style.mosaic_is_rect, "Brushing over a Rect must keep Brush mode active");
+    assert_eq!(st.scene.items.len(), 3, "2 Rects + 1 Brush stroke coexist cleanly");
+    assert!(matches!(
+        &st.scene.items[2].kind,
+        AnnotationKind::Mosaic(MosaicAnnotation {
+            region: MosaicRegion::BrushStroke { points, .. },
+            effect: MosaicEffect::Pixelate,
+            ..
+        }) if points.len() >= 3
+    ));
+
+    // 8. Undo / Redo cleanly removes and restores the Brush stroke while preserving the Rects!
+    assert!(st.scene.undo());
+    assert_eq!(st.scene.items.len(), 2);
+    assert!(st.scene.redo());
+    assert_eq!(st.scene.items.len(), 3);
+}
+
+#[test]
+fn mosaic_tab_toggle_wheel_and_style_subtoolbar_hit_testing() {
+    let desktop = VirtualDesktop::from_monitors(vec![make_test_primary_monitor()]);
+    let sel = CaptureRegion::from_rect(PhysicalRect::new(160, 120, 960, 480));
+    let mut st = OverlayState::new(AppConfig::default(), desktop, Some(sel), None);
+    st.select_tool(AnnotationToolKind::Mosaic);
+    st.flush_toolbar_if_dirty();
+
+    // Default starts in `涂抹画笔` + `马赛克` (`Pixelate`)
+    assert!(!st.tool_style.mosaic_is_rect);
+    assert_eq!(st.tool_style.mosaic_effect, MosaicEffect::Pixelate);
+
+    let none = KeyMods::default();
+    let ctrl = KeyMods {
+        ctrl: true,
+        ..Default::default()
+    };
+
+    // 1. Pressing Tab while Mosaic is active toggles Brush <-> Rect + transient HUD toast!
+    assert!(st.handle_key_down(0x09 /* VK_TAB */, none, &[], false));
+    assert!(st.tool_style.mosaic_is_rect);
+    let hud_rect = st.wheel_hud.as_ref().expect("Tab must show mode toast");
+    assert_eq!(hud_rect.value_text, "马赛克 · 拖动方框");
+    assert!(!hud_rect.show_progress);
+
+    assert!(st.handle_key_down(0x09 /* VK_TAB */, none, &[], false));
+    assert!(!st.tool_style.mosaic_is_rect);
+    let hud_brush = st.wheel_hud.as_ref().expect("Tab back must show brush toast");
+    assert_eq!(hud_brush.value_text, "马赛克 · 涂抹画笔");
+
+    // 2. Wheel in Brush mode adjusts brush width (8..=120 px); Ctrl+Wheel adjusts intensity (4..=40)!
+    let bw0 = st.tool_style.mosaic_brush_width;
+    let ms0 = st.tool_style.mosaic_strength;
+    assert!(st.handle_mouse_wheel(2, none));
+    assert!(st.tool_style.mosaic_brush_width > bw0);
+    assert_eq!(st.tool_style.mosaic_strength, ms0);
+    assert_eq!(st.wheel_hud.as_ref().unwrap().label, "笔刷");
+
+    assert!(st.handle_mouse_wheel(2, ctrl));
+    assert!(st.tool_style.mosaic_strength > ms0);
+    assert!(st.tool_style.mosaic_strength <= 40);
+    assert_eq!(st.wheel_hud.as_ref().unwrap().label, "强度");
+
+    // 3. Wheel in Rect mode adjusts intensity (4..=40) with effect-specific HUD label!
+    assert!(st.handle_key_down(0x09 /* VK_TAB */, none, &[], false));
+    assert!(st.tool_style.mosaic_is_rect);
+    let ms1 = st.tool_style.mosaic_strength;
+    assert!(st.handle_mouse_wheel(-1, none));
+    assert!(st.tool_style.mosaic_strength < ms1);
+    assert!(st.tool_style.mosaic_strength >= 4);
+    assert_eq!(st.wheel_hud.as_ref().unwrap().label, "马赛克");
+
+    // 4. Style Sub-Toolbar layout & hit-testing: clicks ALL 6 Mosaic buttons cleanly!
+    st.flush_toolbar_if_dirty();
+    assert!(st.toolbar_layout.style_popover.is_some());
+    assert_eq!(
+        st.toolbar_layout.style_segment_tracks.len(),
+        2,
+        "Mosaic Style Sub-Toolbar must have 2 distinct segmented control tracks (Shape + Effect)"
+    );
+    assert!(st.toolbar_layout.style_dividers.len() >= 2);
+
+    let find_btn = |st: &OverlayState, label: &str| -> PhysicalPoint {
+        st.toolbar_layout
+            .buttons
+            .iter()
+            .find(|b| b.label == label)
+            .unwrap_or_else(|| panic!("Missing Mosaic sub-toolbar button `{label}`"))
+            .bounds
+            .center()
+    };
+
+    // Verify vector icons on Shape segmented buttons
+    let brush_btn = st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.label == "涂抹画笔")
+        .expect("涂抹画笔 button");
+    assert_eq!(brush_btn.icon_kind, Some(ToolbarIconKind::MosaicBrush));
+    let rect_btn = st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.label == "拖动方框")
+        .expect("拖动方框 button");
+    assert_eq!(rect_btn.icon_kind, Some(ToolbarIconKind::MosaicRect));
+
+    // Click `涂抹画笔` -> `拖动方框` -> `模糊` -> `纯色` -> color swatch -> `擦除` -> `马赛克`
+    let pt_brush = find_btn(&st, "涂抹画笔");
+    st.handle_mouse_down(pt_brush, none);
+    assert!(!st.tool_style.mosaic_is_rect);
+
+    st.flush_toolbar_if_dirty();
+    let pt_rect = find_btn(&st, "拖动方框");
+    st.handle_mouse_down(pt_rect, none);
+    assert!(st.tool_style.mosaic_is_rect);
+
+    st.flush_toolbar_if_dirty();
+    let pt_blur = find_btn(&st, "模糊");
+    st.handle_mouse_down(pt_blur, none);
+    assert_eq!(st.tool_style.mosaic_effect, MosaicEffect::GaussianBlur);
+
+    // No color swatches in Blur mode
+    st.flush_toolbar_if_dirty();
+    assert!(
+        !st.toolbar_layout.buttons.iter().any(|b| b.swatch_color.is_some()),
+        "Swatches hidden in GaussianBlur mode"
+    );
+
+    let pt_solid = find_btn(&st, "纯色");
+    st.handle_mouse_down(pt_solid, none);
+    assert!(matches!(st.tool_style.mosaic_effect, MosaicEffect::SolidFill { .. }));
+
+    // Color swatches MUST appear in `纯色` mode, and clicking a swatch updates fill color!
+    st.flush_toolbar_if_dirty();
+    let swatch_btn = st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.swatch_color == Some(RgbaColor::WHITE))
+        .expect("White swatch must appear in SolidFill mode")
+        .bounds
+        .center();
+    st.handle_mouse_down(swatch_btn, none);
+    assert_eq!(
+        st.tool_style.mosaic_effect,
+        MosaicEffect::SolidFill {
+            color: RgbaColor::WHITE
+        }
+    );
+
+    // Switching to Eraser while Mosaic is in SolidFill MUST NOT leak color swatches onto Eraser!
+    st.select_tool(AnnotationToolKind::Eraser);
+    st.flush_toolbar_if_dirty();
+    assert!(
+        !st.toolbar_layout.buttons.iter().any(|b| b.swatch_color.is_some()),
+        "Eraser sub-toolbar must never show color swatches even when Mosaic is in SolidFill mode"
+    );
+    st.select_tool(AnnotationToolKind::Mosaic);
+
+    st.flush_toolbar_if_dirty();
+    let pt_erase = find_btn(&st, "擦除");
+    st.handle_mouse_down(pt_erase, none);
+    assert_eq!(st.tool_style.mosaic_effect, MosaicEffect::SmartErase);
+
+    st.flush_toolbar_if_dirty();
+    let pt_pix = find_btn(&st, "马赛克");
+    st.handle_mouse_down(pt_pix, none);
+    assert_eq!(st.tool_style.mosaic_effect, MosaicEffect::Pixelate);
+}
+
+#[test]
+fn mosaic_brush_cpu_and_gpu_strict_stroke_mask_and_zero_hole_self_overlap() {
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
+    };
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE,
+        D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_MAP_OPTIONS_READ,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    // 1. CPU compositor verification: diagonal brush stroke with Pixelate AND GaussianBlur
+    //    Pixels ON the stroke change; pixels OFF the stroke INSIDE the stroke's bounding box are 100% UNCHANGED!
+    let checker = make_checker_frame(240, 240);
+    for effect in [MosaicEffect::Pixelate, MosaicEffect::GaussianBlur] {
+        let mut scene = AnnotationScene::default();
+        // Diagonal stroke from (30, 30) -> (120, 120) -> (210, 210), width = 24px.
+        // Its bounding box spans [18..222, 18..222], so (200, 40) and (40, 200) are well INSIDE
+        // the bounding box yet ~113px away from the diagonal stroke!
+        scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+            region: MosaicRegion::BrushStroke {
+                points: vec![
+                    PointF::new(30.0, 30.0),
+                    PointF::new(120.0, 120.0),
+                    PointF::new(210.0, 210.0),
+                ],
+                width: 24.0,
+            },
+            effect,
+            strength: 12,
+        }));
+        let out = composite_annotations(&checker, &scene, None, 0, None).unwrap();
+
+        // Off-stroke corners INSIDE the stroke's bounding box MUST be 100% pixel-identical!
+        for &(ox, oy) in &[(195u32, 42u32), (200, 45), (42, 195), (45, 200)] {
+            assert_eq!(
+                out.pixel_at(ox, oy),
+                checker.pixel_at(ox, oy),
+                "CPU {effect:?} brush must NOT leak into off-stroke bbox pixel ({ox}, {oy})!"
+            );
+        }
+
+        // Pixels ON the diagonal stroke must be visibly pixelated / blurred (not identical to raw high-freq checker)
+        let mut on_stroke_changed = 0usize;
+        for step in 0..30 {
+            let p = 40 + step * 5;
+            if out.pixel_at(p, p) != checker.pixel_at(p, p) {
+                on_stroke_changed += 1;
+            }
+        }
+        assert!(
+            on_stroke_changed >= 15,
+            "CPU {effect:?} brush must visibly modify pixels along stroke (changed={on_stroke_changed})"
+        );
+    }
+
+    // 2. Real Direct2D 1.1 GPU pixel readback test:
+    //    Self-intersecting X-shaped Brush stroke (Pixelate & GaussianBlur) + zero per-move scratch leaks!
+    let mut gpu = GpuContext::new_lazy();
+    gpu.ensure_initialized().expect("GpuContext init");
+    let d2d = gpu.d2d1_context().unwrap().clone();
+    let factory = gpu.d2d1_factory().unwrap().clone();
+    let dwrite = gpu.dwrite_factory().unwrap().clone();
+
+    let w = 240u32;
+    let h = 240u32;
+    let mon = MonitorInfo {
+        id: 1,
+        device_name: r"\\.\DISPLAY1".into(),
+        adapter_index: 0,
+        output_index: 0,
+        bounds: PhysicalRect::new(0, 0, w, h),
+        work_area: PhysicalRect::new(0, 0, w, h),
+        dpi_x: 96,
+        dpi_y: 96,
+        is_primary: true,
+        is_hdr: false,
+        refresh_hz: 144,
+    };
+    let sel = mon.bounds;
+
+    // Fine 2x2 black/white checkerboard in BGRA so ANY real pixelation or blur turns (0,0,0)/(255,255,255) into mid-gray!
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let v = if ((x / 2) + (y / 2)) % 2 == 0 { 255u8 } else { 0u8 };
+            let i = ((y * w + x) * 4) as usize;
+            bgra[i] = v;
+            bgra[i + 1] = v;
+            bgra[i + 2] = v;
+            bgra[i + 3] = 255;
+        }
+    }
+
+    let src_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    let tgt_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    let staging_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+
+    let frozen_bmp = unsafe {
+        d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr().cast()), w * 4, &src_props)
+            .unwrap()
+    };
+    let target_bmp = unsafe {
+        d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &tgt_props).unwrap()
+    };
+    let staging_bmp = unsafe {
+        d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &staging_props).unwrap()
+    };
+    let mut cache = MonitorRenderCache::new(&d2d).unwrap();
+
+    // Test BOTH Pixelate AND GaussianBlur with a self-crossing X-loop brush stroke!
+    for effect in [MosaicEffect::Pixelate, MosaicEffect::GaussianBlur] {
+        let mut scene = AnnotationScene::default();
+        scene.push(AnnotationKind::Mosaic(MosaicAnnotation {
+            region: MosaicRegion::BrushStroke {
+                points: vec![
+                    PointF::new(40.0, 40.0),
+                    PointF::new(200.0, 200.0),
+                    PointF::new(200.0, 120.0),
+                    PointF::new(40.0, 200.0),
+                    PointF::new(200.0, 40.0),
+                ],
+                width: 26.0,
+            },
+            effect,
+            strength: 16,
+        }));
+
+        prepare_scene_gpu_caches(
+            &d2d, &target_bmp, &dwrite, &mut cache, &frozen_bmp, &mon, sel, &scene, None, None,
+        );
+        unsafe {
+            d2d.SetTarget(&target_bmp);
+            d2d.BeginDraw();
+            d2d.DrawBitmap(
+                &frozen_bmp,
+                None,
+                1.0,
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+            render_scene_gpu(
+                &d2d, &factory, &dwrite, &mut cache, &frozen_bmp, &mon, sel, None, &scene, None,
+                false, None,
+            );
+            d2d.EndDraw(None, None).unwrap();
+            staging_bmp.CopyFromBitmap(None, &target_bmp, None).unwrap();
+            let mapped = staging_bmp.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+            let read_px = |x: u32, y: u32| -> u8 {
+                let ptr = mapped.bits.add((y as usize) * (mapped.pitch as usize) + (x as usize) * 4);
+                *ptr // B channel (R=G=B for grayscale checker)
+            };
+
+            // (120, 120) is the exact SELF-INTERSECTION center of the X stroke!
+            // With D2D1_FILL_MODE_WINDING, it MUST be blurred/pixelated (mid-gray ~80..180, NOT raw 0 or 255)!
+            let center_val = read_px(120, 120);
+            assert!(
+                (40..=215).contains(&center_val),
+                "GPU {effect:?} self-intersection center (120,120) must NOT punch a hole! got={center_val}"
+            );
+
+            // (120, 36) is INSIDE the bounding box [27..213, 27..213] yet OFF the X stroke!
+            // It MUST remain 100% UNCHANGED raw 0/255 checkerboard!
+            for &(ox, oy) in &[(120u32, 36u32), (122, 36), (36, 120), (36, 122)] {
+                let expected = if ((ox / 2) + (oy / 2)) % 2 == 0 { 255u8 } else { 0u8 };
+                let got = read_px(ox, oy);
+                assert_eq!(
+                    got, expected,
+                    "GPU {effect:?} brush must NOT leak into off-stroke bbox pixel ({ox},{oy})!"
+                );
+            }
+            let _ = staging_bmp.Unmap();
+        }
+    }
+
+    // 3. Verify live zero-alloc GPU preview for MosaicBrush GaussianBlur across 15 mouse moves!
+    let empty_scene = AnnotationScene::default();
+    let mut brush_pts = vec![PointF::new(30.0, 60.0)];
+    let mut allocs_after_warmup = 0u32;
+    for step in 0..15 {
+        let tip = PointF::new(40.0 + step as f32 * 8.0, 60.0 + ((step % 4) as f32) * 10.0);
+        let prev = LivePreviewRef::MosaicBrush {
+            points: &brush_pts,
+            live_tip: tip,
+            width: 28.0,
+            effect: MosaicEffect::GaussianBlur,
+            strength: 14,
+        };
+        prepare_scene_gpu_caches(
+            &d2d, &target_bmp, &dwrite, &mut cache, &frozen_bmp, &mon, sel, &empty_scene,
+            Some(&prev), None,
+        );
+        unsafe {
+            d2d.SetTarget(&target_bmp);
+            d2d.BeginDraw();
+            render_scene_gpu(
+                &d2d, &factory, &dwrite, &mut cache, &frozen_bmp, &mon, sel, None, &empty_scene,
+                Some(&prev), false, None,
+            );
+            d2d.EndDraw(None, None).unwrap();
+        }
+        brush_pts.push(tip);
+        if step == 0 {
+            allocs_after_warmup = cache.scratch_alloc_count;
+        } else {
+            assert_eq!(
+                cache.scratch_alloc_count, allocs_after_warmup,
+                "Live MosaicBrush GPU GaussianBlur move {step} must perform ZERO bitmap reallocs!"
+            );
+        }
+    }
+
+    drop(cache);
+    drop(staging_bmp);
+    drop(target_bmp);
+    drop(frozen_bmp);
+    drop(dwrite);
+    drop(factory);
+    drop(d2d);
+    gpu.release_resources();
+
+    // 4. Verify `render_mosaic_preview_png` produces valid PNGs in Brush, Rect, and SolidFill modes!
+    let cfg = AppConfig::default();
+    for (tag, rect_mode, solid_fill) in [
+        ("brush", false, false),
+        ("rect", true, false),
+        ("solid", false, true),
+    ] {
+        let out_p = std::env::temp_dir().join(format!("swiftpin_mosaic_preview_{tag}_test.png"));
+        let _ = std::fs::remove_file(&out_p);
+        render_mosaic_preview_png(&cfg, rect_mode, solid_fill, &out_p)
+            .expect("render_mosaic_preview_png must succeed");
+        let bytes = std::fs::read(&out_p).expect("mosaic preview PNG must exist");
+        assert!(bytes.len() > 12_000, "rich mosaic preview PNG ({tag})");
+        assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let _ = std::fs::remove_file(&out_p);
+    }
+}
+
+#[test]
+fn toolbar_red_close_button_presets_legacy_migration_and_one_click_cancel() {
+    use core_types::config::{
+        ToolbarModuleEntry, ToolbarModuleId, ToolbarModuleVisibility, ToolbarModulesConfig,
+        ToolbarPreset,
+    };
+    use render_canvas::render_toolbar_preview_png;
+
+    let (_, desktop, _) = make_single_hd_desktop();
+    let sel = CaptureRegion::from_rect(PhysicalRect::new(220, 120, 920, 340));
+
+    // 1. All 3 built-in presets expose `ToolbarModuleId::Close` Visible right next to `Copy`
+    for preset in [
+        ToolbarPreset::MinimalDaily,
+        ToolbarPreset::UltraClean,
+        ToolbarPreset::FullPro,
+    ] {
+        let mut cfg = AppConfig::default();
+        cfg.screenshot.toolbar_modules.apply_preset(preset);
+        let st = OverlayState::new(cfg, desktop.clone(), Some(sel.clone()), None);
+
+        let copy_idx = st
+            .toolbar_layout
+            .buttons
+            .iter()
+            .position(|b| b.module_id == Some(ToolbarModuleId::Copy))
+            .expect("Copy button must be visible in primary toolbar");
+        let close_idx = st
+            .toolbar_layout
+            .buttons
+            .iter()
+            .position(|b| b.module_id == Some(ToolbarModuleId::Close))
+            .expect("Close button must be visible in primary toolbar");
+        assert_eq!(
+            close_idx,
+            copy_idx + 1,
+            "Red Close button must sit immediately next to Copy in {preset:?}"
+        );
+        let copy_btn = &st.toolbar_layout.buttons[copy_idx];
+        let close_btn = &st.toolbar_layout.buttons[close_idx];
+        assert_eq!(close_btn.icon_kind, Some(ToolbarIconKind::Close));
+        assert_eq!(close_btn.command, ToolbarCommand::ExecuteAction(ShotAction::Close));
+        assert_eq!(close_btn.tooltip, "取消截图 (Esc)");
+        assert!(close_btn.is_danger_hover, "Close button must carry red danger pill styling");
+        assert!(close_btn.enabled);
+        assert!(
+            close_btn.bounds.left() >= copy_btn.bounds.right(),
+            "Close button must not overlap Copy CTA"
+        );
+    }
+
+    // 2. Legacy v0.3.0 config (no `Close` in saved `modules`) automatically shows red `×` next to `Copy`
+    let legacy_entries: Vec<ToolbarModuleEntry> = ToolbarModuleId::ALL
+        .iter()
+        .copied()
+        .filter(|&id| id != ToolbarModuleId::Close)
+        .map(|id| ToolbarModuleEntry {
+            id,
+            visibility: if matches!(
+                id,
+                ToolbarModuleId::RectEllipse
+                    | ToolbarModuleId::Arrow
+                    | ToolbarModuleId::Pin
+                    | ToolbarModuleId::Save
+                    | ToolbarModuleId::Copy
+            ) {
+                ToolbarModuleVisibility::Visible
+            } else {
+                ToolbarModuleVisibility::InMoreMenu
+            },
+        })
+        .collect();
+    let mut legacy_cfg = AppConfig::default();
+    legacy_cfg.screenshot.toolbar_modules = ToolbarModulesConfig {
+        icon_size_px: 22,
+        preset: ToolbarPreset::Custom,
+        modules: legacy_entries,
+    };
+    let legacy_st = OverlayState::new(legacy_cfg, desktop.clone(), Some(sel.clone()), None);
+    let legacy_copy = legacy_st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .position(|b| b.module_id == Some(ToolbarModuleId::Copy))
+        .unwrap();
+    let legacy_close = legacy_st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .position(|b| b.module_id == Some(ToolbarModuleId::Close))
+        .expect("Legacy config migration must insert Close visible on primary bar");
+    assert_eq!(legacy_close, legacy_copy + 1);
+
+    // 3. Clicking Red `×` IMMEDIATELY cancels & exits in 1 single click even with active selection,
+    //    committed annotations, `confirm_key_close = true`, active style sub-toolbar, and open `···` popover!
+    let mut cfg = AppConfig::default();
+    cfg.screenshot.confirm_key_close = true;
+    let mut st = OverlayState::new(cfg.clone(), desktop, Some(sel), None);
+    // Activate Geometry tool (opens Style Sub-Toolbar) + commit a rectangle annotation
+    st.execute_toolbar_command(ToolbarCommand::SelectTool(AnnotationToolKind::Geometry));
+    assert!(st.toolbar_layout.style_popover.is_some());
+    st.scene.push(AnnotationKind::Geometry(GeometryAnnotation {
+        shape: GeometryShape::Rectangle { corner_radius: 4.0 },
+        bounds: RectF::new(20.0, 20.0, 180.0, 90.0),
+        color: RgbaColor::rgb(255, 59, 48),
+        stroke_width: 3.0,
+        dash: LineDashStyle::Solid,
+        filled: false,
+        opacity: 1.0,
+        rotation_deg: 0.0,
+    }));
+    // Also open `···` overflow popover simultaneously
+    st.execute_toolbar_command(ToolbarCommand::ToggleSecondaryDrawer);
+    assert!(st.show_secondary_drawer);
+    assert!(!st.is_done());
+
+    let close_pt = st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.module_id == Some(ToolbarModuleId::Close))
+        .expect("Red Close button must be present")
+        .bounds
+        .center();
+    assert!(st.handle_mouse_down(close_pt, KeyMods::default()));
+    assert!(st.cancelled, "Clicking Red Close button must immediately cancel capture");
+    assert!(st.is_done(), "Clicking Red Close button must immediately terminate overlay");
+    assert!(
+        st.outcome.is_none(),
+        "1-click Close must yield None (no export/copy side effects)"
+    );
+    assert!(
+        !st.pending_close_confirm,
+        "1-click Close button must bypass confirm_key_close prompt"
+    );
+
+    // 4. Verify `render_toolbar_preview_png` renders cleanly with Red `×` button in both Dark & Light themes
+    for (tag, mode) in [
+        ("dark", core_types::config::ThemeMode::Dark),
+        ("light", core_types::config::ThemeMode::Light),
+    ] {
+        let mut pcfg = AppConfig::default();
+        pcfg.appearance.theme_mode = mode;
+        let out_p = std::env::temp_dir().join(format!("swiftpin_toolbar_close_{tag}_test.png"));
+        let _ = std::fs::remove_file(&out_p);
+        render_toolbar_preview_png(&pcfg, true, &out_p)
+            .expect("render_toolbar_preview_png must succeed");
+        let bytes = std::fs::read(&out_p).expect("toolbar preview PNG must exist");
+        assert!(bytes.len() > 15_000);
+        assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let _ = std::fs::remove_file(&out_p);
     }
 }

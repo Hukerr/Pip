@@ -261,6 +261,17 @@ pub trait SettingsHost {
     /// Temporarily suspend (`true`) or restore (`false`) global hotkeys while the Settings UI
     /// Key Recorder is actively capturing a physical shortcut press.
     fn on_hotkey_recording_changed(&mut self, _recording: bool) {}
+
+    /// Synchronously check GitHub Releases for a newer SwiftPin version.
+    fn on_check_for_updates(&mut self) -> UpdateCheckOutcome {
+        UpdateCheckOutcome::Failed("更新检查回调未实现".into())
+    }
+
+    /// Open the Liquid Glass Software Update dialog from the Settings UI ("立即检查更新").
+    /// Returns an optional concise Simplified Chinese status toast string (empty when handled by dialog).
+    fn on_open_update_check(&mut self) -> String {
+        String::new()
+    }
 }
 
 // ============================================================================
@@ -509,3 +520,75 @@ pub struct FeaturePreviewSpec {
 /// `feature_windows::render_translate_preview_png`.
 pub type FeaturePreviewHook =
     fn(&AppConfig, &Path, Option<bool>) -> Result<(), FeatureWindowError>;
+
+// ============================================================================
+// 6. GitHub Releases Auto & Manual Update Contract (`updater.rs` / `feature_windows.rs`)
+// ============================================================================
+
+/// Metadata for an available SwiftPin GitHub Release and its Windows x64 `.exe` asset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseInfo {
+    /// Normalized SemVer string without leading `'v'` (e.g. `"0.3.2"` or `"0.4.0-beta.1"`).
+    pub version: String,
+    /// Raw GitHub release tag (e.g. `"v0.3.2"`).
+    pub tag_name: String,
+    /// Human-readable release title.
+    pub title: String,
+    /// Markdown changelog / release notes body.
+    pub notes: String,
+    /// Browser URL to the GitHub Release page.
+    pub html_url: String,
+    /// Matched Windows x64 executable asset filename (e.g. `"swiftpin-windows-x64.exe"`).
+    pub asset_name: String,
+    /// Direct download URL (`browser_download_url`) for the `.exe` asset.
+    pub download_url: String,
+    /// Lowercase 64-char hex SHA-256 digest from GitHub asset `"digest"` or release notes.
+    pub expected_sha256: Option<String>,
+    /// Asset size in bytes reported by GitHub Releases API (`0` if unknown).
+    pub asset_size_bytes: u64,
+    /// Whether the release is marked as a GitHub prerelease.
+    pub is_prerelease: bool,
+}
+
+/// Outcome of querying GitHub Releases for a newer SwiftPin version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateCheckOutcome {
+    UpToDate { current_version: String },
+    Available(ReleaseInfo),
+    Failed(String),
+}
+
+/// Live progress and completion events emitted by `updater::download_and_verify_release`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateDownloadEvent {
+    Progress { downloaded: u64, total: u64 },
+    Verifying,
+    ReadyToInstall {
+        staged_path: PathBuf,
+        release: ReleaseInfo,
+    },
+    Failed(String),
+}
+
+/// Modal outcome returned by `feature_windows::open_update_dialog`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateDialogOutcome {
+    Dismissed,
+    SkipVersion(String),
+    RestartNow {
+        staged_path: PathBuf,
+        release: ReleaseInfo,
+    },
+}
+
+/// Launch configuration passed into `feature_windows::open_update_dialog`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateDialogLaunch {
+    /// Optional pre-fetched release (when launched from background auto-check).
+    /// If `None`, the dialog immediately spawns an async `updater::check_github_release`.
+    pub initial_release: Option<ReleaseInfo>,
+    /// Optional pre-downloaded and SHA-256-verified `.exe` path (for `UpdatePolicy::AutoUpgrade`).
+    pub pre_staged_path: Option<PathBuf>,
+    /// Optional explicit staging directory (defaults to `%LOCALAPPDATA%\SwiftPin\updates`).
+    pub staging_dir: Option<PathBuf>,
+}
