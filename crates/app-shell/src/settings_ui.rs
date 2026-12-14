@@ -90,7 +90,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
@@ -109,8 +109,8 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromRect,
+    MonitorFromWindow, ScreenToClient, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -131,7 +131,7 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME,
@@ -144,16 +144,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, IsWindow, IsZoomed, KillTimer, LoadCursorW,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
+    IsZoomed, KillTimer, LoadCursorW,
     PeekMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE,
-    SM_CXSCREEN,
-    SM_CYSCREEN, SPI_GETCLIENTAREAANIMATION, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SPI_GETCLIENTAREAANIMATION, SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_SETTINGCHANGE,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
     WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
@@ -1059,15 +1060,6 @@ fn resolve_ui_font_family(font_family: &str) -> &str {
         "Microsoft YaHei UI"
     } else {
         trimmed
-    }
-}
-
-fn resolve_dwrite_ui_font(font_family: &str) -> &str {
-    let resolved = resolve_ui_font_family(font_family);
-    if resolved.eq_ignore_ascii_case("Microsoft YaHei UI") {
-        "Segoe UI Variable Text"
-    } else {
-        resolved
     }
 }
 
@@ -2077,7 +2069,8 @@ struct ToastNotice {
 
 struct OpenDropdown {
     widget_idx: usize,
-    anchor_screen_rect: Rect,
+    menu_rect: Rect,
+    visible_rows: usize,
     options: Vec<String>,
     selected: usize,
     scroll_idx: usize,
@@ -2143,7 +2136,7 @@ enum WidgetKind {
         setter: fn(&mut AppConfig, usize),
     },
     ChoiceCards {
-        cards: Vec<ChoiceCardSpec>,
+        cards: Vec<(ChoiceCardSpec, Rect)>,
         selected: usize,
         action: ChoiceAction,
     },
@@ -2157,6 +2150,7 @@ enum WidgetKind {
     },
     Dropdown {
         options: Vec<String>,
+        menu_width: f32,
         selected: usize,
         setter: DropdownSetter,
     },
@@ -2182,12 +2176,13 @@ enum WidgetKind {
     },
 
     ButtonRow {
-        buttons: Vec<(String, BtnVariant, SpecialAction, f32)>,
+        buttons: Vec<(String, BtnVariant, SpecialAction, Rect)>,
     },
     StatusBanner {
         text: String,
+        text_rect: Rect,
         tone: StatusTone,
-        action_btn: Option<(String, BtnVariant, SpecialAction)>,
+        action_btn: Option<(String, BtnVariant, SpecialAction, Rect)>,
     },
     SelectableList {
         list_id: ListId,
@@ -2203,7 +2198,7 @@ enum WidgetKind {
         chips: Vec<ToggleChipSpec>,
     },
     KpiGrid {
-        tiles: Vec<KpiTileSpec>,
+        tiles: Vec<(KpiTileSpec, Rect)>,
     },
     InfoText {
         text: String,
@@ -2229,12 +2224,30 @@ enum WidgetKind {
 struct LayoutWidget {
     row_rect: Rect,
     ctrl_rect: Rect,
+    title_h: f32,
     label: String,
     desc: String,
     config_key: &'static str,
     is_dirty: bool,
     pill_tag: Option<&'static str>,
     kind: WidgetKind,
+}
+
+impl LayoutWidget {
+    fn label_rects(&self) -> (Rect, Rect) {
+        let row = self.row_rect;
+        let x = row.x + CARD_PAD_X;
+        let stacked = self.ctrl_rect.x <= x;
+        let width = if stacked { row.w - 2.0 * CARD_PAD_X } else { self.ctrl_rect.x - x - 16.0 };
+        let toolbar = matches!(self.kind, WidgetKind::ToolbarIconSizeSlider { .. });
+        let reserve = if toolbar { 162.0 } else if self.pill_tag.is_some() { 66.0 } else { 0.0 };
+        let dot = if self.is_dirty { 11.0 } else { 0.0 };
+        let y = if !stacked && self.desc.is_empty() { (row.h - self.title_h) * 0.5 } else { 8.0 };
+        let title = Rect::new(x + dot, row.y + y, width - reserve - dot, self.title_h);
+        let desc_y = title.bottom() + if toolbar { 8.0 } else { 1.0 };
+        let bottom = if stacked { self.ctrl_rect.y - 5.0 } else { row.bottom() - 9.0 };
+        (title, Rect::new(x, desc_y, width, (bottom - desc_y).max(0.0)))
+    }
 }
 
 struct CardBox {
@@ -2963,6 +2976,7 @@ impl SettingsUiState {
 
 /// Fluent declarative card & row layout builder for the right main canvas.
 struct CanvasBuilder<'a> {
+    fonts: &'a FontSet,
     x: f32,
     w: f32,
     y: f32,
@@ -2984,6 +2998,7 @@ struct CanvasBuilder<'a> {
 
 impl<'a> CanvasBuilder<'a> {
     fn new(
+        fonts: &'a FontSet,
         x: f32,
         w: f32,
         start_y: f32,
@@ -2992,6 +3007,7 @@ impl<'a> CanvasBuilder<'a> {
         search_query: &str,
     ) -> Self {
         Self {
+            fonts,
             x,
             w,
             y: start_y,
@@ -3034,7 +3050,7 @@ impl<'a> CanvasBuilder<'a> {
         } else if self.card_subtitle.is_empty() {
             42.0
         } else {
-            54.0
+            36.0 + self.fonts.desc_height(&self.card_subtitle, self.w - CARD_PAD_X * 2.0)
         };
         self.card_dividers.clear();
         self.card_row_count = 0;
@@ -3070,6 +3086,36 @@ impl<'a> CanvasBuilder<'a> {
         self.card_row_count += 1;
     }
 
+    fn stacked_header(&self, label: &str, desc: &str, reserve: f32) -> (f32, f32) {
+        if label.is_empty() {
+            return (12.0, 0.0);
+        }
+        let width = self.w - 2.0 * CARD_PAD_X;
+        // Leave room for the dirty dot even when a live edit changes the label weight.
+        let title = self.fonts.measure(label, &self.fonts.row_title_bold, width - reserve - 11.0);
+        let title_h = title.height.ceil().max(20.0);
+        let rest = if desc.is_empty() { 16.0 } else { 14.0 + self.fonts.desc_height(desc, width) };
+        (title_h + rest, title_h)
+    }
+
+    // Keep the normal right-aligned row unless the label or description needs the full width.
+    fn control_row(&self, label: &str, desc: &str, width: f32, height: f32, tag: bool) -> (Rect, Rect, f32) {
+        let inner = self.w - 2.0 * CARD_PAD_X;
+        let text_w = inner - width - 16.0;
+        let reserve = if tag { 66.0 } else { 0.0 };
+        let title_w = self.fonts.width(label, &self.fonts.row_title_bold) + 11.0 + reserve;
+        let (h, control, title_h) = if text_w < title_w || (!desc.is_empty() && text_w < 144.0) {
+            let (header, title_h) = self.stacked_header(label, desc, reserve);
+            let ctrl = Rect::new(self.x + CARD_PAD_X, self.y + header, width.min(inner), height);
+            (header + height + 10.0, ctrl, title_h)
+        } else {
+            let h = if desc.is_empty() { 50.0 } else { 40.0 + self.fonts.desc_height(desc, text_w) };
+            let ctrl = Rect::new(self.x + self.w - CARD_PAD_X - width, self.y + (h - height) * 0.5, width, height);
+            (h, ctrl, 20.0)
+        };
+        (Rect::new(self.x, self.y, self.w, h), control, title_h)
+    }
+
     fn add_toggle(
         &mut self,
         label: &str,
@@ -3098,19 +3144,12 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let row_h = if desc.is_empty() { 48.0 } else { 56.0 };
-        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let sw_w = if green_style { 40.0 } else { 44.0 };
-        let sw_h = if green_style { 22.0 } else { 24.0 };
-        let ctrl_rect = Rect::new(
-            row_rect.right() - CARD_PAD_X - sw_w,
-            self.y + (row_h - sw_h) * 0.5,
-            sw_w,
-            sw_h,
-        );
+        let (sw_w, sw_h) = if green_style { (40.0, 22.0) } else { (44.0, 24.0) };
+        let (row_rect, ctrl_rect, title_h) = self.control_row(label, desc, sw_w, sw_h, pill_tag.is_some());
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: desc.to_string(),
             config_key: key,
@@ -3122,7 +3161,7 @@ impl<'a> CanvasBuilder<'a> {
                 setter,
             },
         });
-        self.y += row_h;
+        self.y += row_rect.h;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3140,27 +3179,21 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let row_h = if desc.is_empty() { 50.0 } else { 58.0 };
-        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let est_w: f32 = options
-            .iter()
-            .map(|o| {
-                let units: f32 = o.chars().map(|c| if c.is_ascii() { 7.2 } else { 12.6 }).sum();
-                (units + 28.0).max(60.0)
-            })
-            .sum::<f32>()
-            + 8.0;
-        let seg_w = est_w.min(self.w * 0.60);
-        let seg_h = 30.0;
-        let ctrl_rect = Rect::new(
-            row_rect.right() - CARD_PAD_X - seg_w,
-            self.y + (row_h - seg_h) * 0.5,
-            seg_w,
-            seg_h,
-        );
+        let n = options.len().max(1) as f32;
+        let widest = options.iter().map(|s| self.fonts.width(s, &self.fonts.segment)).fold(0.0, f32::max);
+        let seg_w = ((widest + 16.0).max(60.0) * n + 4.0).min(self.w - 2.0 * CARD_PAD_X);
+        let cell_w = (seg_w - 4.0) / n;
+        let seg_h = if widest > cell_w {
+            options.iter().map(|s| self.fonts.measure(s, &self.fonts.segment, cell_w).height.ceil() + 12.0)
+                .fold(30.0, f32::max)
+        } else {
+            30.0
+        };
+        let (row_rect, ctrl_rect, title_h) = self.control_row(label, desc, seg_w, seg_h, false);
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: desc.to_string(),
             config_key: key,
@@ -3172,7 +3205,7 @@ impl<'a> CanvasBuilder<'a> {
                 setter,
             },
         });
-        self.y += row_h;
+        self.y += row_rect.h;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3192,19 +3225,11 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let row_h = if desc.is_empty() { 50.0 } else { 58.0 };
-        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let ctrl_w = 224.0;
-        let ctrl_h = 28.0;
-        let ctrl_rect = Rect::new(
-            row_rect.right() - CARD_PAD_X - ctrl_w,
-            self.y + (row_h - ctrl_h) * 0.5,
-            ctrl_w,
-            ctrl_h,
-        );
+        let (row_rect, ctrl_rect, title_h) = self.control_row(label, desc, 224.0, 28.0, false);
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: desc.to_string(),
             config_key: key,
@@ -3219,7 +3244,7 @@ impl<'a> CanvasBuilder<'a> {
                 setter,
             },
         });
-        self.y += row_h;
+        self.y += row_rect.h;
     }
 
     fn add_toolbar_preview_strip(&mut self) {
@@ -3233,6 +3258,7 @@ impl<'a> CanvasBuilder<'a> {
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h: 0.0,
             label: String::new(),
             desc: String::new(),
             config_key: "",
@@ -3250,13 +3276,18 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let row_h = 92.0;
+        let (header, title_h) = self.stacked_header(label, desc, 162.0);
+        let header = header + 7.0; // clear the 24 DIP readout pill
+        let width = self.w - 2.0 * CARD_PAD_X;
+        let height = if width < 354.0 { 68.0 } else { 34.0 };
+        let row_h = header + height + 10.0;
         let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let ctrl_rect = Rect::new(self.x + CARD_PAD_X, self.y + 48.0, self.w - CARD_PAD_X * 2.0, 34.0);
+        let ctrl_rect = Rect::new(self.x + CARD_PAD_X, self.y + header, width, height);
         let key = "screenshot.toolbar_modules.icon_size_px";
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: desc.to_string(),
             config_key: key,
@@ -3280,6 +3311,7 @@ impl<'a> CanvasBuilder<'a> {
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h: 0.0,
             label: String::new(),
             desc: String::new(),
             config_key: "",
@@ -3302,12 +3334,13 @@ impl<'a> CanvasBuilder<'a> {
         can_move_down: bool,
     ) {
         self.push_row_divider_if_needed();
-        let row_h = 42.0;
+        let row_h = if self.w - 2.0 * CARD_PAD_X < 390.0 { 78.0 } else { 42.0 };
         let row_rect = Rect::new(self.x, self.y, self.w, row_h);
         let ctrl_rect = Rect::new(self.x + CARD_PAD_X, self.y, self.w - CARD_PAD_X * 2.0, row_h);
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h: 0.0,
             label: String::new(),
             desc: String::new(),
             config_key: "screenshot.toolbar_modules.modules",
@@ -3338,31 +3371,26 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let row_h = if desc.is_empty() { 50.0 } else { 58.0 };
-        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let w = width.min(self.w * 0.52);
-        let h = 32.0;
-        let ctrl_rect = Rect::new(
-            row_rect.right() - CARD_PAD_X - w,
-            self.y + (row_h - h) * 0.5,
-            w,
-            h,
-        );
+        let width = options.iter().map(|s| self.fonts.width(s, &self.fonts.row_title_bold) + 46.0)
+            .fold(width, f32::max);
+        let (row_rect, ctrl_rect, title_h) = self.control_row(label, desc, width, 32.0, false);
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: desc.to_string(),
             config_key: key,
             is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
             pill_tag: None,
             kind: WidgetKind::Dropdown {
+                menu_width: width,
                 options: options.iter().map(|s| (*s).to_string()).collect(),
                 selected,
                 setter,
             },
         });
-        self.y += row_h;
+        self.y += row_rect.h;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3382,19 +3410,11 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let row_h = if desc.is_empty() { 50.0 } else { 58.0 };
-        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let w = width.min(self.w * 0.56);
-        let h = 32.0;
-        let ctrl_rect = Rect::new(
-            row_rect.right() - CARD_PAD_X - w,
-            self.y + (row_h - h) * 0.5,
-            w,
-            h,
-        );
+        let (row_rect, ctrl_rect, title_h) = self.control_row(label, desc, width, 32.0, false);
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: desc.to_string(),
             config_key: key,
@@ -3408,7 +3428,7 @@ impl<'a> CanvasBuilder<'a> {
                 masked,
             },
         });
-        self.y += row_h;
+        self.y += row_rect.h;
     }
 
     fn add_path_input(
@@ -3425,17 +3445,14 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let row_h = 84.0;
+        let (header, title_h) = self.stacked_header(label, desc, 0.0);
+        let row_h = header + 44.0;
         let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let ctrl_rect = Rect::new(
-            self.x + CARD_PAD_X,
-            self.y + 40.0,
-            self.w - CARD_PAD_X * 2.0,
-            32.0,
-        );
+        let ctrl_rect = Rect::new(self.x + CARD_PAD_X, self.y + header, self.w - 2.0 * CARD_PAD_X, 32.0);
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: desc.to_string(),
             config_key: key,
@@ -3467,23 +3484,12 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let row_h = if desc.is_empty() { 50.0 } else { 58.0 };
-        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let ctrl_w = if allow_reset_accent && !is_following_accent {
-            218.0
-        } else {
-            138.0
-        };
-        let ctrl_h = 32.0;
-        let ctrl_rect = Rect::new(
-            row_rect.right() - CARD_PAD_X - ctrl_w,
-            self.y + (row_h - ctrl_h) * 0.5,
-            ctrl_w,
-            ctrl_h,
-        );
+        let ctrl_w = if allow_reset_accent && !is_following_accent { 218.0 } else { 138.0 };
+        let (row_rect, ctrl_rect, title_h) = self.control_row(label, desc, ctrl_w, 32.0, false);
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: desc.to_string(),
             config_key: key,
@@ -3497,7 +3503,30 @@ impl<'a> CanvasBuilder<'a> {
                 is_following_accent,
             },
         });
-        self.y += row_h;
+        self.y += row_rect.h;
+    }
+
+    // Store wrapped positions once so painting and hit testing always use the same cells.
+    fn flow_row(&self, header: f32, height: f32, widths: impl Iterator<Item = f32>) -> (Rect, Vec<Rect>) {
+        let mut area = Rect::new(self.x + CARD_PAD_X, self.y + header, self.w - 2.0 * CARD_PAD_X, height);
+        let mut x = area.x;
+        let cells = widths.map(|w| {
+            let w = w.min(area.w);
+            if x > area.x && x + w > area.right() + 0.01 {
+                x = area.x;
+                area.h += height + 10.0;
+            }
+            let rect = Rect::new(x, area.bottom() - height, w, height);
+            x += w + 10.0;
+            rect
+        }).collect();
+        (area, cells)
+    }
+
+    fn tile_width(&self, count: usize, min_w: f32) -> f32 {
+        let width = self.w - 2.0 * CARD_PAD_X;
+        let cell = (width + 10.0) / count.max(1) as f32 - 10.0;
+        if cell < min_w { width } else { cell }
     }
 
     fn add_choice_cards(
@@ -3513,26 +3542,26 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let header_part = if label.is_empty() { 14.0 } else if desc.is_empty() { 38.0 } else { 52.0 };
-        let cards_h = 74.0;
-        let row_h = header_part + cards_h + 16.0;
+        let (header, title_h) = self.stacked_header(label, desc, 0.0);
+        let min_w = cards.iter().map(|c| self.fonts.width(c.title, &self.fonts.row_title_bold) + 76.0)
+            .fold(0.0, f32::max);
+        let width = self.tile_width(cards.len(), min_w);
+        let height = cards.iter().map(|c| self.fonts.desc_height(c.subtitle, width - 24.0) + 52.0)
+            .fold(74.0, f32::max);
+        let (ctrl_rect, cells) = self.flow_row(header, height, cards.iter().map(|_| width));
+        let row_h = header + ctrl_rect.h + 16.0;
         let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let ctrl_rect = Rect::new(
-            self.x + CARD_PAD_X,
-            self.y + header_part,
-            self.w - CARD_PAD_X * 2.0,
-            cards_h,
-        );
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: desc.to_string(),
             config_key: key,
             is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
             pill_tag: None,
             kind: WidgetKind::ChoiceCards {
-                cards,
+                cards: cards.into_iter().zip(cells).collect(),
                 selected,
                 action,
             },
@@ -3545,7 +3574,7 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let header_h = if desc.is_empty() { 36.0 } else { 50.0 };
+        let (header_h, title_h) = self.stacked_header(label, desc, 0.0);
         let inner_w = self.w - CARD_PAD_X * 2.0;
         // Compute wrapping rows for chip heights
         let mut cx = 0.0f32;
@@ -3568,6 +3597,7 @@ impl<'a> CanvasBuilder<'a> {
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: desc.to_string(),
             config_key: "",
@@ -3590,17 +3620,15 @@ impl<'a> CanvasBuilder<'a> {
             }
         }
         self.push_row_divider_if_needed();
-        let row_h = 54.0;
+        let (ctrl_rect, cells) = self.flow_row(11.0, 32.0, buttons.iter().map(|b| b.3));
+        let buttons = buttons.into_iter().zip(cells)
+            .map(|((label, variant, action, _), rect)| (label, variant, action, rect)).collect();
+        let row_h = ctrl_rect.h + 22.0;
         let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let ctrl_rect = Rect::new(
-            self.x + CARD_PAD_X,
-            self.y + 11.0,
-            self.w - CARD_PAD_X * 2.0,
-            32.0,
-        );
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h: 0.0,
             label: String::new(),
             desc: String::new(),
             config_key: "",
@@ -3626,17 +3654,27 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let row_h = 54.0;
+        let width = self.w - 2.0 * CARD_PAD_X;
+        let button_w = action_btn.as_ref().map_or(0.0, |(label, _, _)| {
+            (self.fonts.width(label, &self.fonts.body_center) + 24.0).max(94.0).min(width - 12.0)
+        });
+        let stacked = button_w > 0.0 && width - button_w < 160.0;
+        let text_w = width - if stacked || action_btn.is_none() { 37.0 } else { 41.0 + button_w };
+        let text_h = (self.fonts.desc_height(&text, text_w) + 12.0).max(36.0);
+        let height = text_h + if stacked { 32.0 } else { 0.0 };
+        let row_h = height + 18.0;
         let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let ctrl_rect = Rect::new(
-            self.x + CARD_PAD_X,
-            self.y + 9.0,
-            self.w - CARD_PAD_X * 2.0,
-            36.0,
-        );
+        let ctrl_rect = Rect::new(self.x + CARD_PAD_X, self.y + 9.0, width, height);
+        let text_rect = Rect::new(ctrl_rect.x + 25.0, ctrl_rect.y, text_w, text_h);
+        let action_btn = action_btn.map(|(label, variant, action)| {
+            let y = if stacked { text_rect.bottom() } else { ctrl_rect.y + (height - 28.0) * 0.5 };
+            let rect = Rect::new(ctrl_rect.right() - 6.0 - button_w, y, button_w, 28.0);
+            (label, variant, action, rect)
+        });
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h: 0.0,
             label: String::new(),
             desc: String::new(),
             config_key: "",
@@ -3644,6 +3682,7 @@ impl<'a> CanvasBuilder<'a> {
             pill_tag: None,
             kind: WidgetKind::StatusBanner {
                 text,
+                text_rect,
                 tone,
                 action_btn,
             },
@@ -3658,6 +3697,7 @@ impl<'a> CanvasBuilder<'a> {
         row_h: f32,
     ) {
         self.push_row_divider_if_needed();
+        let row_h = if self.w - 2.0 * CARD_PAD_X < 470.0 { 62.0 } else { row_h };
         let list_h = (items.len().max(1) as f32 * row_h) + 8.0;
         let row_h_total = list_h + 20.0;
         let row_rect = Rect::new(self.x, self.y, self.w, row_h_total);
@@ -3670,6 +3710,7 @@ impl<'a> CanvasBuilder<'a> {
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h: 0.0,
             label: String::new(),
             desc: String::new(),
             config_key: "",
@@ -3685,7 +3726,9 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let header_h = if label.is_empty() { 12.0 } else { 36.0 };
+        let (header_h, title_h) = self.stacked_header(label, "", 0.0);
+        let width = self.w - 2.0 * CARD_PAD_X - 24.0;
+        let height = height.max(self.fonts.measure(&text, &self.fonts.mono, width).height.ceil() + 20.0);
         let row_h = header_h + height + 14.0;
         let row_rect = Rect::new(self.x, self.y, self.w, row_h);
         let ctrl_rect = Rect::new(
@@ -3697,6 +3740,7 @@ impl<'a> CanvasBuilder<'a> {
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: String::new(),
             config_key: "",
@@ -3713,23 +3757,24 @@ impl<'a> CanvasBuilder<'a> {
 
     fn add_kpi_grid(&mut self, tiles: Vec<KpiTileSpec>) {
         self.push_row_divider_if_needed();
-        let row_h = 104.0;
+        let min_w = tiles.iter().map(|t| {
+            let value = format!("{} {}", t.value, t.unit);
+            self.fonts.width(t.label, &self.fonts.desc).max(self.fonts.width(&value, &self.fonts.kpi_num)) + 30.0
+        }).fold(0.0, f32::max);
+        let width = self.tile_width(tiles.len(), min_w);
+        let (ctrl_rect, cells) = self.flow_row(14.0, 76.0, tiles.iter().map(|_| width));
+        let row_h = ctrl_rect.h + 28.0;
         let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let ctrl_rect = Rect::new(
-            self.x + CARD_PAD_X,
-            self.y + 14.0,
-            self.w - CARD_PAD_X * 2.0,
-            76.0,
-        );
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h: 0.0,
             label: String::new(),
             desc: String::new(),
             config_key: "",
             is_dirty: false,
             pill_tag: None,
-            kind: WidgetKind::KpiGrid { tiles },
+            kind: WidgetKind::KpiGrid { tiles: tiles.into_iter().zip(cells).collect() },
         });
         self.y += row_h;
     }
@@ -3740,8 +3785,10 @@ impl<'a> CanvasBuilder<'a> {
             return;
         }
         self.push_row_divider_if_needed();
-        let text_h = (lines.max(1) as f32) * 19.0 + 4.0;
-        let header_h = if label.is_empty() { 12.0 } else { 34.0 };
+        let fmt = if mono { &self.fonts.mono } else { &self.fonts.body };
+        let measured = self.fonts.measure(&text, fmt, self.w - 2.0 * CARD_PAD_X);
+        let text_h = ((lines.max(1) as f32) * 19.0).max(measured.height.ceil()) + 4.0;
+        let (header_h, title_h) = self.stacked_header(label, "", 0.0);
         let row_h = header_h + text_h + 12.0;
         let row_rect = Rect::new(self.x, self.y, self.w, row_h);
         let ctrl_rect = Rect::new(
@@ -3753,6 +3800,7 @@ impl<'a> CanvasBuilder<'a> {
         self.widgets.push(LayoutWidget {
             row_rect,
             ctrl_rect,
+            title_h,
             label: label.to_string(),
             desc: String::new(),
             config_key: "",
@@ -3764,6 +3812,13 @@ impl<'a> CanvasBuilder<'a> {
     }
 }
 
+fn path_input_rects(cr: Rect) -> (Rect, Rect, Rect) {
+    let open = Rect::new(cr.right() - 66.0, cr.y, 66.0, cr.h);
+    let browse = Rect::new(open.x - 78.0, cr.y, 70.0, cr.h);
+    (Rect::new(cr.x, cr.y, browse.x - cr.x - 8.0, cr.h), browse, open)
+}
+
+
 fn chip_width(label: &str) -> f32 {
     let units: f32 = label
         .chars()
@@ -3772,19 +3827,23 @@ fn chip_width(label: &str) -> f32 {
     (units + 34.0).max(68.0)
 }
 
-/// Builds the complete chrome + active tab (or search results) layout for `(win_w, win_h)` in DIPs.
+#[cfg(test)]
 fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLayout {
-    let sidebar_pane = Rect::new(
-        SHELL_PAD,
-        SHELL_PAD,
-        SIDEBAR_W,
-        (win_h - SHELL_PAD * 2.0).max(200.0),
-    );
+    let factory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.unwrap();
+    let fonts = FontSet::create(&factory, &state.config.appearance.theme_font).unwrap();
+    layout_with_fonts(state, win_w, win_h, &fonts)
+}
+
+/// Builds the complete chrome + active tab (or search results) layout for `(win_w, win_h)` in DIPs.
+fn layout_with_fonts(state: &SettingsUiState, win_w: f32, win_h: f32, fonts: &FontSet) -> PageLayout {
+    // Preserve the full navigation labels until only the tab icons fit alongside the controls.
+    let sidebar_w = if win_w < 600.0 { 56.0 } else { (win_w - 566.0).clamp(176.0, SIDEBAR_W) };
+    let sidebar_pane = Rect::new(SHELL_PAD, SHELL_PAD, sidebar_w, win_h - SHELL_PAD * 2.0);
     let main_x = sidebar_pane.right() + PANE_GAP;
     let main_pane = Rect::new(
         main_x,
         SHELL_PAD,
-        (win_w - main_x - SHELL_PAD).max(320.0),
+        win_w - main_x - SHELL_PAD,
         sidebar_pane.h,
     );
 
@@ -3799,7 +3858,7 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
         sidebar_pane.x,
         brand_rect.bottom(),
         sidebar_pane.w,
-        (sidebar_footer.y - brand_rect.bottom()).max(80.0),
+        sidebar_footer.y - brand_rect.bottom(),
     );
 
     // 13 Sidebar Nav Item rects (in sidebar scroll coordinates)
@@ -3818,10 +3877,11 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
     }
     let nav_content_h = ny + 6.0;
 
+    let footer_w = if sidebar_w < SIDEBAR_W { 40.0 } else { 62.0 };
     let footer_theme_btn = Rect::new(
-        sidebar_footer.right() - 74.0,
+        sidebar_footer.right() - footer_w - if sidebar_w < SIDEBAR_W { 8.0 } else { 12.0 },
         sidebar_footer.y + 8.0,
-        62.0,
+        footer_w,
         24.0,
     );
 
@@ -3837,18 +3897,18 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
         main_pane.x,
         topbar_rect.bottom(),
         main_pane.w,
-        (bottom_bar.y - topbar_rect.bottom()).max(100.0),
+        bottom_bar.y - topbar_rect.bottom(),
     );
 
     // Topbar right cluster: [Search] [Theme Seg: 跟随|浅色|深色] | [─] [▢] [×]
-    let cap_sz = 32.0;
+    let cap_sz = if main_pane.w < 390.0 { 26.0 } else { 32.0 };
     let cap_gap = 2.0;
     let cap_y = topbar_rect.y + (TOPBAR_H - cap_sz) * 0.5;
     let caption_close = Rect::new(topbar_rect.right() - 8.0 - cap_sz, cap_y, cap_sz, cap_sz);
     let caption_max = Rect::new(caption_close.x - cap_gap - cap_sz, cap_y, cap_sz, cap_sz);
     let caption_min = Rect::new(caption_max.x - cap_gap - cap_sz, cap_y, cap_sz, cap_sz);
 
-    let seg_w = 132.0;
+    let seg_w = (main_pane.w - 280.0).clamp(96.0, 132.0);
     let seg_h = 28.0;
     let topbar_theme_track = Rect::new(
         caption_min.x - 16.0 - seg_w,
@@ -3863,7 +3923,8 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
         Rect::new(topbar_theme_track.x + 2.0 + one_seg_w * 2.0, topbar_theme_track.y + 2.0, one_seg_w, seg_h - 4.0),
     ];
 
-    let search_w = (main_pane.w - 460.0).clamp(136.0, 212.0);
+    let search_w = (main_pane.w - 460.0).clamp(136.0, 212.0)
+        .min(topbar_theme_track.x - main_pane.x - 22.0);
     let search_h = 28.0;
     let search_rect = Rect::new(
         topbar_theme_track.x - 10.0 - search_w,
@@ -3884,15 +3945,22 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
 
     // Bottom Sticky Bar Buttons
     let b_y = bottom_bar.y + (BOTTOM_BAR_H - 32.0) * 0.5;
-    let btn_restore_page = Rect::new(bottom_bar.x + 20.0, b_y, 108.0, 32.0);
-    let btn_restore_all = Rect::new(btn_restore_page.right() + 8.0, b_y, 108.0, 32.0);
-
-    let btn_ok = Rect::new(bottom_bar.right() - 20.0 - 88.0, b_y, 88.0, 32.0);
-    let btn_apply = Rect::new(btn_ok.x - 8.0 - 78.0, b_y, 78.0, 32.0);
-    let btn_cancel = Rect::new(btn_apply.x - 8.0 - 78.0, b_y, 78.0, 32.0);
+    let (pad, gap, restore_w, action_w, ok_w) = if bottom_bar.w >= 536.0 {
+        (20.0, 8.0, 108.0, 78.0, 88.0)
+    } else {
+        let restore = (bottom_bar.w * 0.23).clamp(82.0, 104.0);
+        let action = ((bottom_bar.w - restore * 2.0 - 40.0) / 3.0).min(76.0);
+        (8.0, 6.0, restore, action, action)
+    };
+    let btn_restore_page = Rect::new(bottom_bar.x + pad, b_y, restore_w, 32.0);
+    let btn_restore_all = Rect::new(btn_restore_page.right() + gap, b_y, restore_w, 32.0);
+    let btn_ok = Rect::new(bottom_bar.right() - pad - ok_w, b_y, ok_w, 32.0);
+    let btn_apply = Rect::new(btn_ok.x - gap - action_w, b_y, action_w, 32.0);
+    let btn_cancel = Rect::new(btn_apply.x - gap - action_w, b_y, action_w, 32.0);
 
     // Content column centered inside viewport (max-w 896 DIP)
-    let avail_w = (content_viewport.w - CANVAS_PAD_X * 2.0).max(260.0);
+    let pad_x = if main_pane.w < 536.0 { 12.0 } else { CANVAS_PAD_X };
+    let avail_w = content_viewport.w - pad_x * 2.0;
     let col_w = avail_w.min(CONTENT_MAX_W);
     let col_x = content_viewport.x + (content_viewport.w - col_w) * 0.5;
 
@@ -3904,7 +3972,7 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
         .unwrap_or(&SETTINGS_TABS[0]);
     let visual = tab_visual_meta(state.active_tab);
 
-    let hero = HeroHeader {
+    let mut hero = HeroHeader {
         rect: Rect::new(col_x, CANVAS_PAD_Y, col_w, 50.0),
         icon: visual.icon,
         title: if state.search_query.trim().is_empty() {
@@ -3924,8 +3992,9 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
         },
     };
 
+    hero.rect.h = 30.0 + fonts.desc_height(&hero.subtitle, col_w - 60.0).max(20.0);
     let start_y = hero.rect.bottom() + 18.0;
-    let mut b = CanvasBuilder::new(col_x, col_w, start_y, &dirty_keys, bold_dirty, &state.search_query);
+    let mut b = CanvasBuilder::new(fonts, col_x, col_w, start_y, dirty_keys, bold_dirty, &state.search_query);
 
     populate_tab_cards(state, state.active_tab, &mut b);
     if !state.search_query.trim().is_empty() {
@@ -4775,7 +4844,7 @@ fn build_tab_appearance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     b.begin_card("主题配色与字体", "点击任意色块胶囊可调起原生取色器即时预览", None);
     b.add_text_input(
         "主题界面字体",
-        "默认在 Win11 下自动采用 Segoe UI Variable + 微软雅黑混排",
+        "默认使用 Microsoft YaHei UI，重新打开设置后生效",
         "appearance.theme_font",
         InputId::ThemeFont,
         a.theme_font.clone(),
@@ -5015,10 +5084,10 @@ fn toolbar_icon_slider_geometry(ctrl_rect: Rect) -> (Rect, [(u8, &'static str, R
     let chip_h = 26.0;
     let chip_gap = 6.0;
     let chips_total = chip_w * 4.0 + chip_gap * 3.0;
-    let cy = ctrl_rect.y + (ctrl_rect.h - chip_h) * 0.5;
-    let chips_x = (ctrl_rect.right() - chips_total).max(ctrl_rect.x + 120.0);
-    let track_w = (chips_x - ctrl_rect.x - 18.0).max(80.0);
-    let track_rect = Rect::new(ctrl_rect.x, ctrl_rect.y, track_w, ctrl_rect.h);
+    let cy = ctrl_rect.bottom() - 17.0 - chip_h * 0.5;
+    let chips_x = ctrl_rect.right() - chips_total;
+    let track_w = if ctrl_rect.h > 34.0 { ctrl_rect.w } else { chips_x - ctrl_rect.x - 18.0 };
+    let track_rect = Rect::new(ctrl_rect.x, ctrl_rect.y, track_w, 34.0);
     let chips = [
         (
             TOOLBAR_ICON_QUICK_CHIPS[0].0,
@@ -5049,7 +5118,7 @@ fn toolbar_icon_slider_geometry(ctrl_rect: Rect) -> (Rect, [(u8, &'static str, R
 fn toolbar_module_row_geometry(row_rect: Rect) -> (Rect, Rect, Rect, Rect, [Rect; 3], Rect, Rect) {
     let x0 = row_rect.x + CARD_PAD_X;
     let x1 = row_rect.right() - CARD_PAD_X;
-    let cy = row_rect.y + row_rect.h * 0.5;
+    let cy = row_rect.bottom() - 21.0;
 
     let btn_sz = 26.0;
     let down_btn = Rect::new(x1 - btn_sz, cy - btn_sz * 0.5, btn_sz, btn_sz);
@@ -5065,13 +5134,12 @@ fn toolbar_module_row_geometry(row_rect: Rect) -> (Rect, Rect, Rect, Rect, [Rect
         Rect::new(seg_track.x + 2.0 + sw * 2.0, seg_track.y + 2.0, sw, seg_h - 4.0),
     ];
 
-    let badge = Rect::new(x0, cy - 13.0, 26.0, 26.0);
+    let badge = Rect::new(x0, row_rect.y + 8.0, 26.0, 26.0);
     let name_x = badge.right() + 10.0;
-    let name_w = 122.0f32.min((seg_track.x - name_x - 8.0).max(60.0));
-    let name_rect = Rect::new(name_x, row_rect.y, name_w, row_rect.h);
+    let end = if row_rect.h > 42.0 { x1 } else { seg_track.x };
+    let name_rect = Rect::new(name_x, row_rect.y, 122.0, 42.0);
     let kbd_x = name_rect.right() + 6.0;
-    let kbd_w = (seg_track.x - kbd_x - 10.0).max(0.0);
-    let kbd_rect = Rect::new(kbd_x, row_rect.y, kbd_w, row_rect.h);
+    let kbd_rect = Rect::new(kbd_x, row_rect.y, (end - kbd_x - 10.0).max(0.0), 42.0);
 
     (badge, name_rect, kbd_rect, seg_track, segs, up_btn, down_btn)
 }
@@ -6620,6 +6688,7 @@ fn build_tab_performance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
 // ============================================================================
 
 struct FontSet {
+    factory: IDWriteFactory,
     hero_title: IDWriteTextFormat,
     card_title: IDWriteTextFormat,
     row_title: IDWriteTextFormat,
@@ -6633,6 +6702,7 @@ struct FontSet {
     desc: IDWriteTextFormat,
     small_med: IDWriteTextFormat,
     small_center: IDWriteTextFormat,
+    segment: IDWriteTextFormat,
     pill: IDWriteTextFormat,
     mono: IDWriteTextFormat,
     mono_med: IDWriteTextFormat,
@@ -6642,8 +6712,30 @@ struct FontSet {
 }
 
 impl FontSet {
+    // Measure at the same DIP width and with the same font fallback as DrawText.
+    fn measure(&self, text: &str, fmt: &IDWriteTextFormat, width: f32) -> DWRITE_TEXT_METRICS {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if !text.is_empty() {
+            let utf16: Vec<_> = text.encode_utf16().collect();
+            unsafe {
+                if let Ok(layout) = self.factory.CreateTextLayout(&utf16, fmt, width.max(1.0), 65536.0) {
+                    let _ = layout.GetMetrics(&mut metrics);
+                }
+            }
+        }
+        metrics
+    }
+
+    fn width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
+        self.measure(text, fmt, 65536.0).width.ceil()
+    }
+
+    fn desc_height(&self, text: &str, width: f32) -> f32 {
+        self.measure(text, &self.desc, width).height.ceil().max(18.0)
+    }
+
     fn create(dwrite: &IDWriteFactory, ui_font_pref: &str) -> Result<Self, SettingsUiError> {
-        let ui_fam = resolve_dwrite_ui_font(ui_font_pref);
+        let ui_fam = resolve_ui_font_family(ui_font_pref);
         let mono_fam = "Cascadia Mono";
         let mk = |fam: &str,
                   size: f32,
@@ -6696,18 +6788,20 @@ impl FontSet {
         };
 
         Ok(Self {
+            factory: dwrite.clone(),
             hero_title: mk(ui_fam, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
             card_title: mk(ui_fam, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-            row_title: mk(ui_fam, 13.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-            row_title_bold: mk(ui_fam, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            row_title: mk(ui_fam, 13.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            row_title_bold: mk(ui_fam, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
             brand_title: mk(ui_fam, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             nav_regular: mk(ui_fam, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             nav_active: mk(ui_fam, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             body: mk(ui_fam, 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?,
             body_med: mk(ui_fam, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             body_center: mk(ui_fam, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-            desc: mk(ui_fam, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            desc: mk(ui_fam, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
             small_med: mk(ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            segment: mk(ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
             small_center: mk(ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             pill: mk(ui_fam, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             mono: mk(mono_fam, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?,
@@ -7707,16 +7801,24 @@ unsafe fn draw_toolbar_live_preview_strip(
             &D2D1_ELLIPSE { point: d2d_pt!(stage.x + 14.0, stage.y + 13.0), radiusX: 3.0, radiusY: 3.0 },
             cache.brush(theme.accent),
         );
-        let meta_left = format!("实时预览 · 主栏 {} 项 · 更多 {} 项", visible.len(), more_count);
+        let pill_w = if stage.w < 296.0 { 104.0 } else { 152.0 };
+        let meta_left = if stage.w < 378.0 {
+            format!("主栏 {} · 更多 {}", visible.len(), more_count)
+        } else {
+            format!("实时预览 · 主栏 {} 项 · 更多 {} 项", visible.len(), more_count)
+        };
         cache.draw_text(
             rt,
             &meta_left,
-            &fonts.desc,
-            Rect::new(stage.x + 22.0, stage.y + 4.0, stage.w * 0.55, 18.0),
+            &fonts.small_med,
+            Rect::new(stage.x + 24.0, stage.y + 4.0, stage.w - pill_w - 36.0, 18.0),
             theme.text_muted,
         );
-        let meta_right = format!("图标 {icon_u8} px · 按钮 {cell_u8}×{cell_u8}");
-        let pill_w = 152.0;
+        let meta_right = if stage.w < 296.0 {
+            format!("{icon_u8} px · {cell_u8}×{cell_u8}")
+        } else {
+            format!("图标 {icon_u8} px · 按钮 {cell_u8}×{cell_u8}")
+        };
         let pill_r = Rect::new(stage.right() - pill_w - 8.0, stage.y + 4.0, pill_w, 18.0);
         rt.FillRoundedRectangle(&pill_r.to_rounded(9.0), cache.brush(theme.accent_soft));
         cache.draw_tabular_text(rt, dwrite, fonts, &meta_right, &fonts.pill, pill_r, theme.accent);
@@ -7990,6 +8092,10 @@ unsafe fn draw_kbd_chord(
     };
 
     unsafe {
+        if total_w > area.w {
+            cache.draw_text(rt, trimmed, &fonts.mono_center, area, fg_col);
+            return;
+        }
         for (i, (tok, w)) in tokens.iter().zip(widths.iter()).enumerate() {
             let cap = Rect::new(cx, cap_y, *w, cap_h);
             if !is_empty {
@@ -8086,11 +8192,16 @@ fn paint_settings_frame(
         };
         let ver_r = Rect::new(layout.brand_rect.right() - 10.0 - version_w, layout.brand_rect.y + 14.0, version_w, 20.0);
         let title_x = logo_r.right() + 9.0;
-        let brand_txt_r = Rect::new(title_x, layout.brand_rect.y, ver_r.x - title_x - 4.0, TOPBAR_H);
+        let brand_right = if sb.w >= SIDEBAR_W {
+            rt.FillRoundedRectangle(&ver_r.to_rounded(6.0), cache.brush(theme.panel_alt));
+            rt.DrawRoundedRectangle(&ver_r.inset(0.5, 0.5).to_rounded(5.5), cache.brush(theme.card_border), 0.85, None);
+            cache.draw_text(rt, APP_VERSION_TAG, version_font, ver_r, theme.text_subtle);
+            ver_r.x - 4.0
+        } else {
+            sb.right() - 8.0
+        };
+        let brand_txt_r = Rect::new(title_x, layout.brand_rect.y, brand_right - title_x, TOPBAR_H);
         cache.draw_text(rt, "瞬贴 SwiftPin", &fonts.brand_title, brand_txt_r, theme.text_ink);
-        rt.FillRoundedRectangle(&ver_r.to_rounded(6.0), cache.brush(theme.panel_alt));
-        rt.DrawRoundedRectangle(&ver_r.inset(0.5, 0.5).to_rounded(5.5), cache.brush(theme.card_border), 0.85, None);
-        cache.draw_text(rt, APP_VERSION_TAG, version_font, ver_r, theme.text_subtle);
 
         // Brand bottom hairline
         let brand_div_y = snap(layout.brand_rect.bottom(), scale);
@@ -8130,7 +8241,10 @@ fn paint_settings_frame(
             let badge_r = Rect::new(nav_r.x + 8.0, nav_r.y + (nav_r.h - 22.0) * 0.5, 22.0, 22.0);
             draw_mac_icon_badge(rt, cache, badge_r, 6.0, meta.icon, scale);
 
-            let label_r = Rect::new(badge_r.right() + 10.0, nav_r.y, nav_r.right() - badge_r.right() - 22.0, nav_r.h);
+            if sb.w < 100.0 {
+                continue;
+            }
+            let label_r = Rect::new(badge_r.right() + 8.0, nav_r.y, nav_r.right() - badge_r.right() - 24.0, nav_r.h);
             let (fmt, col) = if is_active {
                 (&fonts.nav_active, theme.text_ink)
             } else if is_hover {
@@ -8163,8 +8277,9 @@ fn paint_settings_frame(
             None,
         );
         let mod_count = dirty_keys.len();
-        let status_pill = Rect::new(layout.sidebar_footer.x + 12.0, layout.sidebar_footer.y + 8.0, 118.0, 24.0);
-        if mod_count > 0 {
+        let status_w = (layout.footer_theme_btn.x - sb.x - 18.0).min(118.0);
+        let status_pill = Rect::new(sb.x + 12.0, layout.sidebar_footer.y + 8.0, status_w, 24.0);
+        if status_w >= 88.0 && mod_count > 0 {
             rt.FillRoundedRectangle(&status_pill.to_rounded(12.0), cache.brush(theme.accent_soft));
             rt.DrawRoundedRectangle(&status_pill.inset(0.5, 0.5).to_rounded(11.5), cache.brush(theme.accent.with_alpha(0.32)), 0.85, None);
             rt.FillEllipse(
@@ -8177,7 +8292,7 @@ fn paint_settings_frame(
             );
             let txt_r = Rect::new(status_pill.x + 18.0, status_pill.y, status_pill.w - 22.0, status_pill.h);
             cache.draw_text(rt, &format!("已修改 {mod_count} 项"), &fonts.small_med, txt_r, theme.accent);
-        } else {
+        } else if status_w >= 88.0 {
             rt.FillRoundedRectangle(&status_pill.to_rounded(12.0), cache.brush(theme.panel_alt));
             rt.DrawRoundedRectangle(&status_pill.inset(0.5, 0.5).to_rounded(11.5), cache.brush(theme.card_border), 0.85, None);
             cache.draw_text(rt, "默认配置", &fonts.small_center, status_pill, theme.text_subtle);
@@ -8226,17 +8341,19 @@ fn paint_settings_frame(
             .unwrap_or(&SETTINGS_TABS[0]);
         let active_meta = tab_visual_meta(state.active_tab);
         let mini_badge = Rect::new(tb.x + 18.0, tb.y + 12.0, 24.0, 24.0);
-        draw_mac_icon_badge(rt, cache, mini_badge, 7.0, active_meta.icon, scale);
-        cache.draw_text(rt, "设置", &fonts.body_med, Rect::new(mini_badge.right() + 10.0, tb.y, 32.0, TOPBAR_H), theme.text_subtle);
-        cache.draw_text(rt, "/", &fonts.body_med, Rect::new(mini_badge.right() + 40.0, tb.y, 14.0, TOPBAR_H), theme.text_subtle);
-        let crumb_w = (layout.search_rect.x - (mini_badge.right() + 56.0) - 10.0).max(60.0);
-        cache.draw_text(
-            rt,
-            active_info.title_zh,
-            &fonts.brand_title,
-            Rect::new(mini_badge.right() + 54.0, tb.y, crumb_w, TOPBAR_H),
-            theme.text_ink,
-        );
+        let crumb_w = layout.search_rect.x - tb.x - 10.0;
+        if crumb_w >= 42.0 {
+            draw_mac_icon_badge(rt, cache, mini_badge, 7.0, active_meta.icon, scale);
+        }
+        if crumb_w >= 208.0 {
+            cache.draw_text(rt, "设置", &fonts.body_med, Rect::new(mini_badge.right() + 10.0, tb.y, 32.0, TOPBAR_H), theme.text_subtle);
+            cache.draw_text(rt, "/", &fonts.body_med, Rect::new(mini_badge.right() + 40.0, tb.y, 14.0, TOPBAR_H), theme.text_subtle);
+        }
+        let title_offset = if crumb_w >= 208.0 { 96.0 } else { 52.0 };
+        if crumb_w >= title_offset + 112.0 {
+            cache.draw_text(rt, active_info.title_zh, &fonts.brand_title,
+                Rect::new(tb.x + title_offset, tb.y, crumb_w - title_offset, TOPBAR_H), theme.text_ink);
+        }
 
         // Topbar Search Input Pill
         let sr = layout.search_rect;
@@ -8258,7 +8375,8 @@ fn paint_settings_frame(
         let stxt_r = Rect::new(sr.x + 26.0, sr.y, sr.w - if layout.search_clear_rect.is_some() { 50.0 } else { 34.0 }, sr.h);
         let search_val = state.draft_override(InputId::SearchQuery).unwrap_or(&state.search_query);
         if search_val.is_empty() && !search_focused {
-            cache.draw_text(rt, "搜索设置项...", &fonts.small_med, stxt_r, theme.text_subtle);
+            let placeholder = if stxt_r.w < 80.0 { "搜索" } else { "搜索设置项..." };
+            cache.draw_text(rt, placeholder, &fonts.small_med, stxt_r, theme.text_subtle);
         } else {
             if search_focused && state.input_select_all && !search_val.is_empty() {
                 rt.FillRoundedRectangle(&stxt_r.inset(0.0, 4.0).to_rounded(4.0), cache.brush(theme.accent_soft));
@@ -8369,7 +8487,7 @@ fn paint_settings_frame(
         if hero_r.bottom() >= vp.y - 10.0 && hero_r.y <= vp.bottom() + 10.0 {
             let badge_r = Rect::new(hero_r.x, hero_r.y + 3.0, 44.0, 44.0);
             draw_mac_icon_badge(rt, cache, badge_r, 13.0, layout.hero.icon, scale);
-            let title_r = Rect::new(badge_r.right() + 14.0, hero_r.y + 2.0, hero_r.w - 160.0, 26.0);
+            let title_r = Rect::new(badge_r.right() + 14.0, hero_r.y + 2.0, hero_r.w - 60.0 - layout.hero.badge.map_or(0.0, chip_width), 27.0);
             cache.draw_text(rt, &layout.hero.title, &fonts.hero_title, title_r, theme.text_ink);
             if let Some(badge) = layout.hero.badge {
                 let bw = chip_width(badge) - 10.0;
@@ -8378,7 +8496,7 @@ fn paint_settings_frame(
                 rt.DrawRoundedRectangle(&bp.inset(0.5, 0.5).to_rounded(10.5), cache.brush(theme.accent.with_alpha(0.35)), 0.85, None);
                 cache.draw_text(rt, badge, &fonts.pill, bp, theme.accent);
             }
-            let sub_r = Rect::new(badge_r.right() + 14.0, hero_r.y + 29.0, hero_r.w - 60.0, 20.0);
+            let sub_r = Rect::new(badge_r.right() + 14.0, hero_r.y + 29.0, hero_r.w - 60.0, hero_r.h - 30.0);
             cache.draw_text(rt, &layout.hero.subtitle, &fonts.desc, sub_r, theme.text_muted);
         }
 
@@ -8400,12 +8518,13 @@ fn paint_settings_frame(
             draw_glass_specular_top(rt, cache, cr, CARD_RX, theme.card_top_hl, scale);
 
             if card.header_h > 0.0 {
+                let title_w = cr.w - CARD_PAD_X * 2.0 - card.badge.map_or(0.0, chip_width);
                 if card.subtitle.is_empty() {
-                    let tr = Rect::new(cr.x + CARD_PAD_X, cr.y, cr.w - CARD_PAD_X * 2.0 - 90.0, card.header_h);
+                    let tr = Rect::new(cr.x + CARD_PAD_X, cr.y, title_w, card.header_h);
                     cache.draw_text(rt, &card.title, &fonts.card_title, tr, theme.text_ink);
                 } else {
-                    let tr = Rect::new(cr.x + CARD_PAD_X, cr.y + 9.0, cr.w - CARD_PAD_X * 2.0 - 96.0, 20.0);
-                    let sr = Rect::new(cr.x + CARD_PAD_X, cr.y + 29.0, cr.w - CARD_PAD_X * 2.0, 18.0);
+                    let tr = Rect::new(cr.x + CARD_PAD_X, cr.y + 9.0, title_w, 20.0);
+                    let sr = Rect::new(cr.x + CARD_PAD_X, cr.y + 29.0, cr.w - CARD_PAD_X * 2.0, card.header_h - 36.0);
                     cache.draw_text(rt, &card.title, &fonts.card_title, tr, theme.text_ink);
                     cache.draw_text(rt, &card.subtitle, &fonts.desc, sr, theme.text_subtle);
                 }
@@ -8443,71 +8562,24 @@ fn paint_settings_frame(
                 rt.FillRectangle(&rr.inset(1.0, 0.5).to_d2d(), cache.brush(theme.row_hover));
             }
 
-            let full_width_widget = matches!(
-                w.kind,
-                WidgetKind::ChoiceCards { .. }
-                    | WidgetKind::PathInput { .. }
-                    | WidgetKind::ToggleChips { .. }
-                    | WidgetKind::CodeBox { .. }
-                    | WidgetKind::InfoText { .. }
-                    | WidgetKind::ToolbarIconSizeSlider { .. }
-            );
             if !w.label.is_empty() {
-                let mut lx = rr.x + CARD_PAD_X;
-                let max_lw = if full_width_widget {
-                    rr.w - CARD_PAD_X * 2.0
-                } else {
-                    (cr.x - lx - 16.0).max(80.0)
-                };
+                let (title, desc) = w.label_rects();
+                let tr = title.offset_y(scroll_off);
                 if w.is_dirty {
-                    let dot_y = if full_width_widget {
-                        rr.y + 18.0
-                    } else if w.desc.is_empty() {
-                        rr.y + rr.h * 0.5
-                    } else {
-                        rr.y + 19.0
-                    };
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
-                            point: d2d_pt!(lx + 3.0, dot_y),
+                            point: d2d_pt!(tr.x - 8.0, tr.y + tr.h * 0.5),
                             radiusX: 3.0,
                             radiusY: 3.0,
                         },
                         cache.brush(theme.accent),
                     );
-                    lx += 11.0;
                 }
-                let lbl_fmt = if w.is_dirty { &fonts.row_title_bold } else { &fonts.row_title };
-                if full_width_widget {
-                    let right_reserve = if matches!(w.kind, WidgetKind::ToolbarIconSizeSlider { .. }) {
-                        162.0
-                    } else {
-                        0.0
-                    };
-                    let tr = Rect::new(lx, rr.y + 8.0, (max_lw - right_reserve).max(80.0), 20.0);
-                    cache.draw_text(rt, &w.label, lbl_fmt, tr, theme.text_ink);
-                    if !w.desc.is_empty() {
-                        let dr = Rect::new(
-                            rr.x + CARD_PAD_X,
-                            rr.y + 27.0,
-                            (rr.w - CARD_PAD_X * 2.0 - right_reserve).max(80.0),
-                            18.0,
-                        );
-                        cache.draw_text(rt, &w.desc, &fonts.desc, dr, theme.text_subtle);
-                    }
-                } else if w.desc.is_empty() {
-                    let tr = Rect::new(lx, rr.y, max_lw, rr.h);
-                    cache.draw_text(rt, &w.label, lbl_fmt, tr, theme.text_ink);
-                } else {
-                    let tr = Rect::new(lx, rr.y + 9.0, max_lw, 20.0);
-                    let dr = Rect::new(rr.x + CARD_PAD_X, rr.y + 29.0, max_lw + if w.is_dirty { 11.0 } else { 0.0 }, 18.0);
-                    cache.draw_text(rt, &w.label, lbl_fmt, tr, theme.text_ink);
-                    cache.draw_text(rt, &w.desc, &fonts.desc, dr, theme.text_subtle);
-                }
+                let fmt = if w.is_dirty { &fonts.row_title_bold } else { &fonts.row_title };
+                cache.draw_text(rt, &w.label, fmt, tr, theme.text_ink);
+                cache.draw_text(rt, &w.desc, &fonts.desc, desc.offset_y(scroll_off), theme.text_subtle);
                 if let Some(tag) = w.pill_tag {
-                    let tw = 56.0;
-                    let tx = (cr.x - tw - 10.0).max(lx + 120.0);
-                    let tp = Rect::new(tx, rr.y + (rr.h - 18.0) * 0.5, tw, 18.0);
+                    let tp = Rect::new(tr.right() + 10.0, tr.y + 1.0, 56.0, 18.0);
                     rt.FillRoundedRectangle(&tp.to_rounded(9.0), cache.brush(theme.accent_soft));
                     cache.draw_text(rt, tag, &fonts.pill, tp, theme.accent);
                 }
@@ -8560,15 +8632,12 @@ fn paint_settings_frame(
                         } else if is_hov {
                             rt.FillRoundedRectangle(&sr.to_rounded(6.0), cache.brush(theme.sidebar_hover_bg));
                         }
-                        cache.draw_text(rt, opt, &fonts.small_center, sr, if is_sel || is_hov { theme.text_ink } else { theme.text_subtle });
+                        cache.draw_text(rt, opt, &fonts.segment, sr, if is_sel || is_hov { theme.text_ink } else { theme.text_subtle });
                     }
                 }
                 WidgetKind::ChoiceCards { cards, selected, .. } => {
-                    let n = cards.len().max(1);
-                    let gap = 10.0;
-                    let cw = (cr.w - gap * (n - 1) as f32) / n as f32;
-                    for (ci, spec) in cards.iter().enumerate() {
-                        let c_rect = Rect::new(cr.x + ci as f32 * (cw + gap), cr.y, cw, cr.h);
+                    for (ci, (spec, cell)) in cards.iter().enumerate() {
+                        let c_rect = cell.offset_y(scroll_off);
                         let is_sel = ci == *selected;
                         let is_hov = state.hover == Some(HitTarget::ChoiceCard(widx, ci));
                         let bg_col = if is_sel {
@@ -8603,7 +8672,7 @@ fn paint_settings_frame(
                         }
                         let title_r = Rect::new(tx, c_rect.y + 13.0, c_rect.right() - tx - 30.0, 20.0);
                         cache.draw_text(rt, spec.title, &fonts.row_title_bold, title_r, theme.text_ink);
-                        let sub_r = Rect::new(c_rect.x + 12.0, c_rect.y + 42.0, c_rect.w - 24.0, 22.0);
+                        let sub_r = Rect::new(c_rect.x + 12.0, c_rect.y + 42.0, c_rect.w - 24.0, c_rect.h - 52.0);
                         cache.draw_text(rt, spec.subtitle, &fonts.desc, sub_r, theme.text_muted);
 
                         if is_sel {
@@ -8690,12 +8759,7 @@ fn paint_settings_frame(
                     );
                 }
                 WidgetKind::PathInput { id, value, placeholder, target } => {
-                    let open_w = 66.0;
-                    let browse_w = 70.0;
-                    let gap = 8.0;
-                    let input_r = Rect::new(cr.x, cr.y, (cr.w - open_w - browse_w - gap * 2.0).max(120.0), cr.h);
-                    let browse_r = Rect::new(input_r.right() + gap, cr.y, browse_w, cr.h);
-                    let open_r = Rect::new(browse_r.right() + gap, cr.y, open_w, cr.h);
+                    let (input_r, browse_r, open_r) = path_input_rects(cr);
                     let live_val = state.draft_override(*id).unwrap_or(value.as_str());
                     let is_focused = state.focused_input == Some(*id);
                     draw_text_input_box(
@@ -8781,9 +8845,8 @@ fn paint_settings_frame(
                 }
 
                 WidgetKind::ButtonRow { buttons } => {
-                    let mut bx = cr.x;
-                    for (lbl, var, act, bw) in buttons {
-                        let br = Rect::new(bx, cr.y, *bw, cr.h);
+                    for (lbl, var, act, rect) in buttons {
+                        let br = rect.offset_y(scroll_off);
                         draw_button(
                             rt,
                             cache,
@@ -8797,10 +8860,9 @@ fn paint_settings_frame(
                             false,
                             scale,
                         );
-                        bx += *bw + 10.0;
                     }
                 }
-                WidgetKind::StatusBanner { text, tone, action_btn } => {
+                WidgetKind::StatusBanner { text, text_rect, tone, action_btn } => {
                     let (sem_col, bg_alpha) = match tone {
                         StatusTone::Neutral => (theme.text_muted, 0.06),
                         StatusTone::Accent => (theme.accent, 0.12),
@@ -8810,11 +8872,10 @@ fn paint_settings_frame(
                     };
                     rt.FillRoundedRectangle(&cr.to_rounded(10.0), cache.brush(sem_col.with_alpha(bg_alpha)));
                     rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), cache.brush(sem_col.with_alpha(0.28)), 0.9, None);
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(cr.x + 14.0, cr.y + cr.h * 0.5), radiusX: 3.5, radiusY: 3.5 }, cache.brush(sem_col));
-                    let mut text_right = cr.right() - 12.0;
-                    if let Some((blbl, bvar, bact)) = action_btn {
-                        let bw = (chip_width(blbl) + 12.0).clamp(94.0, 210.0);
-                        let br = Rect::new(cr.right() - 6.0 - bw, cr.y + 4.0, bw, cr.h - 8.0);
+                    let txt_r = text_rect.offset_y(scroll_off);
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(cr.x + 14.0, txt_r.y + txt_r.h * 0.5), radiusX: 3.5, radiusY: 3.5 }, cache.brush(sem_col));
+                    if let Some((blbl, bvar, bact, rect)) = action_btn {
+                        let br = rect.offset_y(scroll_off);
                         draw_button(
                             rt,
                             cache,
@@ -8828,11 +8889,9 @@ fn paint_settings_frame(
                             matches!(*bvar, BtnVariant::PrimaryGlass | BtnVariant::PrimarySolid),
                             scale,
                         );
-                        text_right = br.x - 10.0;
                     }
-                    let txt_r = Rect::new(cr.x + 25.0, cr.y, (text_right - (cr.x + 25.0)).max(60.0), cr.h);
                     let fg_col = if *tone == StatusTone::Neutral { theme.text_muted } else { theme.text_ink };
-                    cache.draw_text(rt, text, &fonts.small_med, txt_r, fg_col);
+                    cache.draw_text(rt, text, &fonts.desc, txt_r, fg_col);
                 }
                 WidgetKind::SelectableList { list_id, items, row_h } => {
                     rt.FillRoundedRectangle(&cr.to_rounded(10.0), cache.brush(theme.sub_tile));
@@ -8853,19 +8912,23 @@ fn paint_settings_frame(
                         } else if hovered {
                             rt.FillRoundedRectangle(&ir.to_rounded(7.0), cache.brush(theme.sidebar_hover_bg));
                         }
-                        let title_w = (ir.w * 0.42).min(240.0);
-                        let title_r = Rect::new(ir.x + 12.0, ir.y, title_w - 12.0, ir.h);
+                        let (reset, clear) = shortcut_editor::row_controls(ir);
+                        let stacked = ir.h >= 60.0;
+                        let end = if recording { ir.right() - 12.0 } else { reset.x - 6.0 };
+                        let title_w = if stacked { end - ir.x } else { (ir.w * 0.42).min(240.0) };
+                        let title_r = Rect::new(ir.x + 12.0, ir.y, title_w - 12.0, if stacked { 30.0 } else { ir.h });
                         cache.draw_text(rt, &item.title, if recording { &fonts.row_title_bold } else { &fonts.body_med },
                             title_r, if recording || hovered { accent } else { theme.text_ink });
-                        let (reset, clear) = shortcut_editor::row_controls(ir);
-                        let info_x = title_r.right() + 4.0;
+                        let key_r = if stacked {
+                            Rect::new(title_r.x, title_r.bottom(), title_r.w, 28.0)
+                        } else {
+                            Rect::new(title_r.right() + 4.0, ir.y, end - title_r.right() - 4.0, ir.h)
+                        };
                         if recording {
-                            let prompt = Rect::new(info_x, ir.y, ir.right() - info_x - 12.0, ir.h);
-                            cache.draw_text(rt, error.unwrap_or("请按下新快捷键    ·    Esc 取消"), &fonts.small_center, prompt, accent);
+                            cache.draw_text(rt, error.unwrap_or("请按下新快捷键    ·    Esc 取消"), &fonts.small_center, key_r, accent);
                             continue;
                         }
-                        let key_r = Rect::new(info_x, ir.y, reset.x - info_x - 6.0, ir.h);
-                        draw_kbd_chord(rt, cache, fonts, &theme, key_r, &item.badge, true, item.is_conflict, scale);
+                        draw_kbd_chord(rt, cache, fonts, &theme, key_r, &item.badge, !stacked, item.is_conflict, scale);
                         let result = state.shortcut_result.filter(|(target, _)| *target == row);
                         let indicator = match result {
                             Some((_, ShortcutSave::Saved)) => Some(("已保存", theme.status_ok)),
@@ -8874,7 +8937,7 @@ fn paint_settings_frame(
                             _ => None,
                         };
                         if let Some((text, color)) = indicator {
-                            let badge = Rect::new(title_r.right() - 40.0, ir.y, 46.0, ir.h);
+                            let badge = Rect::new(title_r.right() - 46.0, title_r.y, 46.0, title_r.h);
                             if (item.title.chars().count() as f32 * 14.0) < title_r.w - 42.0 {
                                 cache.draw_text(rt, text, &fonts.small_center, badge, color);
                             }
@@ -8951,11 +9014,8 @@ fn paint_settings_frame(
                     }
                 }
                 WidgetKind::KpiGrid { tiles } => {
-                    let n = tiles.len().max(1);
-                    let gap = 12.0;
-                    let tw = (cr.w - gap * (n - 1) as f32) / n as f32;
-                    for (ti, tile) in tiles.iter().enumerate() {
-                        let tr = Rect::new(cr.x + ti as f32 * (tw + gap), cr.y, tw, cr.h);
+                    for (tile, cell) in tiles {
+                        let tr = cell.offset_y(scroll_off);
                         rt.FillRoundedRectangle(&tr.to_rounded(12.0), cache.brush(theme.sub_tile));
                         rt.DrawRoundedRectangle(&tr.inset(0.5, 0.5).to_rounded(11.5), cache.brush(theme.card_border), 0.9, None);
                         draw_glass_specular_top(rt, cache, tr, 10.0, GlassColor::rgba(255, 255, 255, if theme.is_dark { 0.10 } else { 0.80 }), scale);
@@ -9329,14 +9389,13 @@ fn paint_settings_frame(
         // Layer 6: Floating Glass Dropdown Popover Menu (if open)
         // ------------------------------------------------------------------
         if let Some(ref dd) = state.open_dropdown {
-            let menu_r = compute_dropdown_menu_rect(dd, layout.win_h);
+            let menu_r = dd.menu_rect;
             draw_soft_shadow(rt, cache, menu_r, 10.0, 6.0, 5.0, GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.50 } else { 0.16 }));
             rt.FillRoundedRectangle(&menu_r.to_rounded(10.0), cache.brush(theme.popover_bg));
             rt.DrawRoundedRectangle(&menu_r.inset(0.5, 0.5).to_rounded(9.5), cache.brush(theme.card_border_strong), 1.0, None);
             draw_glass_specular_top(rt, cache, menu_r, 9.0, theme.card_top_hl, scale);
 
-            let max_vis = dropdown_max_visible(dd);
-            for vis_i in 0..max_vis {
+            for vis_i in 0..dd.visible_rows {
                 let opt_idx = dd.scroll_idx + vis_i;
                 let Some(opt) = dd.options.get(opt_idx) else { break };
                 let item_r = Rect::new(menu_r.x + 5.0, menu_r.y + 5.0 + vis_i as f32 * 30.0, menu_r.w - 10.0, 28.0);
@@ -9452,21 +9511,17 @@ fn insert_caret_marker(s: &str, char_idx: usize) -> String {
     out
 }
 
-fn dropdown_max_visible(dd: &OpenDropdown) -> usize {
-    dd.options.len().clamp(1, 8)
-}
-
-fn compute_dropdown_menu_rect(dd: &OpenDropdown, win_h: f32) -> Rect {
-    let vis = dropdown_max_visible(dd);
-    let h = vis as f32 * 30.0 + 10.0;
-    let w = dd.anchor_screen_rect.w.max(168.0);
-    let below_y = dd.anchor_screen_rect.bottom() + 4.0;
-    let y = if below_y + h <= win_h - 14.0 {
-        below_y
-    } else {
-        (dd.anchor_screen_rect.y - h - 4.0).max(14.0)
-    };
-    Rect::new(dd.anchor_screen_rect.x, y, w, h)
+// Keep whole options on the side of the anchor with room, clear of the caption and footer.
+fn dropdown_menu(anchor: Rect, viewport: Rect, count: usize, width: f32) -> (Rect, usize) {
+    let above = anchor.y - viewport.y - 4.0;
+    let below = viewport.bottom() - anchor.bottom() - 4.0;
+    let capacity = ((above.max(below) - 10.0) / 30.0) as usize;
+    let rows = count.clamp(1, 8).min(capacity.max(1));
+    let height = rows as f32 * 30.0 + 10.0;
+    let y = if height <= below { anchor.bottom() + 4.0 } else { anchor.y - height - 4.0 };
+    let width = width.min(viewport.w);
+    let x = anchor.x.min(viewport.right() - width);
+    (Rect::new(x, y, width, height), rows)
 }
 
 // ============================================================================
@@ -9492,10 +9547,9 @@ fn is_caption_bar_interactive_hit(layout: &PageLayout, px: f32, py: f32) -> bool
 fn hit_test_layout(state: &SettingsUiState, layout: &PageLayout, px: f32, py: f32) -> Option<HitTarget> {
     // 1. Open dropdown popover captures hits first
     if let Some(ref dd) = state.open_dropdown {
-        let menu_r = compute_dropdown_menu_rect(dd, layout.win_h);
+        let menu_r = dd.menu_rect;
         if menu_r.contains(px, py) {
-            let max_vis = dropdown_max_visible(dd);
-            for vis_i in 0..max_vis {
+            for vis_i in 0..dd.visible_rows {
                 let opt_idx = dd.scroll_idx + vis_i;
                 if opt_idx >= dd.options.len() {
                     break;
@@ -9598,15 +9652,9 @@ fn hit_test_layout(state: &SettingsUiState, layout: &PageLayout, px: f32, py: f3
                 }
             }
             WidgetKind::ChoiceCards { cards, .. } => {
-                if cr.contains(px, py) && !cards.is_empty() {
-                    let n = cards.len();
-                    let gap = 10.0;
-                    let cw = (cr.w - gap * (n - 1) as f32) / n as f32;
-                    for ci in 0..n {
-                        let card_r = Rect::new(cr.x + ci as f32 * (cw + gap), cr.y, cw, cr.h);
-                        if card_r.contains(px, py) {
-                            return Some(HitTarget::ChoiceCard(widx, ci));
-                        }
+                for (ci, (_, cell)) in cards.iter().enumerate() {
+                    if cell.offset_y(scroll_off).contains(px, py) {
+                        return Some(HitTarget::ChoiceCard(widx, ci));
                     }
                 }
             }
@@ -9626,12 +9674,7 @@ fn hit_test_layout(state: &SettingsUiState, layout: &PageLayout, px: f32, py: f3
                 }
             }
             WidgetKind::PathInput { id, target, .. } => {
-                let open_w = 66.0;
-                let browse_w = 70.0;
-                let gap = 8.0;
-                let input_r = Rect::new(cr.x, cr.y, (cr.w - open_w - browse_w - gap * 2.0).max(120.0), cr.h);
-                let browse_r = Rect::new(input_r.right() + gap, cr.y, browse_w, cr.h);
-                let open_r = Rect::new(browse_r.right() + gap, cr.y, open_w, cr.h);
+                let (input_r, browse_r, open_r) = path_input_rects(cr);
                 if browse_r.contains(px, py) {
                     return Some(HitTarget::PathBrowse(*target));
                 }
@@ -9657,22 +9700,17 @@ fn hit_test_layout(state: &SettingsUiState, layout: &PageLayout, px: f32, py: f3
             }
 
             WidgetKind::ButtonRow { buttons } => {
-                let mut bx = cr.x;
-                for (_, _, act, bw) in buttons {
-                    let br = Rect::new(bx, cr.y, *bw, cr.h);
-                    if br.contains(px, py) {
+                for (_, _, act, rect) in buttons {
+                    if rect.offset_y(scroll_off).contains(px, py) {
                         return Some(HitTarget::ActionBtn(*act));
                     }
-                    bx += *bw + 10.0;
                 }
             }
             WidgetKind::StatusBanner { action_btn, .. } => {
-                if let Some((blbl, _, bact)) = action_btn {
-                    let bw = (chip_width(blbl) + 12.0).clamp(94.0, 210.0);
-                    let br = Rect::new(cr.right() - 6.0 - bw, cr.y + 4.0, bw, cr.h - 8.0);
-                    if br.contains(px, py) {
-                        return Some(HitTarget::ActionBtn(*bact));
-                    }
+                if let Some((_, _, action, rect)) = action_btn
+                    && rect.offset_y(scroll_off).contains(px, py)
+                {
+                    return Some(HitTarget::ActionBtn(*action));
                 }
             }
             WidgetKind::SelectableList { list_id, items, row_h, .. } => {
@@ -10226,19 +10264,20 @@ impl LiveSettingsWindow {
     /// Single-pass layout rebuild (recomputes `modified_keys` ONLY when dirty, builds page ONCE!).
     fn rebuild_layout(&mut self) {
         self.state.refresh_modified_keys_if_dirty();
-        self.layout = build_page_layout(&self.state, self.client_w_dip, self.client_h_dip);
-        self.clamp_scrolls();
-        self.layout
-            .update_scroll_metrics(self.state.scroll_y, self.state.nav_scroll_y);
+        self.rebuild_layout_skip_dirty_diff();
     }
 
     /// Rebuilds the page layout WITHOUT running `serde_json::to_value` (used during live search
     /// filtering so typing in the search bar never stalls on JSON config diffing).
     fn rebuild_layout_skip_dirty_diff(&mut self) {
-        self.layout = build_page_layout(&self.state, self.client_w_dip, self.client_h_dip);
-        self.clamp_scrolls();
-        self.layout
-            .update_scroll_metrics(self.state.scroll_y, self.state.nav_scroll_y);
+        if let Some(renderer) = &self.renderer {
+            self.layout = layout_with_fonts(&self.state, self.client_w_dip, self.client_h_dip, &renderer.fonts);
+        }
+        #[cfg(test)]
+        if self.renderer.is_none() {
+            self.layout = build_page_layout(&self.state, self.client_w_dip, self.client_h_dip);
+        }
+        self.sync_scroll_only();
     }
 
     /// O(1) scroll update — ZERO card/widget rebuilds or JSON diffs during mouse wheel / scrollbar drag!
@@ -10534,15 +10573,16 @@ impl LiveSettingsWindow {
                 if self.state.open_dropdown.as_ref().is_some_and(|d| d.widget_idx == widx) {
                     self.state.open_dropdown = None;
                 } else if let Some(w) = self.layout.widgets.get(widx)
-                    && let WidgetKind::Dropdown { options, selected, setter, .. } = &w.kind
+                    && let WidgetKind::Dropdown { options, selected, setter, menu_width } = &w.kind
                 {
                     let scroll_off = self.layout.content_viewport.y - self.state.scroll_y;
-                    let anchor_screen_rect = w.ctrl_rect.offset_y(scroll_off);
-                    let max_vis = options.len().clamp(1, 8);
-                    let scroll_idx = selected.saturating_sub(max_vis.saturating_sub(1));
+                    let anchor = w.ctrl_rect.offset_y(scroll_off);
+                    let (menu_rect, visible_rows) = dropdown_menu(anchor, self.layout.content_viewport, options.len(), *menu_width);
+                    let scroll_idx = selected.saturating_sub(visible_rows - 1);
                     self.state.open_dropdown = Some(OpenDropdown {
                         widget_idx: widx,
-                        anchor_screen_rect,
+                        menu_rect,
+                        visible_rows,
                         options: options.clone(),
                         selected: *selected,
                         scroll_idx,
@@ -11389,6 +11429,39 @@ pub fn open_settings_window_modal(
     }
 }
 
+fn monitor_work_area(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool();
+    let work = info.rcWork;
+    (ok && work.right > work.left && work.bottom > work.top).then_some(work)
+}
+
+fn settings_min_size(work: RECT, dpi: u32) -> POINT {
+    let scale = dpi.max(96) as f32 / 96.0;
+    POINT {
+        x: ((MIN_WIN_W * scale).round() as i32).min(work.right - work.left),
+        y: ((MIN_WIN_H * scale).round() as i32).min(work.bottom - work.top),
+    }
+}
+
+// All coordinates here are signed desktop pixels. Only the preferred sizes are in DIPs.
+fn fit_settings_rect(work: RECT, dpi: u32, suggested: Option<RECT>) -> RECT {
+    let min = settings_min_size(work, dpi);
+    let scale = dpi.max(96) as f32 / 96.0;
+    let fit = |start: i32, end: i32, minimum, preferred: f32, pos: Option<(i32, i32)>| {
+        let size = pos.map_or_else(|| (preferred * scale).round() as i32, |(a, b)| b - a)
+            .clamp(minimum, end - start);
+        let origin = pos.map_or(start + (end - start - size) / 2, |(a, _)| a.clamp(start, end - size));
+        (origin, origin + size)
+    };
+    let (left, right) = fit(work.left, work.right, min.x, DEFAULT_WIN_W, suggested.map(|r| (r.left, r.right)));
+    let (top, bottom) = fit(work.top, work.bottom, min.y, DEFAULT_WIN_H, suggested.map(|r| (r.top, r.bottom)));
+    RECT { left, top, right, bottom }
+}
+
 unsafe fn create_settings_hwnd(
     class_name: &[u16],
     title: &[u16],
@@ -11454,14 +11527,21 @@ unsafe fn run_settings_window_inner(
         };
         let _ = RegisterClassExW(&wc);
 
-        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(800);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(600);
-        let sys_dpi = (GetDpiForSystem() as f32).max(96.0);
-        let scale = sys_dpi / 96.0;
-        let win_w = ((DEFAULT_WIN_W * scale).round() as i32).min(screen_w - 32);
-        let win_h = ((DEFAULT_WIN_H * scale).round() as i32).min(screen_h - 48);
-        let pos_x = ((screen_w - win_w) / 2).max(16);
-        let pos_y = ((screen_h - win_h) / 2).max(16);
+        let mut cursor = POINT::default();
+        let monitor = if GetCursorPos(&mut cursor).is_ok() {
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST)
+        };
+        let work = monitor_work_area(monitor)
+            .ok_or_else(|| SettingsUiError::Window("无法获取显示器工作区".into()))?;
+        let (mut dpi, mut dpi_y) = (0, 0);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() {
+            dpi = GetDpiForSystem();
+        }
+        let bounds = fit_settings_rect(work, dpi, None);
+        let (pos_x, pos_y) = (bounds.left, bounds.top);
+        let (win_w, win_h) = (bounds.right - pos_x, bounds.bottom - pos_y);
 
         let active_tab = initial_tab.unwrap_or(SettingsTabId::System);
         let (prtsc_win, prtsc_msg) = host.on_check_prtsc_status();
@@ -11533,7 +11613,7 @@ unsafe fn run_settings_window_inner(
             let _ = apply_win11_dwm_chrome(hwnd, ui_state.is_dark(), false);
         }
 
-        let initial_layout = build_page_layout(&ui_state, cw_dip, ch_dip);
+        let initial_layout = layout_with_fonts(&ui_state, cw_dip, ch_dip, &renderer.fonts);
         let cur_arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let cur_hand = LoadCursorW(None, IDC_HAND).unwrap_or_default();
         let cur_ibeam = LoadCursorW(None, IDC_IBEAM).unwrap_or_default();
@@ -11646,13 +11726,9 @@ unsafe extern "system" fn settings_wnd_proc(
         if msg == WM_NCCALCSIZE && wparam.0 != 0 {
             if IsZoomed(hwnd).as_bool() {
                 let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                    params.rgrc[0] = mi.rcWork;
+                let mon = MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST);
+                if let Some(work) = monitor_work_area(mon) {
+                    params.rgrc[0] = work;
                 }
             }
             return LRESULT(0);
@@ -11678,23 +11754,57 @@ unsafe extern "system" fn settings_wnd_proc(
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
-            WM_DPICHANGED => {
-                // Update DPI inside a scoped borrow, drop BEFORE SetWindowPos (which synchronously sends WM_SIZE/WM_NCCALCSIZE)!
-                let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
-                if let Ok(mut win) = cell.try_borrow_mut() {
-                    win.dpi = new_dpi;
+            WM_DPICHANGED | WM_SIZE => {
+                if IsIconic(hwnd).as_bool() {
+                    return LRESULT(0);
                 }
-                let suggested = &*(lparam.0 as *const RECT);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                if msg == WM_DPICHANGED {
+                    // SetWindowPos may synchronously dispatch WM_SIZE. Don't hold a borrow across it.
+                    let suggested = *(lparam.0 as *const RECT);
+                    let mon = MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST);
+                    let dpi = (wparam.0 & 0xffff) as u32;
+                    let r = monitor_work_area(mon).map_or(suggested, |work| {
+                        fit_settings_rect(work, dpi, Some(suggested))
+                    });
+                    let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                // A DPI change can leave the pixel dimensions unchanged and never send WM_SIZE.
+                let (dpi, width, height, w, h) = query_hwnd_metrics(hwnd);
+                let maximized = IsZoomed(hwnd).as_bool();
+                if let Ok(mut win) = cell.try_borrow_mut()
+                    && (win.dpi, win.client_w_dip, win.client_h_dip, win.state.is_maximized)
+                        != (dpi, w, h, maximized)
+                {
+                    win.dpi = dpi;
+                    win.client_w_dip = w;
+                    win.client_h_dip = h;
+                    win.state.is_maximized = maximized;
+                    win.state.open_dropdown = None;
+                    if let Some(r) = &mut win.renderer {
+                        r.resize(width, height, dpi);
+                    }
+                    win.rebuild_layout();
+                    win.paint_now();
+                }
                 LRESULT(0)
+            }
+            WM_EXITSIZEMOVE | WM_DISPLAYCHANGE | WM_SETTINGCHANGE
+                if msg != WM_SETTINGCHANGE || wparam.0 == SPI_SETWORKAREA.0 as usize =>
+            {
+                // Moving to a smaller monitor at the same DPI doesn't send WM_DPICHANGED.
+                let mut old = RECT::default();
+                if !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool()
+                    && GetWindowRect(hwnd, &mut old).is_ok()
+                    && let Some(work) = monitor_work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+                {
+                    let r = fit_settings_rect(work, GetDpiForWindow(hwnd), Some(old));
+                    if r != old {
+                        let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDOWN => {
                 let needs_capture = if let Ok(mut win) = cell.try_borrow_mut() {
@@ -11738,10 +11848,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 };
                 match msg {
                     WM_GETMINMAXINFO => {
-                        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-                        let scale = win.dpi / 96.0;
-                        mmi.ptMinTrackSize.x = (MIN_WIN_W * scale).round() as i32;
-                        mmi.ptMinTrackSize.y = (MIN_WIN_H * scale).round() as i32;
+                        if let Some(work) = monitor_work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
+                            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                            mmi.ptMinTrackSize = settings_min_size(work, GetDpiForWindow(hwnd));
+                        }
                         LRESULT(0)
                     }
                     WM_NCHITTEST => {
@@ -11779,22 +11889,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         LRESULT(HTCLIENT as isize)
                     }
-                    WM_SIZE => {
-                        let w_px = (lparam.0 & 0xFFFF) as u32;
-                        let h_px = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                        if w_px > 0 && h_px > 0 {
-                            let dpi = win.dpi;
-                            win.state.is_maximized = IsZoomed(hwnd).as_bool();
-                            win.client_w_dip = w_px as f32 * 96.0 / dpi;
-                            win.client_h_dip = h_px as f32 * 96.0 / dpi;
-                            if let Some(ref mut r) = win.renderer {
-                                r.resize(w_px, h_px, dpi);
-                            }
-                            win.rebuild_layout();
-                            win.paint_now();
-                        }
-                        LRESULT(0)
-                    }
+
                     WM_MOUSEMOVE => {
                         if !win.tracking_mouse {
                             let mut tme = TRACKMOUSEEVENT {
@@ -11884,8 +11979,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         let steps = total_delta / 120.0;
                         if let Some(ref mut dd) = win.state.open_dropdown {
-                            let max_vis = dropdown_max_visible(dd);
-                            let max_off = dd.options.len().saturating_sub(max_vis);
+                            let max_off = dd.options.len().saturating_sub(dd.visible_rows);
                             let step_rows = steps.abs().round().max(1.0) as usize;
                             if steps < 0.0 {
                                 dd.scroll_idx = (dd.scroll_idx + step_rows).min(max_off);
@@ -11979,7 +12073,12 @@ unsafe extern "system" fn settings_wnd_proc(
                         win.closed = true;
                         LRESULT(0)
                     }
-                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                    _ => {
+                        // DefWindowProcW dispatches WM_SIZE from WM_WINDOWPOSCHANGED, and runs
+                        // the modal move/resize loop for caption drags.
+                        drop(win);
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    }
                 }
             }
         }
@@ -12022,8 +12121,6 @@ pub fn render_settings_preview_png(
         "NVIDIA NVENC H.264 (Hardware)".into(),
         "Intel QuickSync H.264 (Hardware)".into(),
     ]);
-    let layout = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
-
     // SAFETY: Creates isolated WIC + D2D1.1 + DirectWrite COM objects, renders, extracts RGBA, and drops all COM objects strictly BEFORE CoUninitialize!
     let rgba = unsafe {
         let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -12052,6 +12149,7 @@ pub fn render_settings_preview_png(
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| SettingsUiError::Window(format!("DWriteCreateFactory 失败: {e}")))?;
             let fonts = FontSet::create(&dwrite, &config.appearance.theme_font)?;
+            let layout = layout_with_fonts(&state, DEFAULT_WIN_W, DEFAULT_WIN_H, &fonts);
 
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -12540,6 +12638,135 @@ mod tests {
     }
 
     #[test]
+    fn settings_bounds_follow_signed_work_areas_and_target_dpi() {
+        let left = RECT { left: -2520, top: -160, right: -40, bottom: 1120 };
+        for dpi in [96, 120, 144, 192] {
+            let r = fit_settings_rect(left, dpi, None);
+            assert_eq!(r.right - r.left, 1020 * dpi as i32 / 96);
+            assert_eq!(r.bottom - r.top, (700 * dpi as i32 / 96).min(1280));
+            assert!(((r.left - left.left) - (left.right - r.right)).abs() <= 1);
+            assert!(((r.top - left.top) - (left.bottom - r.bottom)).abs() <= 1);
+        }
+        let small = RECT { left: 60, top: -730, right: 1084, bottom: -40 };
+        let suggested = fit_settings_rect(left, 96, None);
+        assert_eq!(settings_min_size(small, 192), POINT { x: 1024, y: 690 });
+        assert_eq!(fit_settings_rect(small, 192, Some(suggested)), small);
+        let back = fit_settings_rect(left, 120, Some(small));
+        assert_eq!((back.right, back.top), (left.right, left.top));
+        assert_eq!((back.right - back.left, back.bottom - back.top), (1025, 700));
+    }
+
+    #[test]
+    fn small_work_areas_fit_all_tabs_and_font_metrics() {
+        let factory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.unwrap();
+        let fonts = FontSet::create(&factory, "Microsoft YaHei UI").unwrap();
+        let mut name = [0; 64];
+        unsafe { fonts.desc.GetFontFamilyName(&mut name) }.unwrap();
+        assert_eq!(String::from_utf16_lossy(&name).trim_end_matches('\0'), "Microsoft YaHei UI");
+        let mut failures = BTreeSet::new();
+        for (width, height, dpi) in [(1024, 704, 96), (1024, 704, 120), (1024, 704, 144),
+                                     (1200, 680, 192), (1024, 704, 192), (800, 550, 192)] {
+            let work = RECT { left: -width, top: 0, right: 0, bottom: height };
+            let r = fit_settings_rect(work, dpi, None);
+            let dip = |px| px as f32 * 96.0 / dpi as f32;
+            for tab in settings_tabs() {
+                let mut state = SettingsUiState::new(AppConfig::default(), tab.id, Some(true), false, "已就绪".into(), 4096, 2048);
+                let p = layout_with_fonts(&state, dip(r.right - r.left), dip(r.bottom - r.top), &fonts);
+                let vp = p.content_viewport;
+                let mut end = p.bottom_bar.x;
+                for (btn, label, hit) in [
+                    (p.btn_restore_page, "恢复本页默认", HitTarget::BottomRestorePage),
+                    (p.btn_restore_all, "恢复所有默认", HitTarget::BottomRestoreAll),
+                    (p.btn_cancel, "取消", HitTarget::BottomCancel),
+                    (p.btn_apply, "应用", HitTarget::BottomApply),
+                    (p.btn_ok, "确定", HitTarget::BottomOk),
+                ] {
+                    assert!(btn.x >= end && btn.right() <= p.bottom_bar.right() && btn.bottom() <= p.win_h);
+                    assert!(btn.w >= fonts.width(label, &fonts.body_center), "{label} {btn:?}");
+                    assert_eq!(hit_test_layout(&state, &p, btn.x + btn.w / 2.0, btn.y + 16.0), Some(hit));
+                    end = btn.right();
+                }
+                assert!(p.search_rect.x >= vp.x && p.search_rect.right() <= p.topbar_theme_track.x);
+                assert!(p.topbar_theme_track.right() <= p.caption_min.x && p.caption_close.right() <= vp.right());
+                assert!(p.nav_rects.last().unwrap().bottom() <= p.sidebar_nav_viewport.y + p.nav_content_h);
+                for card in &p.cards {
+                    let w = card.rect.w - 2.0 * CARD_PAD_X - card.badge.map_or(0.0, chip_width);
+                    if fonts.width(&card.title, &fonts.card_title) > w {
+                        failures.insert(format!("card {} at {width}/{dpi}: {w}", card.title));
+                    }
+                }
+                let mut bottom = 0.0;
+                for (idx, w) in p.widgets.iter().enumerate() {
+                    let (row, cr) = (w.row_rect, w.ctrl_rect);
+                    assert!(row.y >= bottom && row.bottom() <= p.content_h && row.x >= vp.x && row.right() <= vp.right());
+                    assert!(cr.x >= row.x && cr.right() <= row.right() && cr.y >= row.y && cr.bottom() <= row.bottom());
+                    bottom = row.bottom();
+                    let (title, desc) = w.label_rects();
+                    if !w.label.is_empty() {
+                        assert!(title.right() <= cr.x || title.bottom() <= cr.y);
+                        for fmt in [&fonts.row_title, &fonts.row_title_bold] {
+                            let size = fonts.measure(&w.label, fmt, title.w);
+                            assert!(size.width <= title.w && size.height <= title.h, "{}", w.label);
+                        }
+                    }
+                    if !w.desc.is_empty() {
+                        assert!(desc.right() <= cr.x || desc.bottom() <= cr.y);
+                        assert!(fonts.measure(&w.desc, &fonts.desc, desc.w).height <= desc.h, "{}", w.label);
+                    }
+                    let mut check_hit = |rect: Rect, hit| {
+                        assert!(rect.right() <= cr.right() + 0.01 && rect.bottom() <= cr.bottom());
+                        let y = rect.y + rect.h / 2.0;
+                        state.scroll_y = (y - vp.h / 2.0).clamp(0.0, (p.content_h - vp.h).max(0.0));
+                        assert_eq!(hit_test_layout(&state, &p, rect.x + rect.w / 2.0, y + vp.y - state.scroll_y), Some(hit));
+                    };
+                    match &w.kind {
+                        WidgetKind::ButtonRow { buttons } => {
+                            for (label, _, action, rect) in buttons {
+                                assert!(fonts.width(label, &fonts.small_center) <= rect.w, "{label}");
+                                check_hit(*rect, HitTarget::ActionBtn(*action));
+                            }
+                        }
+                        WidgetKind::StatusBanner { text, text_rect, action_btn, .. } => {
+                            assert!(fonts.desc_height(text, text_rect.w) <= text_rect.h);
+                            if let Some((label, _, action, rect)) = action_btn {
+                                assert!(text_rect.right() <= rect.x || text_rect.bottom() <= rect.y);
+                                assert!(fonts.width(label, &fonts.body_center) <= rect.w, "{label}");
+                                check_hit(*rect, HitTarget::ActionBtn(*action));
+                            }
+                        }
+                        WidgetKind::ChoiceCards { cards, .. } => {
+                            for (i, (card, cell)) in cards.iter().enumerate() {
+                                assert!(fonts.desc_height(card.subtitle, cell.w - 24.0) <= cell.h - 52.0);
+                                check_hit(*cell, HitTarget::ChoiceCard(idx, i));
+                            }
+                        }
+                        WidgetKind::ToolbarIconSizeSlider { .. } => {
+                            for (size, _, rect) in toolbar_icon_slider_geometry(cr).1 {
+                                check_hit(rect, HitTarget::ToolbarSizeChip(idx, size));
+                            }
+                        }
+                        WidgetKind::Dropdown { options, menu_width, .. } => {
+                            let anchor = cr.offset_y(vp.y + vp.h / 2.0 - cr.y);
+                            let (menu, _) = dropdown_menu(anchor, vp, options.len(), *menu_width);
+                            assert!(menu.x >= vp.x && menu.right() <= vp.right());
+                            assert!(menu.y >= vp.y && menu.bottom() <= vp.bottom());
+                            for opt in options {
+                                assert!(fonts.width(opt, &fonts.body_med) <= cr.w - 30.0, "{opt}");
+                                assert!(fonts.width(opt, &fonts.row_title_bold) <= menu.w - 40.0, "{opt}");
+                            }
+                        }
+                        WidgetKind::CodeBox { text, .. } => {
+                            assert!(fonts.measure(text, &fonts.mono, cr.w - 24.0).height <= cr.h - 20.0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
     fn liquid_glass_layout_covers_all_13_tabs_and_cross_tab_search() {
         let cfg = AppConfig::default();
         for tab in settings_tabs() {
@@ -12903,7 +13130,7 @@ mod tests {
                 matches!(
                     &w.kind,
                     WidgetKind::StatusBanner {
-                        action_btn: Some((lbl, _, SpecialAction::CheckForUpdates)),
+                        action_btn: Some((lbl, _, SpecialAction::CheckForUpdates, _)),
                         ..
                     } if lbl == "立即检查更新"
                 )

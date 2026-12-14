@@ -4,6 +4,7 @@
 //! 13-tab lazy Settings UI, and 9 lazy utility/Pro feature windows.
 
 pub mod clipboard;
+mod dialog_style;
 pub mod feature_windows;
 pub mod floating_ball;
 pub mod global_mouse;

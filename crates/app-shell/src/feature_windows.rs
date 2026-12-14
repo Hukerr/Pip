@@ -20,6 +20,12 @@
 //! 9. **录屏回放与导出**（`open_recording_playback_window`）：播放/暂停、上一帧/下一帧、倍速 (0.2x–2.0x)、
 //!    时间轴剪辑 (起/止)、空间裁剪、系统/麦克风音量与静音、鼠标点击动画/按键显示/摄像头画中画/进度条、导出 MP4/GIF/WebP/APNG 及复制到剪贴板。
 
+mod dialog;
+mod layout;
+
+use dialog::run_modal_window;
+use layout::Kind;
+use crate::dialog_style::{self, Skin};
 use crate::clipboard::{
     decode_image_bytes_to_rgba, decode_image_file_to_rgba, write_image_to_clipboard,
 };
@@ -30,7 +36,7 @@ use crate::ui_contract::{
     UpdateDialogOutcome,
 };
 use core_types::command::{ExportFormat, ExportOptions, ExportResize, ShotAction};
-use core_types::config::{ClipboardImageFileMode, CustomCapturePreset, DialogStyle, ThemeMode};
+use core_types::config::{ClipboardImageFileMode, CustomCapturePreset, DialogStyle};
 use core_types::ocr::{
     DocumentBlock, FormulaCopyFormat, FormulaItem, LatexDelimiter, OcrLayoutMode, OcrResult,
     PunctuationMode, StructuredDocument, TableAlign, TableBorderMode, TableCell, TableDocument,
@@ -63,18 +69,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use uuid::Uuid;
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     COLORREF, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
+    CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
     DT_CALCRECT, DT_LEFT, DT_TOP, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    ExcludeClipRect, FF_DONTCARE, FW_BOLD, FW_NORMAL, FillRect, GetDC, GetDIBits, GetStockObject,
-    HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HOLLOW_BRUSH, InvalidateRect, LineTo, MoveToEx,
+    FF_DONTCARE, FW_BOLD, FW_NORMAL, FillRect, GetDC, GetDIBits, GetStockObject,
+    HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ, HOLLOW_BRUSH, InvalidateRect, LineTo, MoveToEx,
     OUT_DEFAULT_PRECIS,
     PAINTSTRUCT, PS_SOLID, Rectangle, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
     SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
@@ -96,11 +101,10 @@ use windows::Win32::UI::Controls::{
     LVM_DELETEALLITEMS, LVM_DELETECOLUMN, LVM_GETSUBITEMRECT, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVM_SUBITEMHITTEST, LVS_EX_DOUBLEBUFFER,
     LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NM_CLICK,
-    NM_DBLCLK, NMHDR, NMITEMACTIVATE, TBM_SETPOS, TBM_SETRANGE, TBS_AUTOTICKS, TBS_HORZ,
+    NM_DBLCLK, NMHDR, NMITEMACTIVATE, TBM_SETPOS, TBS_HORZ,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_END,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_END,
     VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
@@ -109,19 +113,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_DELETESTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW,
     EN_CHANGE, EN_KILLFOCUS, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    GetClassNameW, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
     GetWindowTextW,
     GWLP_USERDATA, HMENU, IDC_ARROW, IsWindow, KillTimer, LB_ADDSTRING, LB_GETCURSEL,
     LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, MSG, PM_REMOVE,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-    SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetTimer,
+    SW_SHOW, SW_SHOWNOACTIVATE, SendMessageW, SetTimer,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY,
-    WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_HSCROLL, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_HSCROLL, WS_POPUP,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_TTS_DONE: u32 = WM_APP + 21;
@@ -766,8 +770,16 @@ pub fn open_table_window(
     frame: &RgbaFrame,
     initial_table: TableDocument,
 ) -> Result<Option<TableDocument>, FeatureWindowError> {
+    open_table_window_with_config(frame, initial_table, &AppConfig::default())
+}
+
+pub fn open_table_window_with_config(
+    frame: &RgbaFrame,
+    initial_table: TableDocument,
+    config: &AppConfig,
+) -> Result<Option<TableDocument>, FeatureWindowError> {
     let mut state = TableWindowState::new(initial_table);
-    let dark = false;
+    let dark = dialog_style::is_dark(config.appearance.theme_mode);
     let mut accepted = false;
 
     struct TblHost<'a> {
@@ -791,7 +803,8 @@ pub fn open_table_window(
             // Rebuild columns whenever column count changes.
             let target_cols = table.col_count().max(1);
             let total_lv_cols = target_cols + 1; // col 0 = row index
-            if *prev_cols != total_lv_cols {
+            let rebuilt = *prev_cols != total_lv_cols;
+            if rebuilt {
                 for _ in 0..*prev_cols {
                     SendMessageW(lv, LVM_DELETECOLUMN, Some(WPARAM(0)), Some(LPARAM(0)));
                 }
@@ -809,7 +822,7 @@ pub fn open_table_window(
                     Some(WPARAM(0)),
                     Some(LPARAM(&mut col0 as *mut LVCOLUMNW as isize)),
                 );
-                let col_w = dip((536 / target_cols as i32).clamp(76, 180), dpi);
+                let col_w = dip(86, dpi);
                 for c in 0..target_cols {
                     let mut title = to_wide(&format!("列 {}", c + 1));
                     let mut col = LVCOLUMNW {
@@ -868,6 +881,7 @@ pub fn open_table_window(
                     );
                 }
             }
+            if rebuilt { dialog::fit_table_columns(lv, dpi); }
         }
     }
 
@@ -905,47 +919,31 @@ pub fn open_table_window(
     run_modal_window(
         "SwiftPin_TableWindow_v1",
         "SwiftPin 瞬贴 — 表格识别",
-        1020,
-        660,
+        Kind::Table,
         dark,
-        "Microsoft YaHei UI",
+        &config.appearance.theme_font,
         &mut host,
         |hwnd, ui, h| {
-            let _ = ui.button(hwnd, 12, 10, 74, 26, 301, "插入行", false);
-            let _ = ui.button(hwnd, 92, 10, 74, 26, 302, "删除行", false);
-            let _ = ui.button(hwnd, 172, 10, 74, 26, 303, "插入列", false);
-            let _ = ui.button(hwnd, 252, 10, 74, 26, 304, "删除列", false);
-            let _ = ui.button(hwnd, 334, 10, 96, 26, 305, "合并单元格", false);
-            let _ = ui.button(hwnd, 436, 10, 96, 26, 306, "拆分单元格", false);
-            let _ = ui.button(hwnd, 540, 10, 82, 26, 307, "升序排序", false);
-            let _ = ui.button(hwnd, 628, 10, 82, 26, 308, "降序排序", false);
-            let _ = ui.button(hwnd, 718, 10, 62, 26, 309, "撤销", false);
-            let _ = ui.button(hwnd, 786, 10, 62, 26, 310, "重做", false);
-            h.header_chk = ui.checkbox(hwnd, 860, 12, 130, 311, "含标题行", h.state.table.first_row_is_header);
+            let _ = ui.button(hwnd, 301, "插入行");
+            let _ = ui.button(hwnd, 302, "删除行");
+            let _ = ui.button(hwnd, 303, "插入列");
+            let _ = ui.button(hwnd, 304, "删除列");
+            let _ = ui.button(hwnd, 305, "合并单元格");
+            let _ = ui.button(hwnd, 306, "拆分单元格");
+            let _ = ui.button(hwnd, 307, "升序排序");
+            let _ = ui.button(hwnd, 308, "降序排序");
+            let _ = ui.button(hwnd, 309, "撤销");
+            let _ = ui.button(hwnd, 310, "重做");
+            h.header_chk = ui.checkbox(hwnd, 311, "含标题行", h.state.table.first_row_is_header);
 
-            h.border_cb = ui.combo(
-                hwnd,
-                396,
-                44,
-                168,
-                312,
-                &["边框：无边框", "边框：外边框", "边框：所有单元格"],
+            h.border_cb = ui.combo(hwnd, 312, &["边框：无边框", "边框：外边框", "边框：所有单元格"],
                 match h.state.table.border_mode {
                     TableBorderMode::None => 0,
                     TableBorderMode::OuterOnly => 1,
                     TableBorderMode::AllCells => 2,
                 },
             );
-            h.align_cb = ui.combo(
-                hwnd,
-                572,
-                44,
-                148,
-                313,
-                &["对齐：自动", "对齐：左对齐", "对齐：居中", "对齐：右对齐"],
-                0,
-            );
-            let _ = ui.static_lbl(hwnd, 730, 48, 264, 20, "提示：双击网格内任意单元格即可就地编辑", false);
+            h.align_cb = ui.combo(hwnd, 313, &["对齐：自动", "对齐：左对齐", "对齐：居中", "对齐：右对齐"], 0);
             let init_txt = h
                 .state
                 .table
@@ -954,8 +952,8 @@ pub fn open_table_window(
                 .and_then(|r| r.first())
                 .map(|c| c.text.as_str())
                 .unwrap_or("");
-            h.cell_edit = ui.edit(hwnd, 396, 78, 476, 24, 315, init_txt);
-            let _ = ui.button(hwnd, 880, 77, 114, 26, 316, "更新单元格", true);
+            h.cell_edit = ui.edit(hwnd, 315, init_txt);
+            let _ = ui.button(hwnd, 316, "更新单元格");
 
             unsafe {
                 let icc = INITCOMMONCONTROLSEX {
@@ -970,16 +968,12 @@ pub fn open_table_window(
                 "",
                 WS_CHILD
                     | WS_VISIBLE
-                    | WS_BORDER
                     | WS_TABSTOP
                     | WS_VSCROLL
                     | WS_HSCROLL
                     | WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS),
-                WS_EX_CLIENTEDGE,
-                dip(396, ui.dpi),
-                dip(110, ui.dpi),
-                dip(598, ui.dpi),
-                dip(444, ui.dpi),
+                WINDOW_EX_STYLE(0),
+                0, 0, 1, 1,
                 317,
                 ui.fonts.regular,
             );
@@ -1009,27 +1003,17 @@ pub fn open_table_window(
                 ui.fonts.regular,
             );
 
-            h.status_lbl = ui.static_lbl(
-                hwnd,
-                12,
-                574,
-                444,
-                24,
-                "单击选中单元格、双击直接编辑，支持增删行列、合并/拆分、排序与导出 XLSX / CSV。",
-                false,
-            );
-            let _ = ui.button(hwnd, 466, 570, 124, 30, 318, "复制表格", false);
-            let _ = ui.button(hwnd, 598, 570, 130, 30, 319, "导出 XLSX", true);
-            let _ = ui.button(hwnd, 736, 570, 124, 30, 320, "导出 CSV", false);
-            let _ = ui.button(hwnd, 868, 570, 126, 30, 321, "完成", false);
+            h.status_lbl = ui.status(hwnd, "双击单元格即可编辑");
+            let _ = ui.button(hwnd, 318, "复制表格");
+            let _ = ui.button(hwnd, 319, "导出 XLSX");
+            let _ = ui.button(hwnd, 320, "导出 CSV");
+            let _ = ui.button(hwnd, 321, "完成");
         },
         |hwnd, dpi, msg, wparam, lparam, h| match msg {
             WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
                 unsafe {
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    paint_rgba_preview(hdc, h.frame, scaled_rect(12, 48, 384, 554, dpi), 1.0);
-                    let _ = EndPaint(hwnd, &ps);
+                    let hdc = HDC(wparam.0 as *mut _);
+                    paint_rgba_preview_on_bg(hdc, h.frame, dialog::area(hwnd, 0), 1.0, Skin::new(dark).canvas);
                 }
                 Some(LRESULT(0))
             }
@@ -1095,8 +1079,12 @@ pub fn open_table_window(
                                     )
                                     .0 != 0;
                                     if ok {
-                                        let ex = dip(396, dpi) + sub_rc.left + 2;
-                                        let ey = dip(110, dpi) + sub_rc.top + 2;
+                                        let mut origin = [windows::Win32::Foundation::POINT::default()];
+                                        windows::Win32::Graphics::Gdi::MapWindowPoints(
+                                            Some(h.grid_lv), Some(hwnd), &mut origin,
+                                        );
+                                        let ex = origin[0].x + sub_rc.left + 2;
+                                        let ey = origin[0].y + sub_rc.top + 2;
                                         let ew = (sub_rc.right - sub_rc.left).max(dip(60, dpi));
                                         let eh = (sub_rc.bottom - sub_rc.top).max(dip(22, dpi));
                                         set_text(h.inline_edit, &cell_txt);
@@ -1398,8 +1386,16 @@ pub fn open_formula_window(
     frame: &RgbaFrame,
     initial_formulas: Vec<FormulaItem>,
 ) -> Result<Vec<FormulaItem>, FeatureWindowError> {
+    open_formula_window_with_config(frame, initial_formulas, &AppConfig::default())
+}
+
+pub fn open_formula_window_with_config(
+    frame: &RgbaFrame,
+    initial_formulas: Vec<FormulaItem>,
+    config: &AppConfig,
+) -> Result<Vec<FormulaItem>, FeatureWindowError> {
     let mut state = FormulaWindowState::new(initial_formulas);
-    let dark = false;
+    let dark = dialog_style::is_dark(config.appearance.theme_mode);
 
     struct FrmHost<'a> {
         frame: &'a RgbaFrame,
@@ -1428,19 +1424,12 @@ pub fn open_formula_window(
     run_modal_window(
         "SwiftPin_FormulaWindow_v1",
         "SwiftPin 瞬贴 — 公式识别",
-        1000,
-        660,
+        Kind::Formula,
         dark,
-        "Microsoft YaHei UI",
+        &config.appearance.theme_font,
         &mut host,
         |hwnd, ui, h| {
-            h.delim_cb = ui.combo(
-                hwnd,
-                12,
-                12,
-                156,
-                401,
-                &[
+            h.delim_cb = ui.combo(hwnd, 401, &[
                     "无定界符",
                     "行内 $...$",
                     "行内 \\(...\\)",
@@ -1451,13 +1440,7 @@ pub fn open_formula_window(
                 ],
                 3,
             );
-            h.fmt_cb = ui.combo(
-                hwnd,
-                174,
-                12,
-                176,
-                402,
-                &[
+            h.fmt_cb = ui.combo(hwnd, 402, &[
                     "LaTeX",
                     "纯文本",
                     "公式图像 (位图)",
@@ -1468,50 +1451,36 @@ pub fn open_formula_window(
                 ],
                 0,
             );
-            h.strip_chk = ui.checkbox(hwnd, 358, 14, 120, 403, "去除多余空格", h.state.strip_extra_spaces);
-            let _ = ui.button(hwnd, 484, 10, 108, 26, 404, "复制公式", true);
-            let _ = ui.button(hwnd, 600, 10, 120, 26, 405, "导出 DOCX", false);
-            let _ = ui.button(hwnd, 728, 10, 118, 26, 406, "导出 SVG", false);
-            let _ = ui.button(hwnd, 854, 10, 118, 26, 407, "导出 PNG", false);
+            h.strip_chk = ui.checkbox(hwnd, 403, "去除多余空格", h.state.strip_extra_spaces);
+            let _ = ui.button(hwnd, 404, "复制公式");
+            let _ = ui.button(hwnd, 405, "导出 DOCX");
+            let _ = ui.button(hwnd, 406, "导出 SVG");
+            let _ = ui.button(hwnd, 407, "导出 PNG");
 
-            let _ = ui.static_lbl(hwnd, 344, 46, 220, 20, "公式实时图形渲染预览：", true);
-            // Graphical LaTeX render canvas sits at (344, 68, 730, 214) painted in WM_PAINT!
-            let _ = ui.static_lbl(hwnd, 344, 222, 200, 20, "LaTeX 源码编辑：", false);
-            h.latex_edit = ui.multiline_edit(hwnd, 344, 244, 386, 134, 408, h.state.current_latex(), false, true);
-            let _ = ui.static_lbl(hwnd, 344, 386, 240, 20, "当前复制格式转换预览：", false);
+            h.latex_edit = ui.multiline_edit(hwnd, 408, h.state.current_latex(), false);
             let preview = h.state.convert_current(h.state.copy_format);
-            h.preview_edit = ui.multiline_edit(hwnd, 344, 408, 386, 144, 409, &preview, true, true);
+            h.preview_edit = ui.multiline_edit(hwnd, 409, &preview, true);
 
-            let _ = ui.static_lbl(hwnd, 742, 46, 180, 20, "公式列表：", false);
-            h.list_lb = ui.listbox(hwnd, 742, 68, 230, 484, 410, true);
+            h.list_lb = ui.listbox(hwnd, 410);
             unsafe {
                 for (i, item) in h.state.formulas.iter().enumerate() {
-                    let row = to_wide(&format!("公式 #{}: {}", i + 1, item.latex));
+                    let row = to_wide(&format!("{}.  {}", i + 1, item.latex));
                     SendMessageW(h.list_lb, LB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(row.as_ptr() as isize)));
                 }
                 SendMessageW(h.list_lb, LB_SETCURSEL, Some(WPARAM(0)), Some(LPARAM(0)));
             }
 
-            h.status_lbl = ui.static_lbl(
-                hwnd,
-                12,
-                572,
-                770,
-                24,
-                "上方实时图形渲染 LaTeX 数学排版；选择「公式图像」可复制真位图，导出 PNG 输出渲染公式图。",
-                false,
-            );
-            let _ = ui.button(hwnd, 824, 568, 148, 30, 411, "关闭", false);
+            h.status_lbl = ui.status(hwnd, "编辑 LaTeX 源码即可刷新公式预览");
+            let _ = ui.button(hwnd, 411, "关闭");
         },
-        |hwnd, dpi, msg, wparam, _lparam, h| match msg {
+        |hwnd, _dpi, msg, wparam, _lparam, h| match msg {
             WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
                 unsafe {
-                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let hdc = HDC(wparam.0 as *mut _);
                     // Left pane: source capture image
-                    paint_rgba_preview(hdc, h.frame, scaled_rect(12, 48, 332, 552, dpi), 1.0);
+                    paint_rgba_preview_on_bg(hdc, h.frame, dialog::area(hwnd, 0), 1.0, Skin::new(dark).canvas);
                     // Top-center pane: REAL graphical rendered LaTeX formula bitmap!
-                    let f_rect = scaled_rect(344, 68, 730, 214, dpi);
+                    let f_rect = dialog::area(hwnd, 1);
                     paint_rgba_preview_on_bg(
                         hdc,
                         &h.state.rendered_bitmap,
@@ -1519,14 +1488,13 @@ pub fn open_formula_window(
                         1.0,
                         COLORREF(0x00FFFFFF),
                     );
-                    let border_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00CCCCCC));
+                    let border_pen = CreatePen(PS_SOLID, 1, Skin::new(dark).line);
                     let old_p = SelectObject(hdc, HGDIOBJ(border_pen.0));
                     let old_b = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
                     let _ = Rectangle(hdc, f_rect.left, f_rect.top, f_rect.right, f_rect.bottom);
                     let _ = SelectObject(hdc, old_b);
                     let _ = SelectObject(hdc, old_p);
                     let _ = DeleteObject(HGDIOBJ(border_pen.0));
-                    let _ = EndPaint(hwnd, &ps);
                 }
                 Some(LRESULT(0))
             }
@@ -1551,7 +1519,7 @@ pub fn open_formula_window(
                     (408, EN_CHANGE) => {
                         h.state.set_current_latex(get_text(h.latex_edit));
                         set_text(h.preview_edit, &h.state.convert_current(h.state.copy_format));
-                        let f_rect = scaled_rect(344, 68, 730, 214, dpi);
+                        let f_rect = dialog::area(hwnd, 1);
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), Some(&f_rect), false);
                         }
@@ -1563,7 +1531,7 @@ pub fn open_formula_window(
                             h.state.refresh_rendered_formula(2.0);
                             set_text(h.latex_edit, h.state.current_latex());
                             set_text(h.preview_edit, &h.state.convert_current(h.state.copy_format));
-                            let f_rect = scaled_rect(344, 68, 730, 214, dpi);
+                            let f_rect = dialog::area(hwnd, 1);
                             unsafe {
                                 let _ = InvalidateRect(Some(hwnd), Some(&f_rect), false);
                             }
@@ -1661,9 +1629,9 @@ impl DocumentWindowState {
 
     /// Synchronize edited Markdown back into structured `DocumentBlock`s (headings, lists, tables, formulas, paragraphs).
     pub fn apply_markdown_edit(&mut self, md: &str) {
-        self.markdown = md.to_string();
+        self.markdown = md.replace("\r\n", "\n");
         let mut blocks = Vec::new();
-        for chunk in md.split("\n\n") {
+        for chunk in self.markdown.split("\n\n") {
             let trimmed = chunk.trim();
             if trimmed.is_empty() {
                 continue;
@@ -2110,8 +2078,16 @@ pub fn open_document_window(
     frame: &RgbaFrame,
     initial_document: StructuredDocument,
 ) -> Result<Option<StructuredDocument>, FeatureWindowError> {
+    open_document_window_with_config(frame, initial_document, &AppConfig::default())
+}
+
+pub fn open_document_window_with_config(
+    frame: &RgbaFrame,
+    initial_document: StructuredDocument,
+    config: &AppConfig,
+) -> Result<Option<StructuredDocument>, FeatureWindowError> {
     let mut state = DocumentWindowState::new(initial_document);
-    let dark = false;
+    let dark = dialog_style::is_dark(config.appearance.theme_mode);
     let mut saved = false;
 
     struct DocHost<'a> {
@@ -2139,56 +2115,45 @@ pub fn open_document_window(
     run_modal_window(
         "SwiftPin_DocumentWindow_v1",
         "SwiftPin 瞬贴 — 文档识别",
-        1020,
-        660,
+        Kind::Document,
         dark,
-        "Microsoft YaHei UI",
+        &config.appearance.theme_font,
         &mut host,
         |hwnd, ui, h| {
-            h.toggle_btn = ui.button(hwnd, 12, 10, 162, 26, 501, "切换到排版预览", true);
-            let _ = ui.button(hwnd, 180, 10, 118, 26, 502, "复制 Markdown", false);
-            let _ = ui.button(hwnd, 304, 10, 138, 26, 503, "导出 Word (.docx)", false);
-            let _ = ui.button(hwnd, 448, 10, 96, 26, 504, "导出 PDF", false);
-            let _ = ui.button(hwnd, 550, 10, 106, 26, 505, "导出 LaTeX", false);
-            let _ = ui.button(hwnd, 662, 10, 126, 26, 506, "导出 Markdown", false);
-            h.prev_page_btn = ui.button(hwnd, 804, 10, 88, 26, 509, "上一页", false);
-            h.next_page_btn = ui.button(hwnd, 898, 10, 92, 26, 510, "下一页", false);
+            h.toggle_btn = ui.button(hwnd, 501, "切换到排版预览");
+            let _ = ui.button(hwnd, 502, "复制 Markdown");
+            let _ = ui.button(hwnd, 503, "导出 Word");
+            let _ = ui.button(hwnd, 504, "导出 PDF");
+            let _ = ui.button(hwnd, 505, "导出 LaTeX");
+            let _ = ui.button(hwnd, 506, "导出 Markdown");
+            h.prev_page_btn = ui.button(hwnd, 509, "上一页");
+            h.next_page_btn = ui.button(hwnd, 510, "下一页");
             unsafe {
                 let _ = ShowWindow(h.prev_page_btn, SW_HIDE);
                 let _ = ShowWindow(h.next_page_btn, SW_HIDE);
             }
 
-            h.md_edit = ui.multiline_edit(hwnd, 472, 46, 518, 510, 507, &h.state.markdown, false, true);
-            h.status_lbl = ui.static_lbl(
-                hwnd,
-                12,
-                574,
-                786,
-                24,
-                "当前视图：Markdown 源码编辑。点击左上角可切换排版预览；导出 PDF 将直接排版输出当前编辑内容。",
-                false,
-            );
-            let _ = ui.button(hwnd, 842, 570, 148, 30, 508, "完成", false);
+            h.md_edit = ui.multiline_edit(hwnd, 507, &h.state.markdown, false);
+            h.status_lbl = ui.status(hwnd, "正在编辑 Markdown 源码");
+            let _ = ui.button(hwnd, 508, "完成");
         },
-        |hwnd, dpi, msg, wparam, _lparam, h| match msg {
+        |hwnd, _dpi, msg, wparam, _lparam, h| match msg {
             WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
                 unsafe {
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    paint_rgba_preview(hdc, h.frame, scaled_rect(12, 46, 460, 556, dpi), 1.0);
+                    let hdc = HDC(wparam.0 as *mut _);
+                    paint_rgba_preview_on_bg(hdc, h.frame, dialog::area(hwnd, 0), 1.0, Skin::new(dark).canvas);
                     if h.state.preview_mode {
-                        let pv_rect = scaled_rect(472, 46, 990, 556, dpi);
+                        let pv_rect = dialog::area(hwnd, 1);
                         if let Some(page) = h.state.preview_pages.get(h.state.preview_page_idx) {
                             paint_rgba_preview_on_bg(
                                 hdc,
                                 page,
                                 pv_rect,
                                 1.0,
-                                COLORREF(0x00F4F6F9),
+                                Skin::new(dark).canvas,
                             );
                         }
                     }
-                    let _ = EndPaint(hwnd, &ps);
                 }
                 Some(LRESULT(0))
             }
@@ -2201,7 +2166,7 @@ pub fn open_document_window(
                             h.state.apply_markdown_edit(&get_text(h.md_edit));
                             h.state.rebuild_preview_pages();
                             h.state.preview_mode = true;
-                            set_text(h.toggle_btn, "切换到 Markdown 源码");
+                            set_text(h.toggle_btn, "编辑 Markdown");
                             unsafe {
                                 let _ = ShowWindow(h.md_edit, SW_HIDE);
                                 let _ = ShowWindow(h.prev_page_btn, SW_SHOW);
@@ -2367,15 +2332,14 @@ pub fn format_modern_save_size_label(
                 100.0
             };
             format!(
-                "实时体积预览 — 预估大小: {:.1} KB ({} 字节，原始体积的 {:.1}%，{} / 质量 {})",
+                "预估大小: {:.1} KB    ·    {}    ·    画质 {}    ·    原始大小的 {:.1}%",
                 b as f64 / 1024.0,
-                b,
-                ratio,
                 export_format_display_name(fmt),
-                quality
+                quality,
+                ratio
             )
         }
-        None => "实时体积预览：当前编码格式暂不支持估算文件体积。".into(),
+        None => "当前格式暂不支持大小估算".into(),
     }
 }
 
@@ -2605,7 +2569,7 @@ pub fn open_modern_save_dialog(
     }
 
     let _ = state.refresh_size_preview(frame, scene);
-    let dark = config.appearance.theme_mode == ThemeMode::Dark;
+    let dark = dialog_style::is_dark(config.appearance.theme_mode);
     let mut accepted = false;
 
     struct SaveHost<'a> {
@@ -2616,6 +2580,7 @@ pub fn open_modern_save_dialog(
         updating_fields: bool,
         fmt_cb: HWND,
         qual_slider: HWND,
+        tracking_quality: bool,
         qual_edit: HWND,
         preset_cb: HWND,
         bm_cb: HWND,
@@ -2631,6 +2596,34 @@ pub fn open_modern_save_dialog(
         size_lbl: HWND,
     }
 
+    impl SaveHost<'_> {
+        fn refresh_preview(&mut self, hwnd: HWND) {
+            self.state.apply_ui_inputs(
+                &get_text(self.qual_edit),
+                &get_text(self.w_edit),
+                &get_text(self.h_edit),
+                &get_text(self.pct_edit),
+            );
+            let estimated = self.state.refresh_size_preview(self.frame, self.scene).ok();
+            if estimated.is_none() {
+                self.state.compressed_preview = None;
+            }
+            set_text(
+                self.size_lbl,
+                &format_modern_save_size_label(
+                    estimated,
+                    self.frame.width as usize * self.frame.height as usize * 4,
+                    self.state.options.quality,
+                    self.state.options.format,
+                ),
+            );
+            let preview = dialog::area(hwnd, 0);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), Some(&preview), false);
+            }
+        }
+    }
+
     let mut host = SaveHost {
         frame,
         scene,
@@ -2639,6 +2632,7 @@ pub fn open_modern_save_dialog(
         updating_fields: false,
         fmt_cb: HWND::default(),
         qual_slider: HWND::default(),
+        tracking_quality: false,
         qual_edit: HWND::default(),
         preset_cb: HWND::default(),
         bm_cb: HWND::default(),
@@ -2657,148 +2651,106 @@ pub fn open_modern_save_dialog(
     run_modal_window(
         "SwiftPin_ModernSaveDialog_v1",
         "SwiftPin 瞬贴 — 保存图片",
-        960,
-        600,
+        Kind::Save,
         dark,
         &config.appearance.theme_font,
         &mut host,
         |hwnd, ui, h| {
-            let mut y = 16;
-            let _ = ui.static_lbl(hwnd, 444, y + 3, 96, 20, "保存格式：", false);
             let fmt_idx = EXPORT_FORMATS
                 .iter()
                 .position(|&f| f == h.state.options.format)
                 .unwrap_or(0);
             h.fmt_cb = ui.combo(
                 hwnd,
-                544,
-                y,
-                384,
                 601,
                 &["PNG", "JPEG", "BMP", "WebP", "AVIF", "TIFF", "SVG", "PDF"],
                 fmt_idx,
             );
-            y += 34;
 
-            let _ = ui.static_lbl(hwnd, 444, y + 4, 96, 20, "图像质量：", false);
-            h.qual_slider = ui.trackbar(hwnd, 544, y, 204, 28, 620, 1, 100, h.state.options.quality as i32);
-            h.qual_edit = ui.edit(hwnd, 756, y + 1, 56, 24, 602, &h.state.options.quality.to_string());
-            let _ = ui.button(hwnd, 820, y, 108, 26, 605, "刷新体积预览", true);
-            y += 36;
+            h.qual_slider = ui.trackbar(hwnd, 620, 1, 100, h.state.options.quality as i32);
+            h.qual_edit = ui.edit(hwnd, 602, &h.state.options.quality.to_string());
+            let _ = ui.button(hwnd, 605, "更新预览");
 
-            let _ = ui.static_lbl(hwnd, 444, y + 3, 96, 20, "缩放 (像素)：", false);
-            h.w_edit = ui.edit(hwnd, 544, y, 76, 24, 606, &h.state.orig_width.to_string());
-            let _ = ui.static_lbl(hwnd, 624, y + 3, 14, 20, "×", false);
-            h.h_edit = ui.edit(hwnd, 640, y, 76, 24, 607, &h.state.orig_height.to_string());
-            let _ = ui.static_lbl(hwnd, 724, y + 3, 56, 20, "百分比：", false);
-            h.pct_edit = ui.edit(hwnd, 782, y, 52, 24, 608, "100");
-            let _ = ui.static_lbl(hwnd, 838, y + 3, 18, 20, "%", false);
-            let _ = ui.button(hwnd, 856, y - 1, 72, 26, 609, "还原尺寸", false);
-            y += 32;
+            h.w_edit = ui.edit(hwnd, 606, &h.state.orig_width.to_string());
+            h.h_edit = ui.edit(hwnd, 607, &h.state.orig_height.to_string());
+            h.pct_edit = ui.edit(hwnd, 608, "100");
+            let _ = ui.button(hwnd, 609, "还原尺寸");
 
-            h.lock_aspect_chk = ui.checkbox(hwnd, 544, y, 160, 621, "锁定纵横比", h.state.lock_aspect);
-            let _ = ui.button(hwnd, 724, y - 2, 100, 24, 603, "质量 -10", false);
-            let _ = ui.button(hwnd, 830, y - 2, 98, 24, 604, "质量 +10", false);
-            y += 32;
+            h.lock_aspect_chk = ui.checkbox(hwnd, 621, "锁定纵横比", h.state.lock_aspect);
+            let _ = ui.button(hwnd, 603, "−10");
+            let _ = ui.button(hwnd, 604, "+10");
 
-            let _ = ui.static_lbl(hwnd, 444, y + 3, 96, 20, "尺寸预设：", false);
-            let preset_labels: Vec<String> = std::iter::once("(保持原尺寸)".to_string())
+            let preset_labels: Vec<String> = std::iter::once("原始尺寸".to_string())
                 .chain(
                     h.state
                         .presets
                         .iter()
                         .map(|p| format!("{} ({}×{})", localize_preset_title(p), p.width, p.height)),
                 )
+                .chain(std::iter::once("自定义尺寸".to_owned()))
                 .collect();
             let preset_refs: Vec<&str> = preset_labels.iter().map(String::as_str).collect();
-            h.preset_cb = ui.combo(hwnd, 544, y, 384, 610, &preset_refs, 0);
-            y += 34;
+            h.preset_cb = ui.combo(hwnd, 610, &preset_refs, 0);
 
-            let _ = ui.static_lbl(hwnd, 444, y + 3, 96, 20, "路径书签：", false);
             let bm_labels: Vec<&str> = if h.state.bookmarks.is_empty() {
-                vec!["(暂无已配置的路径书签)"]
+                vec!["暂无书签"]
             } else {
-                h.state.bookmarks.iter().map(String::as_str).collect()
+                std::iter::once("选择书签")
+                    .chain(h.state.bookmarks.iter().map(String::as_str))
+                    .collect()
             };
-            h.bm_cb = ui.combo(hwnd, 544, y, 384, 611, &bm_labels, 0);
-            y += 34;
+            h.bm_cb = ui.combo(hwnd, 611, &bm_labels, 0);
 
-            let _ = ui.static_lbl(hwnd, 444, y + 3, 96, 20, "保存目录：", false);
-            h.dir_edit = ui.edit(hwnd, 544, y, 294, 24, 612, &h.state.target_dir.to_string_lossy());
-            let _ = ui.button(hwnd, 844, y - 1, 84, 26, 613, "浏览...", false);
-            y += 34;
+            h.dir_edit = ui.edit(hwnd, 612, &h.state.target_dir.to_string_lossy());
+            let _ = ui.button(hwnd, 613, "浏览…");
 
-            let _ = ui.static_lbl(hwnd, 444, y + 3, 96, 20, "文件名：", false);
-            h.file_edit = ui.edit(hwnd, 544, y, 384, 24, 614, &h.state.filename);
-            y += 34;
+            h.file_edit = ui.edit(hwnd, 614, &h.state.filename);
 
-            h.exif_chk = ui.checkbox(hwnd, 444, y, 130, 615, "写入 EXIF", h.state.options.write_exif);
-            h.copy_file_chk = ui.checkbox(hwnd, 586, y, 160, 616, "保存后复制文件", h.state.copy_file);
-            h.copy_path_chk = ui.checkbox(hwnd, 756, y, 160, 617, "保存后复制路径", h.state.copy_path);
-            y += 34;
+            h.exif_chk = ui.checkbox(hwnd, 615, "写入 EXIF", h.state.options.write_exif);
+            h.copy_file_chk = ui.checkbox(hwnd, 616, "保存后复制文件", h.state.copy_file);
+            h.copy_path_chk = ui.checkbox(hwnd, 617, "保存后复制路径", h.state.copy_path);
 
             let raw_bytes = (h.frame.width as usize) * (h.frame.height as usize) * 4;
-            h.size_lbl = ui.static_lbl(
+            h.size_lbl = ui.status(
                 hwnd,
-                444,
-                y,
-                486,
-                48,
                 &format_modern_save_size_label(
                     h.state.last_estimated_bytes,
                     raw_bytes,
                     h.state.options.quality,
                     h.state.options.format,
                 ),
-                true,
             );
 
-            let _ = ui.button(hwnd, 682, 514, 118, 32, 618, "保存", true);
-            let _ = ui.button(hwnd, 810, 514, 118, 32, 619, "取消", false);
+            let _ = ui.button(hwnd, 618, "保存");
+            let _ = ui.button(hwnd, 619, "取消");
         },
-        |hwnd, dpi, msg, wparam, lparam, h| match msg {
+        |hwnd, _dpi, msg, wparam, lparam, h| match msg {
             WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
                 unsafe {
-                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let hdc = HDC(wparam.0 as *mut _);
                     // Render the LIVE compressed & decoded preview bitmap so quality/resize effects are truly visible!
                     let preview_src = h.state.compressed_preview.as_ref().unwrap_or(h.frame);
-                    paint_rgba_preview(hdc, preview_src, scaled_rect(14, 16, 428, 546, dpi), 1.0);
-                    let _ = EndPaint(hwnd, &ps);
+                    paint_rgba_preview_on_bg(hdc, preview_src, dialog::area(hwnd, 0), 1.0, Skin::new(dark).canvas);
                 }
                 Some(LRESULT(0))
             }
-            WM_HSCROLL => {
-                if lparam.0 == h.qual_slider.0 as isize {
-                    let pos = unsafe { SendMessageW(h.qual_slider, TBM_GETPOS, None, None).0 }
-                        .clamp(1, 100) as u8;
-                    h.state.apply_ui_inputs(
-                        &pos.to_string(),
-                        &get_text(h.w_edit),
-                        &get_text(h.h_edit),
-                        &get_text(h.pct_edit),
-                    );
-                    h.updating_fields = true;
-                    set_text(h.qual_edit, &pos.to_string());
-                    h.updating_fields = false;
-                    let raw_bytes = (h.frame.width as usize) * (h.frame.height as usize) * 4;
-                    let est = h.state.refresh_size_preview(h.frame, h.scene).ok();
-                    set_text(
-                        h.size_lbl,
-                        &format_modern_save_size_label(
-                            est,
-                            raw_bytes,
-                            h.state.options.quality,
-                            h.state.options.format,
-                        ),
-                    );
-                    let pv_rect = scaled_rect(14, 16, 428, 546, dpi);
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), Some(&pv_rect), false);
-                    }
+            WM_HSCROLL if lparam.0 == h.qual_slider.0 as isize => {
+                use windows::Win32::UI::Controls::{TB_ENDTRACK, TB_THUMBTRACK};
+                let event = wparam.0 as u32 & 0xffff;
+                if event == TB_ENDTRACK && !h.tracking_quality {
                     return Some(LRESULT(0));
                 }
-                None
+                let pos = unsafe { SendMessageW(h.qual_slider, TBM_GETPOS, None, None).0 }.clamp(1, 100) as u8;
+                set_text(h.qual_edit, &pos.to_string());
+                // Encoding a full-resolution image for every pointer position stalls the UI.
+                // TB_THUMBPOSITION (or TB_ENDTRACK on cancel) flushes the final value once.
+                h.tracking_quality = event == TB_THUMBTRACK;
+                if h.tracking_quality {
+                    set_text(h.size_lbl, "松开滑块后更新预览");
+                } else {
+                    h.refresh_preview(hwnd);
+                }
+                Some(LRESULT(0))
             }
             WM_COMMAND => {
                 if h.updating_fields {
@@ -2806,12 +2758,16 @@ pub fn open_modern_save_dialog(
                 }
                 let id = (wparam.0 & 0xFFFF) as usize;
                 let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                let raw_bytes = (h.frame.width as usize) * (h.frame.height as usize) * 4;
+                if matches!((id, notify), (606..=608, EN_CHANGE)) {
+                    set_text(h.size_lbl, "尺寸已修改，点击“更新预览”查看大小");
+                }
                 let mut recalc = false;
                 match (id, notify) {
                     (601, CBN_SELCHANGE) => {
                         let sel = unsafe { SendMessageW(h.fmt_cb, CB_GETCURSEL, None, None).0 } as usize;
-                        h.state.set_format(EXPORT_FORMATS.get(sel).copied().unwrap_or(ExportFormat::Png));
+                        h.state.filename = get_text(h.file_edit);
+                        h.state
+                            .set_format(EXPORT_FORMATS.get(sel).copied().unwrap_or(ExportFormat::Png));
                         set_text(h.file_edit, &h.state.filename);
                         recalc = true;
                     }
@@ -2851,36 +2807,47 @@ pub fn open_modern_save_dialog(
                         }
                         recalc = true;
                     }
-                    (605, BN_CLICKED) => {
-                        h.state.apply_ui_inputs(
-                            &get_text(h.qual_edit),
-                            &get_text(h.w_edit),
-                            &get_text(h.h_edit),
-                            &get_text(h.pct_edit),
-                        );
-                        recalc = true;
-                    }
-                    (606, EN_CHANGE) => {
+                    (605, BN_CLICKED) => recalc = true,
+                    (606 | 607, EN_CHANGE) => {
+                        let (src, dst) = if id == 606 {
+                            (h.w_edit, h.h_edit)
+                        } else {
+                            (h.h_edit, h.w_edit)
+                        };
+                        h.updating_fields = true;
                         if h.state.lock_aspect {
-                            if let Ok(w) = get_text(h.w_edit).trim().parse::<u32>() {
-                                let new_h = h.state.locked_height_for_width(w);
-                                h.updating_fields = true;
-                                set_text(h.h_edit, &new_h.to_string());
-                                h.updating_fields = false;
+                            if let Ok(n) = get_text(src).trim().parse::<u32>() {
+                                let linked = if id == 606 {
+                                    h.state.locked_height_for_width(n)
+                                } else {
+                                    h.state.locked_width_for_height(n)
+                                };
+                                set_text(dst, &linked.to_string());
                             }
                         }
+                        // An explicit pixel edit supersedes an earlier percentage.
+                        set_text(h.pct_edit, "");
+                        select_combo(h.preset_cb, h.state.presets.len() + 1);
+                        h.updating_fields = false;
                     }
-                    (607, EN_CHANGE) => {
-                        if h.state.lock_aspect {
-                            if let Ok(ht) = get_text(h.h_edit).trim().parse::<u32>() {
-                                let new_w = h.state.locked_width_for_height(ht);
+                    (608, EN_CHANGE) => {
+                        if let Ok(pct) = get_text(h.pct_edit).trim().parse::<f32>() {
+                            if pct.is_finite() {
                                 h.updating_fields = true;
-                                set_text(h.w_edit, &new_w.to_string());
+                                let scale = f64::from(pct.clamp(1.0, 400.0)) / 100.0;
+                                let resized = |n| (f64::from(n) * scale).round().max(1.0) as u32;
+                                set_text(h.w_edit, &resized(h.state.orig_width).to_string());
+                                set_text(h.h_edit, &resized(h.state.orig_height).to_string());
+                                select_combo(
+                                    h.preset_cb,
+                                    if scale == 1.0 { 0 } else { h.state.presets.len() + 1 },
+                                );
                                 h.updating_fields = false;
                             }
                         }
                     }
                     (609, BN_CLICKED) => {
+                        select_combo(h.preset_cb, 0);
                         h.state.options.resize = ExportResize::None;
                         h.updating_fields = true;
                         set_text(h.w_edit, &h.state.orig_width.to_string());
@@ -2901,21 +2868,24 @@ pub fn open_modern_save_dialog(
                             set_text(h.w_edit, &p.width.to_string());
                             set_text(h.h_edit, &p.height.to_string());
                         }
-                        set_text(h.pct_edit, "100");
+                        set_text(h.pct_edit, if sel == 0 { "100" } else { "" });
                         h.updating_fields = false;
                         recalc = true;
                     }
                     (611, CBN_SELCHANGE) => {
                         let sel = unsafe { SendMessageW(h.bm_cb, CB_GETCURSEL, None, None).0 } as usize;
-                        h.state.apply_bookmark(sel);
-                        set_text(h.dir_edit, &h.state.target_dir.to_string_lossy());
+                        if let Some(index) = sel.checked_sub(1) {
+                            h.state.apply_bookmark(index);
+                            set_text(h.dir_edit, &h.state.target_dir.to_string_lossy());
+                        }
                     }
+                    (612, EN_CHANGE) => select_combo(h.bm_cb, 0),
                     (613, BN_CLICKED) => {
                         let ext = h.state.options.format.extension();
-                        if let Some(p) =
-                            browse_save_file(hwnd, "所有文件 (*.*)\0*.*\0\0", ext, &h.state.filename)
+                        if let Some(p) = browse_save_file(hwnd, "所有文件 (*.*)\0*.*\0\0", ext, &h.state.filename)
                         {
                             if let Some(dir) = p.parent() {
+                                select_combo(h.bm_cb, 0);
                                 h.state.target_dir = dir.to_path_buf();
                                 set_text(h.dir_edit, &dir.to_string_lossy());
                             }
@@ -2954,20 +2924,7 @@ pub fn open_modern_save_dialog(
                     _ => {}
                 }
                 if recalc {
-                    let est = h.state.refresh_size_preview(h.frame, h.scene).ok();
-                    set_text(
-                        h.size_lbl,
-                        &format_modern_save_size_label(
-                            est,
-                            raw_bytes,
-                            h.state.options.quality,
-                            h.state.options.format,
-                        ),
-                    );
-                    let pv_rect = scaled_rect(14, 16, 428, 546, dpi);
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), Some(&pv_rect), false);
-                    }
+                    h.refresh_preview(hwnd);
                 }
                 Some(LRESULT(0))
             }
@@ -3111,7 +3068,7 @@ pub fn open_custom_capture_dialog(
     last_rect: Option<PhysicalRect>,
 ) -> Result<CustomCaptureDialogResult, FeatureWindowError> {
     let mut state = CustomCaptureState::new(config, last_rect);
-    let dark = config.appearance.theme_mode == ThemeMode::Dark;
+    let dark = dialog_style::is_dark(config.appearance.theme_mode);
     let mut accepted = false;
 
     struct CustomHost<'a> {
@@ -3145,57 +3102,43 @@ pub fn open_custom_capture_dialog(
     run_modal_window(
         "SwiftPin_CustomCaptureDialog_v1",
         "SwiftPin 瞬贴 — 自定义与延时截图",
-        520,
-        360,
+        Kind::Capture,
         dark,
         &config.appearance.theme_font,
         &mut host,
         |hwnd, ui, h| {
-            let mut y = 16;
-            let _ = ui.static_lbl(hwnd, 16, y + 3, 90, 20, "预设管理：", false);
             let labels: Vec<String> = h
                 .state
                 .presets
                 .iter()
                 .map(|p| format!("{} ({}×{})", localize_preset_title(p), p.width, p.height))
                 .collect();
-            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            h.preset_cb = ui.combo(hwnd, 110, y, 224, 701, &refs, 0);
-            let _ = ui.button(hwnd, 340, y - 1, 74, 26, 712, "存为预设", false);
-            let _ = ui.button(hwnd, 418, y - 1, 74, 26, 713, "删除预设", false);
-            y += 38;
+            let refs: Vec<_> = std::iter::once("自定义尺寸")
+                .chain(labels.iter().map(String::as_str))
+                .collect();
+            h.preset_cb = ui.combo(hwnd, 701, &refs, 0);
+            let _ = ui.button(hwnd, 712, "存为预设");
+            let _ = ui.button(hwnd, 713, "删除预设");
 
-            let _ = ui.static_lbl(hwnd, 16, y + 3, 90, 20, "宽度 / 高度：", false);
-            h.w_edit = ui.edit(hwnd, 110, y, 92, 24, 702, &h.state.width.to_string());
-            let _ = ui.static_lbl(hwnd, 208, y + 3, 16, 20, "×", false);
-            h.h_edit = ui.edit(hwnd, 226, y, 92, 24, 703, &h.state.height.to_string());
-            let _ = ui.button(hwnd, 330, y - 1, 162, 26, 704, "交换宽高", false);
-            y += 36;
+            h.w_edit = ui.edit(hwnd, 702, &h.state.width.to_string());
+            h.h_edit = ui.edit(hwnd, 703, &h.state.height.to_string());
+            let _ = ui.button(hwnd, 704, "交换宽高");
 
-            h.lock_chk = ui.checkbox(hwnd, 110, y, 160, 705, "锁定纵横比", h.state.lock_aspect);
-            h.reuse_chk = ui.checkbox(hwnd, 286, y, 180, 706, "复用上次区域", h.state.reuse_last_region);
-            y += 34;
+            h.lock_chk = ui.checkbox(hwnd, 705, "锁定纵横比", h.state.lock_aspect);
+            h.reuse_chk = ui.checkbox(hwnd, 706, "复用上次区域", h.state.reuse_last_region);
 
-            let _ = ui.static_lbl(hwnd, 16, y + 3, 90, 20, "位置 X / Y：", false);
-            h.x_edit = ui.edit(hwnd, 110, y, 108, 24, 707, "");
-            h.y_edit = ui.edit(hwnd, 226, y, 108, 24, 708, "");
-            let _ = ui.static_lbl(hwnd, 342, y + 3, 150, 20, "(留空则跟随鼠标)", false);
-            y += 38;
+            h.x_edit = ui.edit(hwnd, 707, "");
+            h.y_edit = ui.edit(hwnd, 708, "");
 
-            let _ = ui.static_lbl(hwnd, 16, y + 3, 90, 20, "延时截图：", false);
             h.delay_cb = ui.combo(
                 hwnd,
-                110,
-                y,
-                224,
                 709,
                 &["无延迟", "0.5秒", "1秒", "3秒", "5秒", "10秒", "30秒", "60秒"],
                 0,
             );
-            y += 58;
 
-            let _ = ui.button(hwnd, 240, y, 120, 32, 710, "开始截图", true);
-            let _ = ui.button(hwnd, 372, y, 120, 32, 711, "取消", false);
+            let _ = ui.button(hwnd, 710, "开始截图");
+            let _ = ui.button(hwnd, 711, "取消");
         },
         |hwnd, _dpi, msg, wparam, _lparam, h| match msg {
             WM_COMMAND => {
@@ -3204,21 +3147,21 @@ pub fn open_custom_capture_dialog(
                 }
                 let id = (wparam.0 & 0xFFFF) as usize;
                 let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if matches!(
+                    (id, notify),
+                    (702 | 703 | 707 | 708, EN_CHANGE) | (704 | 706, BN_CLICKED) | (709, CBN_SELCHANGE)
+                ) {
+                    select_combo(h.preset_cb, 0);
+                }
                 match (id, notify) {
                     (701, CBN_SELCHANGE) => {
                         let sel = unsafe { SendMessageW(h.preset_cb, CB_GETCURSEL, None, None).0 } as usize;
-                        if h.state.apply_preset(sel) {
+                        if sel > 0 && h.state.apply_preset(sel - 1) {
                             h.updating = true;
                             set_text(h.w_edit, &h.state.width.to_string());
                             set_text(h.h_edit, &h.state.height.to_string());
-                            set_text(
-                                h.x_edit,
-                                &h.state.pos_x.map(|v| v.to_string()).unwrap_or_default(),
-                            );
-                            set_text(
-                                h.y_edit,
-                                &h.state.pos_y.map(|v| v.to_string()).unwrap_or_default(),
-                            );
+                            set_text(h.x_edit, &h.state.pos_x.map(|v| v.to_string()).unwrap_or_default());
+                            set_text(h.y_edit, &h.state.pos_y.map(|v| v.to_string()).unwrap_or_default());
                             let delay_idx = CUSTOM_CAPTURE_DELAY_PRESETS
                                 .iter()
                                 .enumerate()
@@ -3230,18 +3173,8 @@ pub fn open_custom_capture_dialog(
                                 .map(|(i, _)| i)
                                 .unwrap_or(0);
                             unsafe {
-                                SendMessageW(
-                                    h.delay_cb,
-                                    CB_SETCURSEL,
-                                    Some(WPARAM(delay_idx)),
-                                    Some(LPARAM(0)),
-                                );
-                                SendMessageW(
-                                    h.reuse_chk,
-                                    BM_SETCHECK,
-                                    Some(WPARAM(0)),
-                                    Some(LPARAM(0)),
-                                );
+                                SendMessageW(h.delay_cb, CB_SETCURSEL, Some(WPARAM(delay_idx)), Some(LPARAM(0)));
+                                SendMessageW(h.reuse_chk, BM_SETCHECK, Some(WPARAM(0)), Some(LPARAM(0)));
                             }
                             h.updating = false;
                         }
@@ -3297,18 +3230,34 @@ pub fn open_custom_capture_dialog(
                         let added = h.state.add_current_as_preset();
                         let label = to_wide(&format!("{} ({}×{})", added.title, added.width, added.height));
                         unsafe {
-                            let idx = SendMessageW(h.preset_cb, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(label.as_ptr() as isize))).0;
+                            let idx = SendMessageW(
+                                h.preset_cb,
+                                CB_ADDSTRING,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(label.as_ptr() as isize)),
+                            )
+                            .0;
                             if idx >= 0 {
-                                SendMessageW(h.preset_cb, CB_SETCURSEL, Some(WPARAM(idx as usize)), Some(LPARAM(0)));
+                                SendMessageW(
+                                    h.preset_cb,
+                                    CB_SETCURSEL,
+                                    Some(WPARAM(idx as usize)),
+                                    Some(LPARAM(0)),
+                                );
                             }
                         }
                     }
                     (713, BN_CLICKED) => {
                         let sel = unsafe { SendMessageW(h.preset_cb, CB_GETCURSEL, None, None).0 };
-                        if sel >= 0 && h.state.presets.len() > 1 && (sel as usize) < h.state.presets.len() {
-                            h.state.presets.remove(sel as usize);
+                        if sel > 0 && h.state.presets.len() > 1 && (sel as usize) <= h.state.presets.len() {
+                            h.state.presets.remove(sel as usize - 1);
                             unsafe {
-                                SendMessageW(h.preset_cb, CB_DELETESTRING, Some(WPARAM(sel as usize)), Some(LPARAM(0)));
+                                SendMessageW(
+                                    h.preset_cb,
+                                    CB_DELETESTRING,
+                                    Some(WPARAM(sel as usize)),
+                                    Some(LPARAM(0)),
+                                );
                                 SendMessageW(h.preset_cb, CB_SETCURSEL, Some(WPARAM(0)), Some(LPARAM(0)));
                             }
                         }
@@ -3349,6 +3298,10 @@ pub fn open_custom_capture_dialog(
 /// excludes itself from capture (`WDA_EXCLUDEFROMCAPTURE`), and returns `true` when completed
 /// or `false` if cancelled via `Esc` or `WM_QUIT`.
 pub fn run_delay_countdown_banner(delay_secs: f32, show_banner: bool) -> bool {
+    run_delay_countdown_banner_with_config(delay_secs, show_banner, &AppConfig::default())
+}
+
+pub fn run_delay_countdown_banner_with_config(delay_secs: f32, show_banner: bool, config: &AppConfig) -> bool {
     if !delay_secs.is_finite() || delay_secs <= 0.0 {
         return true;
     }
@@ -3361,16 +3314,12 @@ pub fn run_delay_countdown_banner(delay_secs: f32, show_banner: bool) -> bool {
         cancelled: bool,
         show_banner: bool,
         dpi: i32,
+        skin: Skin,
         font_bold: HFONT,
         font_small: HFONT,
     }
 
-    unsafe extern "system" fn countdown_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
+    unsafe extern "system" fn countdown_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CountdownState;
             if ptr.is_null() {
@@ -3408,67 +3357,34 @@ pub fn run_delay_countdown_banner(delay_secs: f32, show_banner: bool) -> bool {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
                     if st.show_banner {
-                        let w = dip(340, st.dpi);
-                        let h = dip(64, st.dpi);
-                        let bg = CreateSolidBrush(COLORREF(30 | (34 << 8) | (42 << 16)));
-                        let full = RECT { left: 0, top: 0, right: w, bottom: h };
-                        let _ = FillRect(hdc, &full, bg);
-                        let _ = DeleteObject(HGDIOBJ(bg.0));
-
-                        let border_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00F78504));
-                        let old_p = SelectObject(hdc, HGDIOBJ(border_pen.0));
-                        let old_b = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-                        let _ = Rectangle(hdc, 1, 1, w - 1, h - 1);
-                        let _ = SelectObject(hdc, old_b);
-                        let _ = SelectObject(hdc, old_p);
-                        let _ = DeleteObject(HGDIOBJ(border_pen.0));
-
+                        let skin = st.skin;
+                        let d = |n| dip(n, st.dpi);
+                        let mut rc = RECT::default();
+                        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+                        let x = d(16);
+                        let width = (rc.right - 2 * x).max(1);
+                        dialog_style::round(hdc, rc, 0, skin.card, skin.line);
                         let elapsed = st.started.elapsed().as_secs_f32().clamp(0.0, st.total_secs);
-                        let rem = (st.total_secs - elapsed).max(0.0);
-                        let ceil_sec = rem.ceil() as u32;
-                        let main_txt = if rem >= 1.0 {
-                            format!("延时截图倒计时：{ceil_sec}...（{rem:.1} 秒）")
-                        } else {
-                            format!("即将开始截图：{rem:.1} 秒...")
-                        };
-                        let sub_txt = "按 Esc 键可随时取消";
-
-                        let _ = SetBkMode(hdc, TRANSPARENT);
-                        let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));
-                        let old_f = SelectObject(hdc, HGDIOBJ(st.font_bold.0));
-                        let mut main_w: Vec<u16> = main_txt.encode_utf16().collect();
-                        let mut r1 = RECT {
-                            left: dip(14, st.dpi),
-                            top: dip(8, st.dpi),
-                            right: w - dip(14, st.dpi),
-                            bottom: dip(34, st.dpi),
-                        };
-                        let _ = DrawTextW(hdc, &mut main_w, &mut r1, DT_LEFT | DT_TOP);
-
-                        let _ = SelectObject(hdc, HGDIOBJ(st.font_small.0));
-                        let _ = SetTextColor(hdc, COLORREF(0x00D0D6E0));
-                        let mut sub_w: Vec<u16> = sub_txt.encode_utf16().collect();
-                        let mut r2 = RECT {
-                            left: dip(14, st.dpi),
-                            top: dip(34, st.dpi),
-                            right: w - dip(14, st.dpi),
-                            bottom: dip(52, st.dpi),
-                        };
-                        let _ = DrawTextW(hdc, &mut sub_w, &mut r2, DT_LEFT | DT_TOP);
-                        let _ = SelectObject(hdc, old_f);
-
-                        // Smooth bottom progress bar
-                        let frac = (1.0 - (elapsed / st.total_secs)).clamp(0.0, 1.0);
-                        let bar_w = ((w - dip(28, st.dpi)) as f32 * frac).round() as i32;
-                        let bar_rc = RECT {
-                            left: dip(14, st.dpi),
-                            top: h - dip(10, st.dpi),
-                            right: dip(14, st.dpi) + bar_w.max(2),
-                            bottom: h - dip(5, st.dpi),
-                        };
-                        let bar_br = CreateSolidBrush(COLORREF(0x00F78504));
-                        let _ = FillRect(hdc, &bar_rc, bar_br);
-                        let _ = DeleteObject(HGDIOBJ(bar_br.0));
+                        let left = st.total_secs - elapsed;
+                        let title = format!("{left:.1} 秒后截图");
+                        let line = |y, h| layout::rect(x, d(y), width, d(h));
+                        dialog_style::label(hdc, line(6, 26), st.font_bold, skin.text, &title, DT_LEFT);
+                        dialog_style::label(hdc, line(32, 22), st.font_small, skin.muted, "按 Esc 取消", DT_LEFT);
+                        let bar = line(60, 4);
+                        dialog_style::round(hdc, bar, d(2), skin.line, skin.line);
+                        let amount = (width as f32 * left / st.total_secs).round() as i32;
+                        if amount > 0 {
+                            dialog_style::round(
+                                hdc,
+                                RECT {
+                                    right: x + amount,
+                                    ..bar
+                                },
+                                d(2),
+                                skin.accent,
+                                skin.accent,
+                            );
+                        }
                     }
                     let _ = EndPaint(hwnd, &ps);
                     LRESULT(0)
@@ -3505,12 +3421,11 @@ pub fn run_delay_countdown_banner(delay_secs: f32, show_banner: bool) -> bool {
         };
         let _ = RegisterClassW(&wc);
 
-        let dpi = (GetDpiForSystem() as i32).max(96);
-        let w = dip(340, dpi);
-        let h = dip(64, dpi);
-        let sx = GetSystemMetrics(SM_CXSCREEN).max(800);
-        let x = (sx - w) / 2;
-        let y = dip(28, dpi);
+        let (work, dpi) = dialog::active_display();
+        let w = dip(340, dpi).min(work.right - work.left);
+        let h = dip(76, dpi).min(work.bottom - work.top);
+        let x = work.left + (work.right - work.left - w) / 2;
+        let y = (work.top + dip(28, dpi)).min(work.bottom - h);
 
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -3532,7 +3447,7 @@ pub fn run_delay_countdown_banner(delay_secs: f32, show_banner: bool) -> bool {
         // Exclude countdown HUD from capture so it never bleeds into the delayed screenshot!
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
-        let fonts = FontBundle::new("Microsoft YaHei UI", dpi);
+        let fonts = FontBundle::new(&config.appearance.theme_font, dpi);
         let mut st = CountdownState {
             started: Instant::now(),
             total_secs,
@@ -3540,8 +3455,9 @@ pub fn run_delay_countdown_banner(delay_secs: f32, show_banner: bool) -> bool {
             cancelled: false,
             show_banner,
             dpi,
-            font_bold: fonts.bold,
-            font_small: fonts.regular,
+            skin: Skin::new(dialog_style::is_dark(config.appearance.theme_mode)),
+            font_bold: fonts.heading,
+            font_small: fonts.small,
         };
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut st as *mut CountdownState) as isize);
         if show_banner {
@@ -3989,7 +3905,7 @@ pub fn open_stitch_window_with_capture(
     for (path, frame) in initial_frames {
         state.add_frame(frame, path);
     }
-    let dark = config.appearance.theme_mode == ThemeMode::Dark;
+    let dark = dialog_style::is_dark(config.appearance.theme_mode);
     let mut chosen_action: Option<ShotAction> = None;
 
     struct StitchFreeDrag {
@@ -4083,8 +3999,7 @@ pub fn open_stitch_window_with_capture(
     run_modal_window(
         "SwiftPin_StitchWindow_v1",
         "SwiftPin 瞬贴 — 拼图",
-        1040,
-        668,
+        Kind::Stitch,
         dark,
         &config.appearance.theme_font,
         &mut host,
@@ -4093,55 +4008,39 @@ pub fn open_stitch_window_with_capture(
                 DragAcceptFiles(hwnd, true);
             }
             // Row 1: Sources + reorder + layout + auto-arrange
-            let _ = ui.button(hwnd, 12, 10, 82, 26, 806, "添加图片", false);
-            let _ = ui.button(hwnd, 98, 10, 56, 26, 813, "粘贴", false);
-            let _ = ui.button(hwnd, 158, 10, 82, 26, 814, "新建截图", false);
-            let _ = ui.button(hwnd, 244, 10, 52, 26, 818, "上移", false);
-            let _ = ui.button(hwnd, 300, 10, 52, 26, 819, "下移", false);
-            let _ = ui.button(hwnd, 356, 10, 68, 26, 807, "移除", false);
+            let _ = ui.button(hwnd, 806, "添加图片");
+            let _ = ui.button(hwnd, 813, "粘贴");
+            let _ = ui.button(hwnd, 814, "新建截图");
+            let _ = ui.button(hwnd, 818, "上移");
+            let _ = ui.button(hwnd, 819, "下移");
+            let _ = ui.button(hwnd, 807, "移除");
 
-            let _ = ui.static_lbl(hwnd, 434, 15, 44, 20, "模式：", false);
-            h.mode_cb = ui.combo(hwnd, 478, 12, 86, 801, &["纵向", "横向", "自由"], 0);
-            let _ = ui.static_lbl(hwnd, 570, 15, 46, 20, "对齐：", false);
-            h.align_cb = ui.combo(hwnd, 616, 12, 104, 815, &["居中对齐", "左 / 顶对齐", "右 / 底对齐"], 0);
-            let _ = ui.button(hwnd, 728, 10, 108, 26, 816, "自由网格排列", false);
-            let _ = ui.button(hwnd, 844, 10, 168, 26, 805, "应用间距 / 外边距 / 背景", false);
+            h.mode_cb = ui.combo(hwnd, 801, &["纵向", "横向", "自由"], 0);
+            h.align_cb = ui.combo(hwnd, 815, &["居中对齐", "左 / 顶对齐", "右 / 底对齐"], 0);
+            let _ = ui.button(hwnd, 816, "自由网格排列");
+            let _ = ui.button(hwnd, 805, "应用设置");
 
             // Row 2: Gap, Margin, Background
-            let _ = ui.static_lbl(hwnd, 12, 46, 46, 20, "间距：", false);
-            h.gap_edit = ui.edit(hwnd, 60, 42, 60, 24, 803, "0");
-            let _ = ui.static_lbl(hwnd, 130, 46, 58, 20, "外边距：", false);
-            h.margin_edit = ui.edit(hwnd, 190, 42, 60, 24, 804, "0");
-            let _ = ui.static_lbl(hwnd, 264, 46, 46, 20, "背景：", false);
-            h.bg_cb = ui.combo(hwnd, 312, 42, 140, 802, &["透明", "自动", "白色", "黑色", "自定义"], 0);
-            let _ = ui.static_lbl(hwnd, 462, 46, 86, 20, "自定义背景色：", false);
-            h.custom_bg_edit = ui.edit(hwnd, 550, 42, 92, 24, 817, "#F5F5F5");
-            let _ = ui.static_lbl(hwnd, 654, 46, 360, 20, "自由模式下：画布内点击选中、拖动对齐吸附、滚轮缩放！", false);
+            h.gap_edit = ui.edit(hwnd, 803, "0");
+            h.margin_edit = ui.edit(hwnd, 804, "0");
+            h.bg_cb = ui.combo(hwnd, 802, &["透明", "自动", "白色", "黑色", "自定义"], 0);
+            h.custom_bg_edit = ui.edit(hwnd, 817, "#F5F5F5");
 
-            h.list_lb = ui.listbox(hwnd, 12, 76, 264, 480, 808, false);
+            h.list_lb = ui.listbox(hwnd, 808);
             refresh_stitch_list(h.list_lb, &h.state.items, h.state.selected_idx);
 
-            h.status_lbl = ui.static_lbl(
-                hwnd,
-                12,
-                576,
-                486,
-                24,
-                "支持添加/拖入 PNG/JPG/BMP/WebP/TIFF、粘贴、交互截图及自由模式拖动缩放。",
-                false,
-            );
-            let _ = ui.button(hwnd, 512, 572, 118, 30, 809, "复制拼图", true);
-            let _ = ui.button(hwnd, 638, 572, 118, 30, 810, "保存拼图", false);
-            let _ = ui.button(hwnd, 764, 572, 114, 30, 811, "贴图", false);
-            let _ = ui.button(hwnd, 886, 572, 126, 30, 812, "取消", false);
+            h.status_lbl = ui.status(hwnd, "拖入图片或从剪贴板粘贴");
+            let _ = ui.button(hwnd, 809, "复制拼图");
+            let _ = ui.button(hwnd, 810, "保存拼图");
+            let _ = ui.button(hwnd, 811, "贴图");
+            let _ = ui.button(hwnd, 812, "取消");
         },
-        |hwnd, dpi, msg, wparam, lparam, h| match msg {
+        |hwnd, _dpi, msg, wparam, lparam, h| match msg {
             WM_ERASEBKGND => Some(LRESULT(1)),
             WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
                 unsafe {
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
+                    let hdc = HDC(wparam.0 as *mut _);
+                    let canvas_rc = dialog::area(hwnd, 0);
                     let cw = (canvas_rc.right - canvas_rc.left).max(1);
                     let ch = (canvas_rc.bottom - canvas_rc.top).max(1);
                     let local_rc = RECT {
@@ -4150,7 +4049,7 @@ pub fn open_stitch_window_with_capture(
                         right: cw,
                         bottom: ch,
                     };
-                    let dark_bg = COLORREF(30 | (32 << 8) | (36 << 16));
+                    let dark_bg = Skin::new(dark).canvas;
 
                     if let Some(mem_dc) = h.offscreen.ensure(hdc, cw, ch) {
                         let bg = CreateSolidBrush(dark_bg);
@@ -4276,10 +4175,6 @@ pub fn open_stitch_window_with_capture(
                         let _ = BitBlt(hdc, canvas_rc.left, canvas_rc.top, cw, ch, Some(mem_dc), 0, 0, SRCCOPY);
                     }
 
-                    // Fill only the non-canvas parent chrome margins cleanly (canvas excluded -> zero flicker!)
-                    let _ = ExcludeClipRect(hdc, canvas_rc.left, canvas_rc.top, canvas_rc.right, canvas_rc.bottom);
-                    let _ = FillRect(hdc, &ps.rcPaint, HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void));
-                    let _ = EndPaint(hwnd, &ps);
                 }
                 Some(LRESULT(0))
             }
@@ -4289,7 +4184,7 @@ pub fn open_stitch_window_with_capture(
                 {
                     let cx = (lparam.0 & 0xFFFF) as i16 as i32;
                     let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
+                    let canvas_rc = dialog::area(hwnd, 0);
                     let (pw, ph) = (preview.width, preview.height);
                     if let Some((px, py)) =
                         client_to_preview_image_pt(cx, cy, canvas_rc, pw, ph, 1.0)
@@ -4342,7 +4237,7 @@ pub fn open_stitch_window_with_capture(
                     }
                     let cx = (latest_lp.0 & 0xFFFF) as i16 as i32;
                     let cy = ((latest_lp.0 >> 16) & 0xFFFF) as i16 as i32;
-                    let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
+                    let canvas_rc = dialog::area(hwnd, 0);
                     let (drag_idx, grab_off, origin, pw, ph) =
                         (drag.idx, drag.grab_off, drag.origin, drag.canvas_w, drag.canvas_h);
                     if let Some((px, py)) =
@@ -4377,7 +4272,7 @@ pub fn open_stitch_window_with_capture(
                 if h.dragging.take().is_some() {
                     h.state.snap_guides.clear();
                     let _ = h.state.rebuild_preview();
-                    let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
+                    let canvas_rc = dialog::area(hwnd, 0);
                     unsafe {
                         let _ = ReleaseCapture();
                         let _ = InvalidateRect(Some(hwnd), Some(&canvas_rc), false);
@@ -4404,7 +4299,7 @@ pub fn open_stitch_window_with_capture(
                     refresh_stitch_list(h.list_lb, &h.state.items, h.state.selected_idx);
                     let sc = h.state.items[sel].0.scale * 100.0;
                     set_text(h.status_lbl, &format!("已缩放第 {} 项至 {:.0}%", sel + 1, sc));
-                    let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
+                    let canvas_rc = dialog::area(hwnd, 0);
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), Some(&canvas_rc), false);
                     }
@@ -4437,7 +4332,7 @@ pub fn open_stitch_window_with_capture(
                 if added > 0 {
                     refresh_stitch_list(h.list_lb, &h.state.items, h.state.selected_idx);
                     set_text(h.status_lbl, &format!("已拖入并添加 {added} 张图片到拼图画布。"));
-                    let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
+                    let canvas_rc = dialog::area(hwnd, 0);
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), Some(&canvas_rc), false);
                     }
@@ -4593,7 +4488,7 @@ pub fn open_stitch_window_with_capture(
                     if let Ok(fr) = h.state.rebuild_preview() {
                         set_text(h.status_lbl, &format!("拼图画布尺寸：{} × {} 像素", fr.width, fr.height));
                     }
-                    let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
+                    let canvas_rc = dialog::area(hwnd, 0);
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), Some(&canvas_rc), false);
                     }
@@ -4747,7 +4642,7 @@ pub fn open_recording_playback_window(
     config: &AppConfig,
 ) -> Result<Option<PlaybackExportOutcome>, FeatureWindowError> {
     let mut state = PlaybackWindowState::from_clip(clip);
-    let dark = config.appearance.theme_mode == ThemeMode::Dark;
+    let dark = dialog_style::is_dark(config.appearance.theme_mode);
     let mut outcome: Option<PlaybackExportOutcome> = None;
 
     struct PbHost<'a> {
@@ -4825,7 +4720,7 @@ pub fn open_recording_playback_window(
             (get_text(h.mic_vol_edit).trim().parse::<f32>().unwrap_or(100.0) / 100.0).clamp(0.0, 2.0);
     }
 
-    fn refresh_pb_frame(hwnd: HWND, dpi: i32, h: &mut PbHost<'_>) {
+    fn refresh_pb_frame(hwnd: HWND, _dpi: i32, h: &mut PbHost<'_>) {
         h.cur_frame_bgra = h.state.read_current_composited(h.clip).map(|f| f.to_bgra());
         let first_ts = h.clip.frame_timestamp_ms(0).unwrap_or(0);
         let cur_ts = h
@@ -4855,7 +4750,7 @@ pub fn open_recording_playback_window(
                 h.state.fps
             ),
         );
-        let pv = scaled_rect(12, 12, 988, 360, dpi);
+        let pv = dialog::area(hwnd, 0);
         unsafe {
             let _ = InvalidateRect(Some(hwnd), Some(&pv), false);
         }
@@ -4864,110 +4759,73 @@ pub fn open_recording_playback_window(
     run_modal_window(
         "SwiftPin_RecordingPlayback_v1",
         "SwiftPin 瞬贴 — 录屏回放与导出",
-        1020,
-        720,
+        Kind::Playback,
         dark,
         &config.appearance.theme_font,
         &mut host,
         |hwnd, ui, h| {
-            // Interactive Timeline Scrubber right beneath video preview (`y = 368`)!
+            // Timeline and trim range
             let max_frame_idx = h.state.total_frames.saturating_sub(1).max(1) as i32;
-            let _ = ui.static_lbl(hwnd, 12, 372, 66, 20, "时间轴：", false);
-            h.scrubber_tb = ui.trackbar(hwnd, 80, 368, 908, 28, 930, 0, max_frame_idx, 0);
+            h.scrubber_tb = ui.trackbar(hwnd, 930, 0, max_frame_idx, 0);
 
-            // Interactive [PRO] Trim Start / End sliders (`y = 400`)!
-            let _ = ui.static_lbl(hwnd, 12, 405, 86, 20, "剪辑起点：", false);
-            h.trim_s_tb = ui.trackbar(hwnd, 100, 401, 290, 26, 931, 0, 1000, 0);
-            h.trim_s_edit = ui.edit(hwnd, 396, 402, 70, 24, 905, "0");
-            let _ = ui.static_lbl(hwnd, 470, 405, 24, 20, "ms", false);
+            // Trim range in milliseconds
+            h.trim_s_tb = ui.trackbar(hwnd, 931, 0, 1000, 0);
+            h.trim_s_edit = ui.edit(hwnd, 905, "0");
 
-            let _ = ui.static_lbl(hwnd, 504, 405, 86, 20, "剪辑终点：", false);
-            h.trim_e_tb = ui.trackbar(hwnd, 592, 401, 290, 26, 932, 0, 1000, 1000);
-            h.trim_e_edit = ui.edit(hwnd, 888, 402, 74, 24, 906, &h.state.trim_end_ms.to_string());
-            let _ = ui.static_lbl(hwnd, 966, 405, 24, 20, "ms", false);
+            h.trim_e_tb = ui.trackbar(hwnd, 932, 0, 1000, 1000);
+            h.trim_e_edit = ui.edit(hwnd, 906, &h.state.trim_end_ms.to_string());
 
             // Row 1: Playback, Speed, Format
-            let _ = ui.button(hwnd, 12, 438, 96, 28, 901, "播放 / 暂停", true);
-            let _ = ui.button(hwnd, 114, 438, 70, 28, 902, "上一帧", false);
-            let _ = ui.button(hwnd, 190, 438, 70, 28, 903, "下一帧", false);
+            let _ = ui.button(hwnd, 901, "播放 / 暂停");
+            let _ = ui.button(hwnd, 902, "上一帧");
+            let _ = ui.button(hwnd, 903, "下一帧");
 
-            let _ = ui.static_lbl(hwnd, 274, 444, 46, 20, "倍速：", false);
-            h.spd_cb = ui.combo(
-                hwnd,
-                322,
-                440,
-                84,
-                904,
-                &["0.2x", "0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x"],
-                3,
-            );
+            h.spd_cb = ui.combo(hwnd, 904, &["0.2x", "0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x"], 3);
 
-            let _ = ui.static_lbl(hwnd, 424, 444, 72, 20, "导出格式：", false);
-            h.fmt_cb = ui.combo(hwnd, 498, 440, 120, 907, &["MP4", "GIF", "WebP", "APNG"], 0);
+            h.fmt_cb = ui.combo(hwnd, 907, &["MP4", "GIF", "WebP", "APNG"], 0);
 
-            let _ = ui.static_lbl(hwnd, 636, 444, 58, 20, "进度条：", false);
-            h.prog_cb = ui.combo(
-                hwnd,
-                696,
-                440,
-                190,
-                915,
-                &["隐藏", "文字倒计时", "底部进度条"],
-                0,
-            );
+            h.prog_cb = ui.combo(hwnd, 915, &["隐藏", "文字倒计时", "底部进度条"], 0);
 
             // Row 2: Spatial Crop + Dual-Track Audio Volume / Mute
-            let _ = ui.static_lbl(hwnd, 12, 480, 134, 20, "空间裁剪 (X/Y/宽/高)：", false);
-            h.crop_x_edit = ui.edit(hwnd, 148, 476, 46, 24, 920, "");
-            h.crop_y_edit = ui.edit(hwnd, 198, 476, 46, 24, 921, "");
-            h.crop_w_edit = ui.edit(hwnd, 248, 476, 52, 24, 922, "");
-            h.crop_h_edit = ui.edit(hwnd, 304, 476, 52, 24, 923, "");
-            let _ = ui.button(hwnd, 362, 475, 68, 26, 925, "应用裁剪", false);
-            let _ = ui.button(hwnd, 434, 475, 68, 26, 924, "清除裁剪", false);
+            h.crop_x_edit = ui.edit(hwnd, 920, "");
+            h.crop_y_edit = ui.edit(hwnd, 921, "");
+            h.crop_w_edit = ui.edit(hwnd, 922, "");
+            h.crop_h_edit = ui.edit(hwnd, 923, "");
+            let _ = ui.button(hwnd, 925, "应用");
+            let _ = ui.button(hwnd, 924, "清除");
 
-            let _ = ui.static_lbl(hwnd, 514, 480, 82, 20, "系统音量 %：", false);
-            h.sys_vol_edit = ui.edit(hwnd, 598, 476, 48, 24, 908, "100");
-            h.sys_mute_chk = ui.checkbox(hwnd, 652, 478, 58, 909, "静音", false);
+            h.sys_vol_edit = ui.edit(hwnd, 908, "100");
+            h.sys_mute_chk = ui.checkbox(hwnd, 909, "静音", false);
 
-            let _ = ui.static_lbl(hwnd, 720, 480, 96, 20, "麦克风音量 %：", false);
-            h.mic_vol_edit = ui.edit(hwnd, 818, 476, 48, 24, 910, "100");
-            h.mic_mute_chk = ui.checkbox(hwnd, 872, 478, 58, 911, "静音", false);
+            h.mic_vol_edit = ui.edit(hwnd, 910, "100");
+            h.mic_mute_chk = ui.checkbox(hwnd, 911, "静音", false);
 
             // Row 3: Live Composited Overlays (Mouse, Keys, Webcam)
-            h.mouse_chk = ui.checkbox(hwnd, 12, 516, 152, 912, "鼠标点击动画", h.state.mouse_overlay.show_cursor);
-            h.key_chk = ui.checkbox(hwnd, 176, 516, 124, 913, "按键显示", h.state.key_overlay.enabled);
+            h.mouse_chk = ui.checkbox(hwnd, 912, "鼠标点击动画", h.state.mouse_overlay.show_cursor);
+            h.key_chk = ui.checkbox(hwnd, 913, "按键显示", h.state.key_overlay.enabled);
             let cam_label = if h.clip.has_webcam_overlays() {
                 "摄像头画中画 (已录制)"
             } else {
                 "摄像头画中画"
             };
-            h.cam_chk = ui.checkbox(hwnd, 312, 516, 180, 914, cam_label, h.state.show_webcam_overlay);
+            h.cam_chk = ui.checkbox(hwnd, 914, cam_label, h.state.show_webcam_overlay);
 
-            h.status_lbl = ui.static_lbl(
-                hwnd,
-                12,
-                558,
-                976,
-                24,
-                &format!(
+            h.status_lbl = ui.status(hwnd, &format!(
                     "第 1 / {} 帧  |  总时长：{} ms @ {} FPS  |  拖动时间轴或起止滑块实时预览",
                     h.state.total_frames.max(1),
                     h.state.duration_ms,
                     h.state.fps
-                ),
-                false,
-            );
-            let _ = ui.button(hwnd, 506, 610, 150, 32, 916, "导出保存", true);
-            let _ = ui.button(hwnd, 666, 610, 160, 32, 918, "复制到剪贴板", false);
-            let _ = ui.button(hwnd, 836, 610, 148, 32, 917, "关闭", false);
+                ));
+            let _ = ui.button(hwnd, 916, "导出保存");
+            let _ = ui.button(hwnd, 918, "复制到剪贴板");
+            let _ = ui.button(hwnd, 917, "关闭");
         },
         |hwnd, dpi, msg, wparam, lparam, h| match msg {
             WM_ERASEBKGND => Some(LRESULT(1)),
             WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
                 unsafe {
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    let pv_rc = scaled_rect(12, 12, 988, 360, dpi);
+                    let hdc = HDC(wparam.0 as *mut _);
+                    let pv_rc = dialog::area(hwnd, 0);
                     let pw = (pv_rc.right - pv_rc.left).max(1);
                     let ph = (pv_rc.bottom - pv_rc.top).max(1);
                     let local_rc = RECT {
@@ -4977,7 +4835,7 @@ pub fn open_recording_playback_window(
                         bottom: ph,
                     };
                     if let Some(mem_dc) = h.offscreen.ensure(hdc, pw, ph) {
-                        let bg = CreateSolidBrush(COLORREF(30 | (32 << 8) | (36 << 16)));
+                        let bg = CreateSolidBrush(Skin::new(dark).canvas);
                         let _ = FillRect(mem_dc, &local_rc, bg);
                         let _ = DeleteObject(HGDIOBJ(bg.0));
                         if let Some(ref bgra) = h.cur_frame_bgra {
@@ -4990,9 +4848,7 @@ pub fn open_recording_playback_window(
                         }
                         let _ = BitBlt(hdc, pv_rc.left, pv_rc.top, pw, ph, Some(mem_dc), 0, 0, SRCCOPY);
                     }
-                    let _ = ExcludeClipRect(hdc, pv_rc.left, pv_rc.top, pv_rc.right, pv_rc.bottom);
-                    let _ = FillRect(hdc, &ps.rcPaint, HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void));
-                    let _ = EndPaint(hwnd, &ps);
+
                 }
                 Some(LRESULT(0))
             }
@@ -5262,16 +5118,6 @@ fn dip(px: i32, dpi: i32) -> i32 {
     (px * dpi + 48) / 96
 }
 
-#[inline]
-fn scaled_rect(left: i32, top: i32, right: i32, bottom: i32, dpi: i32) -> RECT {
-    RECT {
-        left: dip(left, dpi),
-        top: dip(top, dpi),
-        right: dip(right, dpi),
-        bottom: dip(bottom, dpi),
-    }
-}
-
 fn resolve_ui_font_family(family: &str) -> &str {
     let trimmed = family.trim();
     if trimmed.is_empty() {
@@ -5285,6 +5131,9 @@ struct FontBundle {
     regular: HFONT,
     bold: HFONT,
     mono: HFONT,
+    heading: HFONT,
+    small: HFONT,
+    line_height: i32,
 }
 
 impl FontBundle {
@@ -5292,7 +5141,7 @@ impl FontBundle {
         let fam = resolve_ui_font_family(family);
         let fam_w = to_wide(fam);
         let h_ui = -dip(14, dpi);
-        let h_code = -dip(13, dpi);
+        let h_code = -dip(14, dpi);
         // SAFETY: Creating ClearType Microsoft YaHei UI fonts; freed deterministically in Drop.
         unsafe {
             let mk = |w: PCWSTR, weight: i32, size: i32| {
@@ -5313,8 +5162,18 @@ impl FontBundle {
                     w,
                 )
             };
+            let regular = mk(PCWSTR(fam_w.as_ptr()), FW_NORMAL.0 as i32, h_ui);
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, HGDIOBJ(regular.0));
+            let mut metrics = windows::Win32::Graphics::Gdi::TEXTMETRICW::default();
+            let _ = windows::Win32::Graphics::Gdi::GetTextMetricsW(dc, &mut metrics);
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
             Self {
-                regular: mk(PCWSTR(fam_w.as_ptr()), FW_NORMAL.0 as i32, h_ui),
+                regular,
+                line_height: metrics.tmHeight.max(-h_ui),
+                heading: mk(PCWSTR(fam_w.as_ptr()), 600, -dip(16, dpi)),
+                small: mk(PCWSTR(fam_w.as_ptr()), FW_NORMAL.0 as i32, -dip(13, dpi)),
                 bold: mk(PCWSTR(fam_w.as_ptr()), FW_BOLD.0 as i32, h_ui),
                 mono: mk(PCWSTR(fam_w.as_ptr()), FW_NORMAL.0 as i32, h_code),
             }
@@ -5325,7 +5184,7 @@ impl FontBundle {
 impl Drop for FontBundle {
     fn drop(&mut self) {
         unsafe {
-            for f in [self.regular, self.bold, self.mono] {
+            for f in [self.regular, self.bold, self.mono, self.heading, self.small] {
                 if !f.0.is_null() {
                     let _ = DeleteObject(HGDIOBJ(f.0));
                 }
@@ -5339,167 +5198,109 @@ struct UiKit<'a> {
     dpi: i32,
 }
 
-impl<'a> UiKit<'a> {
-    fn static_lbl(&self, parent: HWND, x: i32, y: i32, w: i32, h: i32, text: &str, bold: bool) -> HWND {
+impl UiKit<'_> {
+    fn control(&self, parent: HWND, class: &str, id: usize, text: &str, flags: WINDOW_STYLE) -> HWND {
+        // The parent remains hidden until the first layout pass positions all children.
         make_ctrl(
             parent,
-            "STATIC",
+            class,
             text,
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | flags,
             WINDOW_EX_STYLE(0),
-            dip(x, self.dpi),
-            dip(y, self.dpi),
-            dip(w, self.dpi),
-            dip(h, self.dpi),
             0,
-            if bold { self.fonts.bold } else { self.fonts.regular },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn button(&self, parent: HWND, x: i32, y: i32, w: i32, h: i32, id: usize, text: &str, bold: bool) -> HWND {
-        make_ctrl(
-            parent,
-            "BUTTON",
-            text,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            WINDOW_EX_STYLE(0),
-            dip(x, self.dpi),
-            dip(y, self.dpi),
-            dip(w, self.dpi),
-            dip(h, self.dpi),
-            id,
-            if bold { self.fonts.bold } else { self.fonts.regular },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn checkbox(&self, parent: HWND, x: i32, y: i32, w: i32, id: usize, text: &str, checked: bool) -> HWND {
-        let h = make_ctrl(
-            parent,
-            "BUTTON",
-            text,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            WINDOW_EX_STYLE(0),
-            dip(x, self.dpi),
-            dip(y, self.dpi),
-            dip(w, self.dpi),
-            dip(22, self.dpi),
+            0,
+            dip(240, self.dpi),
+            dip(34, self.dpi),
             id,
             self.fonts.regular,
+        )
+    }
+
+    fn status(&self, parent: HWND, text: &str) -> HWND {
+        self.control(parent, "STATIC", layout::STATUS as usize, text, WINDOW_STYLE(0))
+    }
+
+    fn button(&self, parent: HWND, id: usize, text: &str) -> HWND {
+        self.control(
+            parent,
+            "BUTTON",
+            id,
+            text,
+            WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        )
+    }
+
+    fn checkbox(&self, parent: HWND, id: usize, text: &str, checked: bool) -> HWND {
+        let h = self.control(
+            parent,
+            "BUTTON",
+            id,
+            text,
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
         );
         unsafe {
-            SendMessageW(h, BM_SETCHECK, Some(WPARAM(usize::from(checked))), Some(LPARAM(0)));
+            SendMessageW(h, BM_SETCHECK, Some(WPARAM(usize::from(checked))), None);
         }
         h
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn edit(&self, parent: HWND, x: i32, y: i32, w: i32, h: i32, id: usize, text: &str) -> HWND {
-        make_ctrl(
+    fn edit(&self, parent: HWND, id: usize, text: &str) -> HWND {
+        self.control(
             parent,
             "EDIT",
-            text,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            WS_EX_CLIENTEDGE,
-            dip(x, self.dpi),
-            dip(y, self.dpi),
-            dip(w, self.dpi),
-            dip(h, self.dpi),
             id,
-            self.fonts.regular,
+            text,
+            WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn multiline_edit(
-        &self,
-        parent: HWND,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        id: usize,
-        text: &str,
-        readonly: bool,
-        mono: bool,
-    ) -> HWND {
+    fn multiline_edit(&self, parent: HWND, id: usize, text: &str, readonly: bool) -> HWND {
         let mut flags = ES_MULTILINE | ES_AUTOVSCROLL;
         if readonly {
             flags |= ES_READONLY;
         }
-        make_ctrl(
+        let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        self.control(
             parent,
             "EDIT",
-            text,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | WS_HSCROLL | WINDOW_STYLE(flags as u32),
-            WS_EX_CLIENTEDGE,
-            dip(x, self.dpi),
-            dip(y, self.dpi),
-            dip(w, self.dpi),
-            dip(h, self.dpi),
             id,
-            if mono { self.fonts.mono } else { self.fonts.regular },
+            &text,
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(flags as u32),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn listbox(&self, parent: HWND, x: i32, y: i32, w: i32, h: i32, id: usize, mono: bool) -> HWND {
-        make_ctrl(
+    fn listbox(&self, parent: HWND, id: usize) -> HWND {
+        let flags = LBS_NOTIFY | windows::Win32::UI::WindowsAndMessaging::LBS_NOINTEGRALHEIGHT;
+        self.control(
             parent,
             "LISTBOX",
-            "",
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE(LBS_NOTIFY as u32),
-            WS_EX_CLIENTEDGE,
-            dip(x, self.dpi),
-            dip(y, self.dpi),
-            dip(w, self.dpi),
-            dip(h, self.dpi),
             id,
-            if mono { self.fonts.mono } else { self.fonts.regular },
+            "",
+            WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE(flags as u32),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn combo(&self, parent: HWND, x: i32, y: i32, w: i32, id: usize, items: &[&str], sel: usize) -> HWND {
-        let cb = make_ctrl(
+    fn combo(&self, parent: HWND, id: usize, items: &[&str], sel: usize) -> HWND {
+        let cb = self.control(
             parent,
             "COMBOBOX",
-            "",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-            WINDOW_EX_STYLE(0),
-            dip(x, self.dpi),
-            dip(y, self.dpi),
-            dip(w, self.dpi),
-            dip(260, self.dpi),
             id,
-            self.fonts.regular,
+            "",
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
         );
         unsafe {
             for item in items {
                 let w_item = to_wide(item);
-                SendMessageW(cb, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(w_item.as_ptr() as isize)));
+                SendMessageW(cb, CB_ADDSTRING, None, Some(LPARAM(w_item.as_ptr() as isize)));
             }
             if !items.is_empty() {
-                SendMessageW(cb, CB_SETCURSEL, Some(WPARAM(sel.min(items.len() - 1))), Some(LPARAM(0)));
+                SendMessageW(cb, CB_SETCURSEL, Some(WPARAM(sel.min(items.len() - 1))), None);
             }
         }
         cb
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn trackbar(
-        &self,
-        parent: HWND,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        id: usize,
-        min_val: i32,
-        max_val: i32,
-        pos: i32,
-    ) -> HWND {
+    fn trackbar(&self, parent: HWND, id: usize, min_val: i32, max_val: i32, pos: i32) -> HWND {
         unsafe {
             let icc = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -5507,242 +5308,25 @@ impl<'a> UiKit<'a> {
             };
             let _ = InitCommonControlsEx(&icc);
         }
-        let tb = make_ctrl(
+        let tb = self.control(
             parent,
             "msctls_trackbar32",
-            "",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(TBS_HORZ | TBS_AUTOTICKS),
-            WINDOW_EX_STYLE(0),
-            dip(x, self.dpi),
-            dip(y, self.dpi),
-            dip(w, self.dpi),
-            dip(h, self.dpi),
             id,
-            self.fonts.regular,
+            "",
+            WS_TABSTOP | WINDOW_STYLE(TBS_HORZ | windows::Win32::UI::Controls::TBS_NOTICKS),
         );
         unsafe {
-            let range = ((max_val as u32 & 0xFFFF) << 16) | (min_val as u32 & 0xFFFF);
-            SendMessageW(tb, TBM_SETRANGE, Some(WPARAM(1)), Some(LPARAM(range as isize)));
-            SendMessageW(tb, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(pos.clamp(min_val, max_val) as isize)));
+            use windows::Win32::UI::Controls::{TBM_SETRANGEMAX, TBM_SETRANGEMIN};
+            SendMessageW(tb, TBM_SETRANGEMIN, None, Some(LPARAM(min_val as isize)));
+            SendMessageW(tb, TBM_SETRANGEMAX, None, Some(LPARAM(max_val as isize)));
+            SendMessageW(
+                tb,
+                TBM_SETPOS,
+                Some(WPARAM(1)),
+                Some(LPARAM(pos.clamp(min_val, max_val) as isize)),
+            );
         }
         tb
-    }
-}
-
-trait ModalDispatch {
-    fn handle(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT>;
-}
-
-struct ModalClosure<'a, T, F>
-where
-    F: FnMut(HWND, i32, u32, WPARAM, LPARAM, &mut T) -> Option<LRESULT>,
-{
-    state: &'a mut T,
-    dpi: i32,
-    handler: F,
-}
-
-impl<'a, T, F> ModalDispatch for ModalClosure<'a, T, F>
-where
-    F: FnMut(HWND, i32, u32, WPARAM, LPARAM, &mut T) -> Option<LRESULT>,
-{
-    fn handle(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-        (self.handler)(hwnd, self.dpi, msg, wparam, lparam, self.state)
-    }
-}
-
-struct ModalRunner<'a> {
-    dispatcher: &'a mut dyn ModalDispatch,
-    closed: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_modal_window<T, Init, Handler>(
-    class_name: &str,
-    title: &str,
-    width: i32,
-    height: i32,
-    dark_mode: bool,
-    font_family: &str,
-    state: &mut T,
-    init_ui: Init,
-    handler: Handler,
-) -> Result<(), FeatureWindowError>
-where
-    Init: FnOnce(HWND, &UiKit<'_>, &mut T),
-    Handler: FnMut(HWND, i32, u32, WPARAM, LPARAM, &mut T) -> Option<LRESULT>,
-{
-    let class_w = to_wide(class_name);
-    let title_w = to_wide(title);
-
-    unsafe {
-        let hinst: HINSTANCE = GetModuleHandleW(PCWSTR::null())
-            .map_err(|e| FeatureWindowError::Window(format!("GetModuleHandleW 失败: {e}")))?
-            .into();
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(generic_modal_wnd_proc),
-            hInstance: hinst,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void),
-            lpszClassName: PCWSTR(class_w.as_ptr()),
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
-
-        let sx = GetSystemMetrics(SM_CXSCREEN).max(800);
-        let sy = GetSystemMetrics(SM_CYSCREEN).max(600);
-        let sys_dpi = (GetDpiForSystem() as i32).max(96);
-        let max_dpi_w = ((sx - 40) * 96) / width.max(1);
-        let max_dpi_h = ((sy - 60) * 96) / height.max(1);
-        let mut eff_dpi = sys_dpi.min(max_dpi_w).min(max_dpi_h).max(96);
-
-        let init_w = dip(width, eff_dpi);
-        let init_h = dip(height, eff_dpi);
-        let x = ((sx - init_w) / 2).max(16);
-        let y = ((sy - init_h) / 2).max(16);
-
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PCWSTR(class_w.as_ptr()),
-            PCWSTR(title_w.as_ptr()),
-            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE,
-            x,
-            y,
-            init_w,
-            init_h,
-            None,
-            None,
-            Some(hinst),
-            None,
-        )
-        .map_err(|e| FeatureWindowError::Window(format!("CreateWindowExW 失败: {e}")))?;
-
-        let win_dpi = (GetDpiForWindow(hwnd) as i32).max(96);
-        eff_dpi = win_dpi.min(max_dpi_w).min(max_dpi_h).max(96);
-        let final_w = dip(width, eff_dpi);
-        let final_h = dip(height, eff_dpi);
-        let final_x = ((sx - final_w) / 2).max(16);
-        let final_y = ((sy - final_h) / 2).max(16);
-        let _ = SetWindowPos(hwnd, None, final_x, final_y, final_w, final_h, SWP_NOZORDER);
-
-        let fonts = FontBundle::new(font_family, eff_dpi);
-        set_font(hwnd, fonts.regular);
-
-        let use_dark = BOOL::from(dark_mode);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &use_dark as *const BOOL as *const c_void,
-            std::mem::size_of::<BOOL>() as u32,
-        );
-
-        let ui = UiKit {
-            fonts: &fonts,
-            dpi: eff_dpi,
-        };
-        init_ui(hwnd, &ui, state);
-
-        let mut closure = ModalClosure {
-            state,
-            dpi: eff_dpi,
-            handler,
-        };
-        let mut runner = ModalRunner {
-            dispatcher: &mut closure,
-            closed: false,
-        };
-        let runner_ptr: *mut ModalRunner<'_> = &mut runner;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, runner_ptr as isize);
-
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetWindowPos(hwnd, None, final_x, final_y, 0, 0, SWP_NOZORDER | SWP_NOSIZE);
-        let _ = InvalidateRect(Some(hwnd), None, false);
-
-        let mut msg = MSG::default();
-        while !(*runner_ptr).closed {
-            let ret = GetMessageW(&mut msg, None, 0, 0).0;
-            if ret == 0 {
-                // Re-post external WM_QUIT so parent app-shell loop terminates cleanly.
-                PostQuitMessage(msg.wParam.0 as i32);
-                break;
-            }
-            if ret < 0 {
-                break;
-            }
-            // Forward key shortcuts to modal dispatcher even when a child control has focus:
-            // - Ctrl+<Key> (e.g., Ctrl+L layout toggle in OCR window)
-            // - Return / Escape (e.g., Table inline cell editor commit/cancel)
-            // - Space / Left / Right / Home / End when NOT typing in an EDIT control (e.g., Playback scrubber)
-            if msg.message == WM_KEYDOWN && msg.hwnd != hwnd {
-                let vk = (msg.wParam.0 & 0xFFFF) as u16;
-                let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                let is_edit_ctrl = {
-                    let mut cls = [0u16; 32];
-                    let n = GetClassNameW(msg.hwnd, &mut cls) as usize;
-                    String::from_utf16_lossy(&cls[..n]).eq_ignore_ascii_case("Edit")
-                };
-                let forward = ctrl_down
-                    || vk == VK_RETURN.0
-                    || vk == VK_ESCAPE.0
-                    || (!is_edit_ctrl
-                        && (vk == VK_SPACE.0
-                            || vk == VK_LEFT.0
-                            || vk == VK_RIGHT.0
-                            || vk == VK_HOME.0
-                            || vk == VK_END.0));
-                if forward
-                    && (*runner_ptr)
-                        .dispatcher
-                        .handle(hwnd, WM_KEYDOWN, msg.wParam, msg.lParam)
-                        .is_some()
-                {
-                    continue;
-                }
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        // Destroy HWND BEFORE clearing GWLP_USERDATA & dropping runner so WM_DESTROY (e.g. KillTimer) runs cleanly!
-        if IsWindow(Some(hwnd)).as_bool() {
-            let _ = DestroyWindow(hwnd);
-        }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-    }
-    Ok(())
-}
-
-unsafe extern "system" fn generic_modal_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        let runner_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ModalRunner<'_>;
-        if !runner_ptr.is_null() {
-            let runner = &mut *runner_ptr;
-            if let Some(res) = runner.dispatcher.handle(hwnd, msg, wparam, lparam) {
-                if msg == WM_DESTROY {
-                    runner.closed = true;
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                }
-                return res;
-            }
-            if msg == WM_DESTROY {
-                runner.closed = true;
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                return LRESULT(0);
-            }
-        }
-        match msg {
-            WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
-            }
-            WM_DESTROY => LRESULT(0),
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
     }
 }
 
@@ -5899,12 +5483,7 @@ unsafe fn blit_bgra_rect(
     }
 }
 
-/// Blit an [`RgbaFrame`] into a GDI preview rectangle with dark letterbox background and true zoom.
-unsafe fn paint_rgba_preview(hdc: HDC, frame: &RgbaFrame, rect: RECT, zoom: f32) {
-    unsafe {
-        paint_rgba_preview_on_bg(hdc, frame, rect, zoom, COLORREF(30 | (32 << 8) | (36 << 16)));
-    }
-}
+
 
 /// Blit an [`RgbaFrame`] into a GDI preview rectangle with a custom letterbox background color and
 /// offscreen memory-DC double buffering + `HALFTONE` bilinear smoothing (zero flicker!).
@@ -5915,6 +5494,10 @@ unsafe fn paint_rgba_preview_on_bg(
     zoom: f32,
     bg_color: COLORREF,
 ) {
+    // A scrolled-out preview or a field-only repaint needs no full-frame conversion.
+    if !unsafe { windows::Win32::Graphics::Gdi::RectVisible(hdc, &rect) }.as_bool() {
+        return;
+    }
     let cw = (rect.right - rect.left).max(1);
     let ch = (rect.bottom - rect.top).max(1);
     let local_rc = RECT {
@@ -6337,6 +5920,56 @@ fn make_ctrl(
             set_font(hwnd, font);
         }
         hwnd
+    }
+}
+
+/// F2 opens a focused title field. Cancel keeps the old title, clearing hides it.
+pub fn prompt_pin_rename_dialog(owner: HWND, current: Option<&str>, config: &AppConfig) -> Option<Option<String>> {
+    let mut result = None;
+    run_modal_window(
+        "SwiftPinRenameDlg",
+        "设置贴图标题",
+        Kind::Rename(owner),
+        dialog_style::is_dark(config.appearance.theme_mode),
+        &config.appearance.theme_font,
+        &mut result,
+        |hwnd, ui, _| {
+            let edit = ui.edit(hwnd, 7101, current.unwrap_or_default());
+            unsafe {
+                SendMessageW(edit, EM_SETSEL, None, Some(LPARAM(-1)));
+            }
+            ui.button(hwnd, 7102, "确定");
+            ui.button(hwnd, 7103, "取消");
+        },
+        |hwnd, _, msg, w, _, result| {
+            let id = match msg {
+                WM_COMMAND if (w.0 >> 16) as u32 == BN_CLICKED => w.0 & 0xffff,
+                WM_KEYDOWN if w.0 == VK_RETURN.0 as usize => 7102,
+                _ => return None,
+            };
+            match id {
+                7102 => {
+                    let edit =
+                        unsafe { windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), 7101).ok()? };
+                    let title = get_text(edit).trim().to_owned();
+                    *result = Some((!title.is_empty()).then_some(title));
+                }
+                7103 => (),
+                _ => return None,
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            Some(LRESULT(0))
+        },
+    )
+    .ok()?;
+    result
+}
+
+fn select_combo(hwnd: HWND, index: usize) {
+    unsafe {
+        SendMessageW(hwnd, CB_SETCURSEL, Some(WPARAM(index)), None);
     }
 }
 
@@ -6785,8 +6418,8 @@ mod glass_windows {
         IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-        MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+        BeginPaint, EndPaint, GetMonitorInfoW, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
     };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -6801,7 +6434,7 @@ mod glass_windows {
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
-    use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
         VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
@@ -6810,7 +6443,7 @@ mod glass_windows {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HCURSOR,
+        GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HCURSOR,
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
         HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
         IDC_SIZEALL, IDC_SIZEWE, IsWindow, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG,
@@ -6910,6 +6543,20 @@ mod glass_windows {
                 radiusY: r,
             }
         }
+    }
+
+    // Keep preferred widths when possible. Share a narrow row between all its
+    // actions, leaving text size and the hit targets' height unchanged.
+    fn glass_row<const N: usize>(row: GRect, widths: [f32; N], gap: f32, align_right: bool) -> [GRect; N] {
+        let gaps = gap * N.saturating_sub(1) as f32;
+        let preferred = widths.iter().sum::<f32>();
+        let scale = ((row.w - gaps) / preferred).clamp(0.0, 1.0);
+        let mut x = if align_right { row.right() - preferred * scale - gaps } else { row.x };
+        widths.map(|w| {
+            let button = GRect::new(x, row.y, w * scale, row.h);
+            x = button.right() + gap;
+            button
+        })
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -7189,7 +6836,7 @@ mod glass_windows {
     fn estimate_label_w(label: &str) -> f32 {
         let units: f32 = label
             .chars()
-            .map(|c| if c.is_ascii() { 6.7 } else { 11.8 })
+            .map(|c| if c.is_ascii() { 7.0 } else { 12.5 })
             .sum();
         (units + 22.0).max(46.0)
     }
@@ -7254,12 +6901,12 @@ mod glass_windows {
             };
             Ok(Self {
                 title: mk(&ui_fam, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-                subtitle: mk(&ui_fam, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                subtitle: mk(&ui_fam, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
                 body_med: mk(&ui_fam, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
                 body_center: mk(&ui_fam, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-                small_med: mk(&ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-                small_center: mk(&ui_fam, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-                pill_bold: mk(&ui_fam, 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                small_med: mk(&ui_fam, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                small_center: mk(&ui_fam, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+                pill_bold: mk(&ui_fam, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
                 badge_center: mk(&ui_fam, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
                 ui_family: ui_fam,
             })
@@ -7974,6 +7621,67 @@ mod glass_windows {
         }
     }
 
+    unsafe fn glass_work_area(monitor: HMONITOR) -> RECT {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                info.rcWork
+            } else {
+                RECT {
+                    right: GetSystemMetrics(SM_CXSCREEN).max(1),
+                    bottom: GetSystemMetrics(SM_CYSCREEN).max(1),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    // All positions here are signed virtual-desktop pixels. Only client layout uses DIPs.
+    fn fit_glass_rect(work: RECT, width: i32, height: i32, origin: Option<POINT>) -> RECT {
+        let w = width.clamp(1, (work.right - work.left).max(1));
+        let h = height.clamp(1, (work.bottom - work.top).max(1));
+        let dx = (work.right - work.left - w).max(0);
+        let dy = (work.bottom - work.top - h).max(0);
+        let left = origin.map_or(work.left + dx / 2, |p| p.x.clamp(work.left, work.left + dx));
+        let top = origin.map_or(work.top + dy / 2, |p| p.y.clamp(work.top, work.top + dy));
+        RECT { left, top, right: left + w, bottom: top + h }
+    }
+
+    unsafe fn glass_min_track(hwnd: HWND, min_w: f32, min_h: f32) -> POINT {
+        unsafe {
+            let work = glass_work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            POINT {
+                x: ((min_w * scale).round() as i32).min(work.right - work.left),
+                y: ((min_h * scale).round() as i32).min(work.bottom - work.top),
+            }
+        }
+    }
+
+    // SetWindowPos can dispatch WM_SIZE synchronously. Never hold a live state borrow here.
+    unsafe fn apply_glass_dpi_rect(hwnd: HWND, suggested: &RECT) {
+        unsafe {
+            let work = glass_work_area(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST));
+            let rect = if IsZoomed(hwnd).as_bool() {
+                work
+            } else {
+                fit_glass_rect(
+                    work,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    Some(POINT { x: suggested.left, y: suggested.top }),
+                )
+            };
+            let _ = SetWindowPos(
+                hwnd, None, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     unsafe fn query_hwnd_metrics(hwnd: HWND) -> (f32, u32, u32, f32, f32) {
         unsafe {
             let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
@@ -8011,31 +7719,44 @@ mod glass_windows {
             };
             let _ = RegisterClassExW(&wc);
 
-            let screen_w = GetSystemMetrics(SM_CXSCREEN).max(900);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN).max(640);
-            let sys_dpi = (GetDpiForSystem() as f32).max(96.0);
-            let scale = sys_dpi / 96.0;
-            let win_w = ((default_w_dip * scale).round() as i32).min(screen_w - 32);
-            let win_h = ((default_h_dip * scale).round() as i32).min(screen_h - 48);
-            let pos_x = ((screen_w - win_w) / 2).max(16);
-            let pos_y = ((screen_h - win_h) / 2).max(16);
-
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            let work = glass_work_area(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST));
+            let placement = |scale: f32| {
+                fit_glass_rect(
+                    work,
+                    (default_w_dip * scale).round() as i32,
+                    (default_h_dip * scale).round() as i32,
+                    None,
+                )
+            };
+            // Create hidden on the destination monitor, then use its actual per-window DPI
+            // before allocating either render target or showing the window.
+            let initial = placement(1.0);
             let mk_hwnd = |ex: WINDOW_EX_STYLE| {
-                CreateWindowExW(
+                let hwnd = CreateWindowExW(
                     ex,
                     PCWSTR(cls_w.as_ptr()),
                     PCWSTR(title_w.as_ptr()),
                     WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-                    pos_x,
-                    pos_y,
-                    win_w,
-                    win_h,
+                    initial.left,
+                    initial.top,
+                    initial.right - initial.left,
+                    initial.bottom - initial.top,
                     None,
                     None,
                     Some(hinst),
                     None,
                 )
-                .map_err(|e| FeatureWindowError::Window(format!("CreateWindowExW: {e}")))
+                .map_err(|e| FeatureWindowError::Window(format!("CreateWindowExW: {e}")))?;
+                let rect = placement(GetDpiForWindow(hwnd).max(96) as f32 / 96.0);
+                if rect != initial {
+                    let _ = SetWindowPos(
+                        hwnd, None, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                Ok(hwnd)
             };
 
             let dcomp = mk_hwnd(WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP).and_then(|hwnd| {
@@ -8409,7 +8130,7 @@ mod glass_windows {
     ) {
         let widths = [0.92f32, 0.84, 0.72, 0.90, 0.66, 0.78, 0.52];
         let pad_x = 18.0;
-        let mut y = area.y + 18.0;
+        let mut y = area.y + ((area.h - 26.0) * 0.5).clamp(0.0, 18.0);
         unsafe {
             // Pill status caption at top
             let cap_r = GRect::new(area.x + pad_x, y, (area.w - pad_x * 2.0).min(280.0), 26.0);
@@ -8467,7 +8188,7 @@ mod glass_windows {
         if Instant::now() >= toast.expires_at {
             return;
         }
-        let tw = (estimate_label_w(&toast.message) + 34.0).clamp(180.0, (win_w - 48.0).min(380.0));
+        let tw = (estimate_label_w(&toast.message) + 34.0).clamp(180.0, 380.0).min((win_w - 24.0).max(1.0));
         let th = 38.0;
         let tr = GRect::new(win_w - 22.0 - tw, anchor_bottom - th - 12.0, tw, th);
         let sem = match toast.tone {
@@ -8500,19 +8221,18 @@ mod glass_windows {
     }
 
     impl GlassDropdown {
-        fn max_vis(&self) -> usize {
-            self.options.len().clamp(1, 9)
+        fn max_vis(&self, win_h: f32) -> usize {
+            let rows = ((win_h - 34.0) / 30.0).floor() as usize;
+            self.options.len().clamp(1, rows.clamp(1, 9))
         }
         fn menu_rect(&self, win_w: f32, win_h: f32) -> GRect {
-            let h = self.max_vis() as f32 * 30.0 + 10.0;
-            let w = self.anchor.w.max(162.0);
+            let h = self.max_vis(win_h) as f32 * 30.0 + 10.0;
+            let w = self.anchor.w.max(162.0).min((win_w - 24.0).max(1.0));
             let x = self.anchor.x.min((win_w - w - 12.0).max(12.0));
             let below = self.anchor.bottom() + 4.0;
-            let y = if below + h <= win_h - 12.0 {
-                below
-            } else {
-                (self.anchor.y - h - 4.0).max(12.0)
-            };
+            let above = self.anchor.y - h - 4.0;
+            let limit = (win_h - h - 12.0).max(12.0);
+            let y = if below > limit && above >= 12.0 { above } else { below.min(limit) };
             GRect::new(x, y, w, h)
         }
         fn hit_item(&self, win_w: f32, win_h: f32, px: f32, py: f32) -> Option<usize> {
@@ -8520,7 +8240,7 @@ mod glass_windows {
             if !mr.contains(px, py) {
                 return None;
             }
-            for vi in 0..self.max_vis() {
+            for vi in 0..self.max_vis(win_h) {
                 let idx = self.scroll_idx + vi;
                 if idx >= self.options.len() {
                     break;
@@ -8550,7 +8270,7 @@ mod glass_windows {
                 rt.FillRoundedRectangle(&mr.to_rounded(10.0), cache.brush(theme.popover_bg));
                 rt.DrawRoundedRectangle(&mr.inset(0.5, 0.5).to_rounded(9.5), cache.brush(theme.card_border_strong), 1.0, None);
                 draw_g_specular_top(rt, cache, mr, 9.0, theme.pane_top_hl, scale);
-                for vi in 0..self.max_vis() {
+                for vi in 0..self.max_vis(win_h) {
                     let idx = self.scroll_idx + vi;
                     let Some((_, lbl)) = self.options.get(idx) else { break };
                     let ir = GRect::new(mr.x + 5.0, mr.y + 5.0 + vi as f32 * 30.0, mr.w - 10.0, 28.0);
@@ -8791,6 +8511,12 @@ mod glass_windows {
     }
 
     impl GlassTextEditor {
+        // Leave room for a full line at the largest OCR size (22 DIP × 1.56).
+        // Use this same viewport for painting, hit testing and scrolling.
+        fn viewport(rect: GRect) -> GRect {
+            rect.inset(14.0, ((rect.h - 36.0) * 0.5).clamp(2.0, 12.0))
+        }
+
         fn new(initial: String, read_only: bool) -> Self {
             let len = utf16_len(&initial);
             Self {
@@ -9144,7 +8870,7 @@ mod glass_windows {
             px: f32,
             py: f32,
         ) -> usize {
-            let inner = box_rect.inset(14.0, 12.0);
+            let inner = Self::viewport(box_rect);
             let scroll = self.scroll_y;
             let Some(layout) = self.ensure_layout(dwrite, font_family, font_size, inner.w) else {
                 return utf16_len(&self.text);
@@ -9173,7 +8899,7 @@ mod glass_windows {
             up: bool,
             shift: bool,
         ) {
-            let inner = box_rect.inset(14.0, 12.0);
+            let inner = Self::viewport(box_rect);
             let caret = self.caret_u16 as u32;
             let next_pos = {
                 let Some(layout) = self.ensure_layout(dwrite, font_family, font_size, inner.w) else {
@@ -9214,7 +8940,7 @@ mod glass_windows {
             font_size: f32,
             box_rect: GRect,
         ) {
-            let inner = box_rect.inset(14.0, 12.0);
+            let inner = Self::viewport(box_rect);
             let caret = self.caret_u16 as u32;
             let caret_span = {
                 let Some(layout) = self.ensure_layout(dwrite, font_family, font_size, inner.w) else {
@@ -9256,7 +8982,8 @@ mod glass_windows {
             caret_visible: bool,
             placeholder: &str,
         ) {
-            let inner = rect.inset(14.0, 12.0);
+            let inner = Self::viewport(rect);
+            let layout = self.ensure_layout(dwrite, &fonts.ui_family, font_size, inner.w).cloned();
             self.clamp_scroll(inner.h);
             let scroll = self.scroll_y;
             let (sel_lo, sel_hi) = self.sel_u16();
@@ -9278,7 +9005,7 @@ mod glass_windows {
                     cache.draw_text(rt, placeholder, &fonts.body_med, pr, theme.text_subtle);
                 }
 
-                if let Some(layout) = self.ensure_layout(dwrite, &fonts.ui_family, font_size, inner.w).cloned() {
+                if let Some(layout) = layout {
                     // Selection highlight capsules
                     if sel_hi > sel_lo {
                         let mut actual = 0u32;
@@ -9345,9 +9072,9 @@ mod glass_windows {
 
                 // Thin 6 DIP overlay pill scrollbar
                 if self.content_h > inner.h + 4.0 {
-                    let track_h = (rect.h - 14.0).max(20.0);
+                    let track_h = (rect.h - 14.0).max(1.0);
                     let ratio = (inner.h / self.content_h).clamp(0.10, 1.0);
-                    let th = (track_h * ratio).max(24.0);
+                    let th = (track_h * ratio).max(24.0).min(track_h);
                     let max_s = (self.content_h - inner.h + 16.0).max(1.0);
                     let ty = rect.y + 7.0 + (track_h - th) * (scroll / max_s).clamp(0.0, 1.0);
                     let thumb = GRect::new(rect.right() - 8.5, ty, 5.0, th);
@@ -9597,8 +9324,8 @@ mod glass_windows {
 
     const OCR_DEFAULT_W: f32 = 1060.0;
     const OCR_DEFAULT_H: f32 = 680.0;
-    const OCR_MIN_W: f32 = 780.0;
-    const OCR_MIN_H: f32 = 500.0;
+    const OCR_MIN_W: f32 = 480.0;
+    const OCR_MIN_H: f32 = 320.0;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum OcrHit {
@@ -9684,6 +9411,14 @@ mod glass_windows {
         copy_sel_btn: Option<GRect>,
         copy_all_btn: GRect,
         copy_close_btn: GRect,
+    }
+
+    fn ocr_copy_buttons(footer: GRect) -> [GRect; 4] {
+        let pad = if footer.w < 420.0 { 8.0 } else { 12.0 };
+        let row = GRect::new(footer.x + pad, footer.y + (footer.h - 32.0) * 0.5, footer.w - pad * 2.0, 32.0);
+        let [mut toggle, selection, all, close] = glass_row(row, [104.0, 78.0, 82.0, 102.0], 5.0, true);
+        toggle.x = row.x;
+        [toggle.inset(0.0, 2.0), selection, all, close]
     }
 
     struct OcrGlassState {
@@ -9894,28 +9629,34 @@ mod glass_windows {
         }
 
         fn compute_layout(&self, win_w: f32, win_h: f32) -> OcrGlassLayout {
-            let topbar = GRect::new(SHELL_PAD, SHELL_PAD, (win_w - SHELL_PAD * 2.0).max(320.0), TOPBAR_H);
+            let total_w = (win_w - SHELL_PAD * 2.0).max(1.0);
+            let wrap = total_w < 400.0 && (win_h >= 320.0 || total_w < 376.0);
+            let topbar = GRect::new(SHELL_PAD, SHELL_PAD, total_w, if wrap { 78.0 } else { TOPBAR_H });
             let badge = GRect::new(topbar.x + 12.0, topbar.y + 10.0, 26.0, 26.0);
-            let lang_btn = GRect::new(badge.right() + 128.0, topbar.y + 9.0, 126.0, 28.0);
 
-            let cap_sz = 32.0;
+            let cap_sz = if total_w < 400.0 { 26.0 } else { 32.0 };
             let cap_y = topbar.y + (TOPBAR_H - cap_sz) * 0.5;
             let cap_close = GRect::new(topbar.right() - 8.0 - cap_sz, cap_y, cap_sz, cap_sz);
             let cap_max = GRect::new(cap_close.x - 2.0 - cap_sz, cap_y, cap_sz, cap_sz);
             let cap_min = GRect::new(cap_max.x - 2.0 - cap_sz, cap_y, cap_sz, cap_sz);
 
-            let btn_y = topbar.y + 9.0;
-            let topmost_btn = GRect::new(cap_min.x - 16.0 - 54.0, btn_y, 54.0, 28.0);
-            let font_inc_btn = GRect::new(topmost_btn.x - 6.0 - 34.0, btn_y, 34.0, 28.0);
-            let font_dec_btn = GRect::new(font_inc_btn.x - 4.0 - 34.0, btn_y, 34.0, 28.0);
-            let toggle_img_btn = GRect::new(font_dec_btn.x - 8.0 - 76.0, btn_y, 76.0, 28.0);
-            let status_w = (toggle_img_btn.x - 10.0 - (lang_btn.right() + 8.0)).clamp(0.0, 146.0);
-            let status_pill = GRect::new(lang_btn.right() + 8.0, topbar.y + 11.0, status_w, 24.0);
+            let topmost_btn = GRect::new(cap_min.x - 60.0, topbar.y + 9.0, 50.0, 28.0);
+            let controls_x = if wrap { topbar.x + 10.0 } else { badge.right() + 10.0 };
+            let end = if wrap { topbar.right() - 10.0 } else { topmost_btn.x - 6.0 };
+            let row = GRect::new(controls_x, topbar.bottom() - 37.0, end - controls_x, 28.0);
+            let [toggle_img_btn, font_dec_btn, font_inc_btn] = glass_row(
+                GRect { x: row.x + 76.0, w: row.w - 76.0, ..row }, [76.0, 34.0, 34.0], 5.0, true,
+            );
+            let lang_x = if wrap || row.w < 390.0 { row.x } else { row.x + 118.0 };
+            let lang_btn = GRect::new(lang_x, row.y, (toggle_img_btn.x - lang_x - 6.0).min(126.0), 28.0);
+            let status_w = (toggle_img_btn.x - lang_btn.right() - 16.0).clamp(0.0, 146.0);
+            let status_pill = GRect::new(lang_btn.right() + 8.0, row.y + 2.0, status_w, 24.0);
 
-            let mut body_top = topbar.bottom() + 8.0;
+            let gap = if win_h < 320.0 { 4.0 } else { 8.0 };
+            let mut body_top = topbar.bottom() + gap;
             let (qr_banner, qr_open_btn, qr_copy_btn, qr_dismiss_btn) = if let Some(qr) = self.active_qr() {
-                let br = GRect::new(SHELL_PAD, body_top, (win_w - SHELL_PAD * 2.0).max(320.0), 36.0);
-                body_top = br.bottom() + 8.0;
+                let br = GRect::new(SHELL_PAD, body_top, total_w, 36.0);
+                body_top = br.bottom() + gap;
                 let dis = GRect::new(br.right() - 32.0, br.y + 6.0, 24.0, 24.0);
                 let copy = GRect::new(dis.x - 6.0 - 76.0, br.y + 5.0, 76.0, 26.0);
                 let open = if qr.is_url {
@@ -9928,59 +9669,63 @@ mod glass_windows {
                 (None, None, None, None)
             };
 
-            let body_h = (win_h - SHELL_PAD - body_top).max(200.0);
-            let total_w = (win_w - SHELL_PAD * 2.0).max(320.0);
+            let body_h = (win_h - SHELL_PAD - body_top).max(1.0);
 
             let (left_pane, image_canvas, splitter, zoom_hud, zoom_out_btn, zoom_reset_btn, zoom_in_btn, copy_img_btn, right_pane) =
                 if self.ctrl.show_original_image {
-                    let lw = (total_w * self.splitter_ratio.clamp(0.28, 0.65)).round();
-                    let lp = GRect::new(SHELL_PAD, body_top, lw, body_h);
-                    let sp = GRect::new(lp.right(), body_top, PANE_GAP, body_h);
-                    let rp = GRect::new(sp.right(), body_top, (total_w - lw - PANE_GAP).max(300.0), body_h);
-                    let canvas = GRect::new(lp.x + 8.0, lp.y + 8.0, lp.w - 16.0, (lp.h - 56.0).max(80.0));
-                    let hud_w = (lp.w - 24.0).min(276.0);
-                    let hud = GRect::new(lp.x + 12.0, lp.bottom() - 42.0, hud_w, 32.0);
-                    let zo = GRect::new(hud.x + 4.0, hud.y + 3.0, 28.0, 26.0);
-                    let zr = GRect::new(zo.right() + 4.0, hud.y + 3.0, 56.0, 26.0);
-                    let zi = GRect::new(zr.right() + 4.0, hud.y + 3.0, 28.0, 26.0);
-                    let ci = GRect::new(zi.right() + 8.0, hud.y + 3.0, (hud.right() - zi.right() - 12.0).max(58.0), 26.0);
-                    (Some(lp), Some(canvas), Some(sp), Some(hud), Some(zo), Some(zr), Some(zi), Some(ci), rp)
+                    let (lp, sp, rp) = if total_w < 440.0 && body_h >= 320.0 {
+                        let h = (body_h * 0.38).round();
+                        let lp = GRect::new(SHELL_PAD, body_top, total_w, h);
+                        let rp = GRect::new(lp.x, lp.bottom() + PANE_GAP, total_w, body_h - h - PANE_GAP);
+                        (lp, None, rp)
+                    } else {
+                        let available = total_w - PANE_GAP;
+                        let min_left = 144.0_f32.min(available * 0.33);
+                        let max_left = (available - 286.0).max(min_left);
+                        let lw = (total_w * self.splitter_ratio.clamp(0.28, 0.65)).round().clamp(min_left, max_left);
+                        let lp = GRect::new(SHELL_PAD, body_top, lw, body_h);
+                        let sp = GRect::new(lp.right(), body_top, PANE_GAP, body_h);
+                        let rp = GRect::new(sp.right(), body_top, available - lw, body_h);
+                        (lp, Some(sp), rp)
+                    };
+                    let stacked = lp.w < 230.0;
+                    let hud_h = if stacked { 62.0 } else { 32.0 };
+                    let hud = GRect::new(lp.x + 8.0, lp.bottom() - hud_h - 8.0, (lp.w - 16.0).min(276.0), hud_h);
+                    let canvas = GRect::new(lp.x + 8.0, lp.y + 8.0, lp.w - 16.0, (hud.y - lp.y - 14.0).max(1.0));
+                    let zoom = GRect::new(hud.x + 4.0, hud.y + 3.0, hud.w - 8.0, 26.0);
+                    let [zo, zr, zi] = glass_row(zoom, [28.0, 56.0, 28.0], 4.0, false);
+                    let ci = if stacked {
+                        GRect { y: zoom.bottom() + 4.0, ..zoom }
+                    } else {
+                        GRect::new(zi.right() + 8.0, zoom.y, zoom.right() - zi.right() - 8.0, 26.0)
+                    };
+                    (Some(lp), Some(canvas), sp, Some(hud), Some(zo), Some(zr), Some(zi), Some(ci), rp)
                 } else {
                     let rp = GRect::new(SHELL_PAD, body_top, total_w, body_h);
                     (None, None, None, None, None, None, None, None, rp)
                 };
 
             // Right Pane Top Pill Strip (2 tidy rows: formatting + action utilities)
-            let pad = 12.0;
-            let row1_y = right_pane.y + 10.0;
-            let layout_seg = GRect::new(right_pane.x + pad, row1_y, 212.0, 28.0);
-            let spaces_chip = GRect::new(layout_seg.right() + 8.0, row1_y, 62.0, 28.0);
-            let punct_chip = GRect::new(spaces_chip.right() + 6.0, row1_y, 92.0, 28.0);
-            let vert_chip = GRect::new(punct_chip.right() + 6.0, row1_y, (right_pane.right() - pad - (punct_chip.right() + 6.0)).clamp(56.0, 88.0), 28.0);
-
-            let row2_y = row1_y + 36.0;
-            let translate_btn = GRect::new(right_pane.x + pad, row2_y, 92.0, 28.0);
-            let tts_btn = GRect::new(translate_btn.right() + 8.0, row2_y, 88.0, 28.0);
-            let wav_btn = GRect::new(tts_btn.right() + 8.0, row2_y, 84.0, 28.0);
-
-            let footer_rect = GRect::new(right_pane.x, right_pane.bottom() - FOOTER_H, right_pane.w, FOOTER_H);
-            let editor_top = row2_y + 38.0;
-            let editor_rect = GRect::new(
-                right_pane.x + pad,
-                editor_top,
-                (right_pane.w - pad * 2.0).max(120.0),
-                (footer_rect.y - editor_top - 10.0).max(80.0),
-            );
-
-            let fy = footer_rect.y + (FOOTER_H - 32.0) * 0.5;
-            let copy_close_btn = GRect::new(footer_rect.right() - pad - 102.0, fy, 102.0, 32.0);
-            let copy_all_btn = GRect::new(copy_close_btn.x - 8.0 - 82.0, fy, 82.0, 32.0);
-            let copy_sel_btn = if self.editor.has_selection() {
-                Some(GRect::new(copy_all_btn.x - 8.0 - 78.0, fy, 78.0, 32.0))
+            let pad = if right_pane.w < 420.0 { 8.0 } else { 12.0 };
+            let (top, gap, height) = if right_pane.h < 180.0 {
+                (4.0, 4.0, 24.0)
             } else {
-                None
+                (8.0, 6.0, 28.0)
             };
-            let copy_closes_chip = GRect::new(footer_rect.x + pad, fy + 2.0, 104.0, 28.0);
+            let strip = GRect::new(right_pane.x + pad, right_pane.y + top, right_pane.w - pad * 2.0, height);
+            let widths = if strip.w < 400.0 { [126.0, 48.0, 50.0, 58.0] } else { [212.0, 62.0, 92.0, 94.0] };
+            let [layout_seg, spaces_chip, punct_chip, vert_chip] = glass_row(strip, widths, 4.0, false);
+            let actions = GRect { y: strip.bottom() + gap, ..strip };
+            let [translate_btn, tts_btn, wav_btn] = glass_row(actions, [92.0, 88.0, 84.0], 6.0, false);
+
+            let footer_h = if right_pane.h < 220.0 { 42.0 } else { FOOTER_H };
+            let footer_rect = GRect::new(right_pane.x, right_pane.bottom() - footer_h, right_pane.w, footer_h);
+            let editor_top = actions.bottom() + gap;
+            let editor_rect = GRect::new(strip.x, editor_top, strip.w, (footer_rect.y - editor_top - gap).max(1.0));
+
+            // Reserve selection space so toggling a selection never moves the other buttons.
+            let [copy_closes_chip, selection, copy_all_btn, copy_close_btn] = ocr_copy_buttons(footer_rect);
+            let copy_sel_btn = self.editor.has_selection().then_some(selection);
 
             OcrGlassLayout {
                 win_w,
@@ -10106,13 +9851,15 @@ mod glass_windows {
             draw_g_specular_top(rt, cache, br, 5.0, GColor::rgba(255, 255, 255, 0.42), scale);
             cache.draw_text(rt, "文", &fonts.badge_center, br, white);
 
-            cache.draw_text(
-                rt,
-                "文字识别 (OCR)",
-                &fonts.title,
-                GRect::new(br.right() + 10.0, layout.topbar.y, 114.0, TOPBAR_H),
-                theme.text_ink,
-            );
+            if layout.lang_btn.y > br.bottom() || layout.lang_btn.x > br.right() + 112.0 {
+                cache.draw_text(
+                    rt,
+                    "文字识别 (OCR)",
+                    &fonts.title,
+                    GRect::new(br.right() + 10.0, layout.topbar.y, (layout.topmost_btn.x - br.right() - 16.0).min(108.0), TOPBAR_H),
+                    theme.text_ink,
+                );
+            }
 
             // Language picker pill
             let lang_lbl = format!("{} ▾", state.lang_display_label());
@@ -10168,7 +9915,9 @@ mod glass_windows {
                 fonts,
                 &theme,
                 layout.toggle_img_btn,
-                if state.ctrl.show_original_image { "隐藏原图" } else { "显示原图" },
+                if layout.toggle_img_btn.w < 60.0 {
+                    if state.ctrl.show_original_image { "隐藏" } else { "原图" }
+                } else if state.ctrl.show_original_image { "隐藏原图" } else { "显示原图" },
                 GPillVariant::Secondary,
                 state.hover == Some(OcrHit::ToggleImage),
                 state.pressed == Some(OcrHit::ToggleImage),
@@ -10245,7 +9994,7 @@ mod glass_windows {
                     .or(layout.qr_copy_btn)
                     .map(|r| r.x - 10.0)
                     .unwrap_or(br.right() - 12.0);
-                let payload_r = GRect::new(qr_tag.right() + 10.0, br.y, (text_right - qr_tag.right() - 10.0).max(60.0), br.h);
+                let payload_r = GRect::new(qr_tag.right() + 10.0, br.y, (text_right - qr_tag.right() - 10.0).max(0.0), br.h);
                 cache.draw_text(rt, &qr.payload, &fonts.small_med, payload_r, theme.text_ink);
 
                 if let Some(or) = layout.qr_open_btn {
@@ -10386,7 +10135,7 @@ mod glass_windows {
                 fonts,
                 &theme,
                 layout.layout_seg,
-                &["智能分段", "合并换行", "保留换行"],
+                if layout.layout_seg.w < 180.0 { &["智能", "合并", "保留"] } else { &["智能分段", "合并换行", "保留换行"] },
                 seg_idx,
                 seg_hov,
                 scale,
@@ -10397,7 +10146,7 @@ mod glass_windows {
                 fonts,
                 &theme,
                 layout.spaces_chip,
-                "去空格",
+                if layout.spaces_chip.w < 42.0 { "去空" } else { "去空格" },
                 if state.ctrl.remove_spaces { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
                 state.hover == Some(OcrHit::ToggleSpaces),
                 state.pressed == Some(OcrHit::ToggleSpaces),
@@ -10405,9 +10154,9 @@ mod glass_windows {
                 scale,
             );
             let punct_lbl = match state.ctrl.punctuation {
-                PunctuationMode::KeepOriginal => "标点: 原样",
-                PunctuationMode::HalfWidthAscii => "标点: 半角",
-                PunctuationMode::FullWidthCjk => "标点: 全角",
+                PunctuationMode::KeepOriginal => if layout.punct_chip.w < 72.0 { "原样" } else { "标点: 原样" },
+                PunctuationMode::HalfWidthAscii => if layout.punct_chip.w < 72.0 { "半角" } else { "标点: 半角" },
+                PunctuationMode::FullWidthCjk => if layout.punct_chip.w < 72.0 { "全角" } else { "标点: 全角" },
             };
             draw_g_pill_btn(
                 rt,
@@ -10423,9 +10172,9 @@ mod glass_windows {
                 scale,
             );
             let vert_lbl = if state.ctrl.vertical_order == VerticalOrder::RightToLeft {
-                "竖排: 右→左"
+                if layout.vert_chip.w < 78.0 { "右→左" } else { "竖排: 右→左" }
             } else {
-                "竖排: 左→右"
+                if layout.vert_chip.w < 78.0 { "左→右" } else { "竖排: 左→右" }
             };
             draw_g_pill_btn(
                 rt,
@@ -10537,7 +10286,9 @@ mod glass_windows {
                 fonts,
                 &theme,
                 layout.copy_closes_chip,
-                if state.ctrl.copy_all_closes { "✓ 复制后关闭" } else { "复制后关闭" },
+                if layout.copy_closes_chip.w < 88.0 {
+                    if state.ctrl.copy_all_closes { "✓ 即关" } else { "复制即关" }
+                } else if state.ctrl.copy_all_closes { "✓ 复制后关闭" } else { "复制后关闭" },
                 if state.ctrl.copy_all_closes { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
                 state.hover == Some(OcrHit::ToggleCopyCloses),
                 state.pressed == Some(OcrHit::ToggleCopyCloses),
@@ -10560,17 +10311,17 @@ mod glass_windows {
                 layout.copy_closes_chip.right() + 10.0,
                 layout.footer_rect.y,
                 (hint_right - (layout.copy_closes_chip.right() + 10.0)).max(20.0),
-                FOOTER_H,
+                layout.footer_rect.h,
             );
             if hint_r.w > 60.0 {
                 cache.draw_text(rt, &count_hint, &fonts.subtitle, hint_r, theme.text_subtle);
             }
 
             if let Some(sr) = layout.copy_sel_btn {
-                draw_g_pill_btn(rt, cache, fonts, &theme, sr, "复制选中", GPillVariant::AccentSoft, state.hover == Some(OcrHit::CopySelBtn), state.pressed == Some(OcrHit::CopySelBtn), true, scale);
+                draw_g_pill_btn(rt, cache, fonts, &theme, sr, if sr.w < 56.0 { "选中" } else { "复制选中" }, GPillVariant::AccentSoft, state.hover == Some(OcrHit::CopySelBtn), state.pressed == Some(OcrHit::CopySelBtn), true, scale);
             }
-            draw_g_pill_btn(rt, cache, fonts, &theme, layout.copy_all_btn, "复制全文", GPillVariant::Secondary, state.hover == Some(OcrHit::CopyAllBtn), state.pressed == Some(OcrHit::CopyAllBtn), true, scale);
-            draw_g_pill_btn(rt, cache, fonts, &theme, layout.copy_close_btn, "复制并关闭", GPillVariant::PrimaryGlass, state.hover == Some(OcrHit::CopyAndCloseBtn), state.pressed == Some(OcrHit::CopyAndCloseBtn), true, scale);
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.copy_all_btn, if layout.copy_all_btn.w < 56.0 { "全文" } else { "复制全文" }, GPillVariant::Secondary, state.hover == Some(OcrHit::CopyAllBtn), state.pressed == Some(OcrHit::CopyAllBtn), true, scale);
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.copy_close_btn, if layout.copy_close_btn.w < 68.0 { "复制关闭" } else { "复制并关闭" }, GPillVariant::PrimaryGlass, state.hover == Some(OcrHit::CopyAndCloseBtn), state.pressed == Some(OcrHit::CopyAndCloseBtn), true, scale);
 
             // 6. Floating Language Dropdown (if open)
             if let Some(ref dd) = state.dropdown {
@@ -10720,12 +10471,7 @@ mod glass_windows {
             if want == self.layout.copy_sel_btn.is_some() {
                 return;
             }
-            self.layout.copy_sel_btn = if want {
-                let fy = self.layout.footer_rect.y + (FOOTER_H - 32.0) * 0.5;
-                Some(GRect::new(self.layout.copy_all_btn.x - 8.0 - 78.0, fy, 78.0, 32.0))
-            } else {
-                None
-            };
+            self.layout.copy_sel_btn = want.then(|| ocr_copy_buttons(self.layout.footer_rect)[1]);
         }
 
         fn ensure_anim_timer(&mut self, hwnd: HWND) {
@@ -11042,14 +10788,8 @@ mod glass_windows {
             if msg == WM_NCCALCSIZE && wparam.0 != 0 {
                 if IsZoomed(hwnd).as_bool() {
                     let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    let mut mi = MONITORINFO {
-                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                        ..Default::default()
-                    };
-                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                        params.rgrc[0] = mi.rcWork;
-                    }
+                    let monitor = MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST);
+                    params.rgrc[0] = glass_work_area(monitor);
                 }
                 return LRESULT(0);
             }
@@ -11069,6 +10809,7 @@ mod glass_windows {
                 }
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
+            super::dialog::refit_on_work_area_change(hwnd, msg, wparam);
             let cell = &*ptr;
 
             match msg {
@@ -11081,21 +10822,29 @@ mod glass_windows {
                     let _ = EndPaint(hwnd, &ps);
                     LRESULT(0)
                 }
-                WM_DPICHANGED => {
-                    let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
-                    if let Ok(mut w) = cell.try_borrow_mut() {
-                        w.dpi = new_dpi;
+                WM_SIZE | WM_DPICHANGED => {
+                    if msg == WM_SIZE && lparam.0 == 0 {
+                        return LRESULT(0);
                     }
-                    let sug = &*(lparam.0 as *const RECT);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        sug.left,
-                        sug.top,
-                        sug.right - sug.left,
-                        sug.bottom - sug.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                    if msg == WM_DPICHANGED && lparam.0 != 0 {
+                        apply_glass_dpi_rect(hwnd, &*(lparam.0 as *const RECT));
+                    }
+                    // A DPI change need not change the client pixel size or send WM_SIZE.
+                    let (dpi, cw, ch, wd, hd) = query_hwnd_metrics(hwnd);
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.state.is_maximized = IsZoomed(hwnd).as_bool();
+                        if (w.dpi, w.w_dip, w.h_dip) != (dpi, wd, hd) {
+                            w.dpi = dpi;
+                            w.w_dip = wd;
+                            w.h_dip = hd;
+                            if let Some(ref mut r) = w.renderer {
+                                r.resize(cw, ch, dpi);
+                            }
+                            w.state.dropdown = None;
+                            w.rebuild_layout();
+                        }
+                        w.paint_now();
+                    }
                     LRESULT(0)
                 }
                 WM_APP_OCR_READY => {
@@ -11465,9 +11214,7 @@ mod glass_windows {
                     match msg {
                         WM_GETMINMAXINFO => {
                             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-                            let scale = w.dpi / 96.0;
-                            mmi.ptMinTrackSize.x = (OCR_MIN_W * scale).round() as i32;
-                            mmi.ptMinTrackSize.y = (OCR_MIN_H * scale).round() as i32;
+                            mmi.ptMinTrackSize = glass_min_track(hwnd, OCR_MIN_W, OCR_MIN_H);
                             LRESULT(0)
                         }
                         WM_NCHITTEST => {
@@ -11499,22 +11246,6 @@ mod glass_windows {
                                 return LRESULT(HTCAPTION as isize);
                             }
                             LRESULT(HTCLIENT as isize)
-                        }
-                        WM_SIZE => {
-                            let wp = (lparam.0 & 0xFFFF) as u32;
-                            let hp = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                            if wp > 0 && hp > 0 {
-                                let dpi = w.dpi;
-                                w.state.is_maximized = IsZoomed(hwnd).as_bool();
-                                w.w_dip = wp as f32 * 96.0 / dpi;
-                                w.h_dip = hp as f32 * 96.0 / dpi;
-                                if let Some(ref mut r) = w.renderer {
-                                    r.resize(wp, hp, dpi);
-                                }
-                                w.rebuild_layout();
-                                w.paint_now();
-                            }
-                            LRESULT(0)
                         }
                         WM_LBUTTONDBLCLK => {
                             let scale = w.dpi / 96.0;
@@ -11565,7 +11296,7 @@ mod glass_windows {
                             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
 
                             if w.state.dragging_splitter {
-                                let total_w = (w.w_dip - SHELL_PAD * 2.0).max(320.0);
+                                let total_w = (w.w_dip - SHELL_PAD * 2.0).max(1.0);
                                 w.state.splitter_ratio = ((px - SHELL_PAD) / total_w).clamp(0.28, 0.65);
                                 w.rebuild_layout();
                                 w.invalidate(hwnd);
@@ -11673,7 +11404,7 @@ mod glass_windows {
                             let py = pt.y as f32 / scale;
 
                             if let Some(ref mut dd) = w.state.dropdown {
-                                let max_off = dd.options.len().saturating_sub(dd.max_vis());
+                                let max_off = dd.options.len().saturating_sub(dd.max_vis(w.h_dip));
                                 let step_rows = steps.abs().round().max(1.0) as usize;
                                 if steps < 0.0 {
                                     dd.scroll_idx = (dd.scroll_idx + step_rows).min(max_off);
@@ -11693,7 +11424,7 @@ mod glass_windows {
                                 return LRESULT(0);
                             }
                             if w.layout.editor_rect.contains(px, py) {
-                                let vh = (w.layout.editor_rect.h - 24.0).max(40.0);
+                                let vh = GlassTextEditor::viewport(w.layout.editor_rect).h;
                                 w.state.editor.scroll_by_smooth(-steps * 52.0, vh);
                                 w.ensure_anim_timer(hwnd);
                                 w.invalidate(hwnd);
@@ -11822,7 +11553,7 @@ mod glass_windows {
                                     .map(|t| now.saturating_duration_since(t).as_secs_f32())
                                     .unwrap_or(1.0 / 120.0);
                                 w.last_anim_tick = Some(now);
-                                let vh = (w.layout.editor_rect.h - 24.0).max(40.0);
+                                let vh = GlassTextEditor::viewport(w.layout.editor_rect).h;
                                 let vp_more = w.state.viewport.step_smooth(dt);
                                 let ed_more = w.state.editor.step_smooth_scroll(dt, vh);
                                 if !vp_more && !ed_more {
@@ -11854,7 +11585,11 @@ mod glass_windows {
                             w.closed = true;
                             LRESULT(0)
                         }
-                        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                        _ => {
+                            // DefWindowProcW dispatches nested move, resize and DPI messages.
+                            drop(w_guard);
+                            DefWindowProcW(hwnd, msg, wparam, lparam)
+                        }
                     }
                 }
             }
@@ -11867,8 +11602,8 @@ mod glass_windows {
 
     const TR_DEFAULT_W: f32 = 1080.0;
     const TR_DEFAULT_H: f32 = 700.0;
-    const TR_MIN_W: f32 = 820.0;
-    const TR_MIN_H: f32 = 520.0;
+    const TR_MIN_W: f32 = 480.0;
+    const TR_MIN_H: f32 = 320.0;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum TrDisplayMode {
@@ -12104,39 +11839,50 @@ mod glass_windows {
         }
 
         fn compute_layout(&self, win_w: f32, win_h: f32) -> TrGlassLayout {
-            let full_w = (win_w - SHELL_PAD * 2.0).max(360.0);
+            let full_w = (win_w - SHELL_PAD * 2.0).max(1.0);
             let topbar = GRect::new(SHELL_PAD, SHELL_PAD, full_w, TOPBAR_H);
             let badge = GRect::new(topbar.x + 12.0, topbar.y + 10.0, 26.0, 26.0);
 
-            let cap_sz = 32.0;
+            let cap_sz = if full_w < 400.0 { 26.0 } else { 32.0 };
             let cap_y = topbar.y + (TOPBAR_H - cap_sz) * 0.5;
             let cap_close = GRect::new(topbar.right() - 8.0 - cap_sz, cap_y, cap_sz, cap_sz);
             let cap_max = GRect::new(cap_close.x - 2.0 - cap_sz, cap_y, cap_sz, cap_sz);
             let cap_min = GRect::new(cap_max.x - 2.0 - cap_sz, cap_y, cap_sz, cap_sz);
             let topmost_btn = GRect::new(cap_min.x - 16.0 - 54.0, topbar.y + 9.0, 54.0, 28.0);
 
-            let seg_w = (topmost_btn.x - (badge.right() + 92.0) - 16.0).clamp(300.0, 420.0);
-            let mode_seg = GRect::new(
-                badge.right() + 86.0,
-                topbar.y + 8.0,
-                seg_w,
-                30.0,
-            );
+            let mode_x = badge.right() + if full_w < 550.0 { 10.0 } else { 86.0 };
+            let seg_w = (topmost_btn.x - mode_x - 8.0).min(420.0);
+            let mode_seg = GRect::new(mode_x, topbar.y + 8.0, seg_w, 30.0);
 
-            // Second bar: Language selectors + Hold-to-Peek + Retranslate
-            let lang_bar = GRect::new(SHELL_PAD, topbar.bottom() + 8.0, full_w, 42.0);
-            let ly = lang_bar.y + 7.0;
-            let src_lang_pill = GRect::new(lang_bar.x + 12.0, ly, 128.0, 28.0);
-            let swap_btn = GRect::new(src_lang_pill.right() + 6.0, ly, 32.0, 28.0);
-            let target_lang_btn = GRect::new(swap_btn.right() + 6.0, ly, 118.0, 28.0);
-            let fallback_lang_btn = GRect::new(target_lang_btn.right() + 8.0, ly, 128.0, 28.0);
+            // Give the language pickers a separate row on narrow portrait displays.
+            let wrap = full_w < 436.0 && win_h >= 400.0;
+            let (gap, lang_h, footer_h) = if win_h < 320.0 {
+                (4.0, 36.0, 40.0)
+            } else {
+                (8.0, 42.0, FOOTER_H)
+            };
+            let lang_bar = GRect::new(SHELL_PAD, topbar.bottom() + gap, full_w, if wrap { 76.0 } else { lang_h });
+            let row = GRect::new(lang_bar.x + 8.0, lang_bar.y + (lang_h - 28.0) * 0.5, full_w - 16.0, 28.0);
+            let (src_lang_pill, swap_btn, target_lang_btn, fallback_lang_btn, peek_btn, retranslate_btn) = if wrap {
+                let [src, swap, target, fallback] = glass_row(row, [128.0, 32.0, 118.0, 128.0], 4.0, false);
+                let [peek, retry] = glass_row(GRect { y: row.y + 34.0, ..row }, [154.0, 92.0], 8.0, true);
+                (src, swap, target, fallback, peek, retry)
+            } else {
+                let widths = if full_w < 640.0 {
+                    [86.0, 32.0, 86.0, 104.0, 80.0, 72.0]
+                } else {
+                    [128.0, 32.0, 118.0, 128.0, 154.0, 92.0]
+                };
+                let [src, swap, target, fallback, mut peek, mut retry] = glass_row(row, widths, 5.0, false);
+                let space = row.right() - retry.right();
+                peek.x += space;
+                retry.x += space;
+                (src, swap, target, fallback, peek, retry)
+            };
 
-            let retranslate_btn = GRect::new(lang_bar.right() - 12.0 - 92.0, ly, 92.0, 28.0);
-            let peek_btn = GRect::new(retranslate_btn.x - 8.0 - 154.0, ly, 154.0, 28.0);
-
-            let bottom_bar = GRect::new(SHELL_PAD, win_h - SHELL_PAD - FOOTER_H, full_w, FOOTER_H);
-            let body_top = lang_bar.bottom() + 8.0;
-            let body_h = (bottom_bar.y - 8.0 - body_top).max(160.0);
+            let bottom_bar = GRect::new(SHELL_PAD, win_h - SHELL_PAD - footer_h, full_w, footer_h);
+            let body_top = lang_bar.bottom() + gap;
+            let body_h = (bottom_bar.y - gap - body_top).max(1.0);
             let body_rect = GRect::new(SHELL_PAD, body_top, full_w, body_h);
 
             let mut single_canvas = None;
@@ -12169,33 +11915,45 @@ mod glass_windows {
                     let half = ((body_rect.w - PANE_GAP) * 0.5).floor();
                     let lp = GRect::new(body_rect.x, body_rect.y, half, body_rect.h);
                     let rp = GRect::new(lp.right() + PANE_GAP, body_rect.y, body_rect.w - half - PANE_GAP, body_rect.h);
-                    left_canvas = Some(GRect::new(lp.x + 10.0, lp.y + 36.0, lp.w - 20.0, (lp.h - 46.0).max(60.0)));
-                    right_canvas = Some(GRect::new(rp.x + 10.0, rp.y + 36.0, rp.w - 20.0, (rp.h - 46.0).max(60.0)));
+                    left_canvas = Some(GRect::new(lp.x + 10.0, lp.y + 36.0, lp.w - 20.0, (lp.h - 46.0).max(1.0)));
+                    right_canvas = Some(GRect::new(rp.x + 10.0, rp.y + 36.0, rp.w - 20.0, (rp.h - 46.0).max(1.0)));
                     left_pane = Some(lp);
                     right_pane = Some(rp);
                 }
                 TrDisplayMode::CardText => {
-                    let half = ((body_rect.w - PANE_GAP) * 0.5).floor();
-                    let sc = GRect::new(body_rect.x, body_rect.y, half, body_rect.h);
-                    let dc = GRect::new(sc.right() + PANE_GAP, body_rect.y, body_rect.w - half - PANE_GAP, body_rect.h);
-                    let hy = sc.y + 10.0;
-                    let s_copy = GRect::new(sc.right() - 12.0 - 54.0, hy, 54.0, 26.0);
-                    let s_tts = GRect::new(s_copy.x - 6.0 - 54.0, hy, 54.0, 26.0);
-                    let s_split = GRect::new(s_tts.x - 6.0 - 68.0, hy, 68.0, 26.0);
-                    let s_merge = GRect::new(s_split.x - 6.0 - 68.0, hy, 68.0, 26.0);
-                    src_editor_rect = Some(GRect::new(sc.x + 12.0, sc.y + 44.0, sc.w - 24.0, (sc.h - 56.0).max(60.0)));
+                    let (sc, dc) = if full_w < 460.0 && body_rect.h >= 260.0 {
+                        let half = ((body_rect.h - PANE_GAP) * 0.5).floor();
+                        let sc = GRect { h: half, ..body_rect };
+                        (sc, GRect { y: sc.bottom() + PANE_GAP, ..sc })
+                    } else {
+                        let half = ((body_rect.w - PANE_GAP) * 0.5).floor();
+                        let sc = GRect { w: half, ..body_rect };
+                        (sc, GRect { x: sc.right() + PANE_GAP, w: body_rect.w - half - PANE_GAP, ..sc })
+                    };
+                    let header = |card: GRect| {
+                        let left = if card.w < 204.0 { 8.0 } else { 46.0 };
+                        GRect::new(card.x + left, card.y + 10.0, card.w - left - 8.0, 26.0)
+                    };
+                    let editor = |card: GRect| {
+                        let gap = if card.h < 120.0 { 4.0 } else { 8.0 };
+                        let top = card.y + 36.0 + gap;
+                        GRect::new(card.x + 10.0, top, card.w - 20.0, (card.bottom() - top - gap - 2.0).max(1.0))
+                    };
+                    let widths = if sc.w < 310.0 { [44.0, 44.0, 40.0, 40.0] } else { [68.0, 68.0, 54.0, 54.0] };
+                    let [s_merge, s_split, s_tts, s_copy] = glass_row(header(sc), widths, 4.0, true);
+                    src_editor_rect = Some(editor(sc));
                     src_card = Some(sc);
                     src_merge_btn = Some(s_merge);
                     src_split_btn = Some(s_split);
                     src_tts_btn = Some(s_tts);
                     src_copy_btn = Some(s_copy);
 
-                    let d_copy = GRect::new(dc.right() - 12.0 - 72.0, hy, 72.0, 26.0);
-                    let d_tts = GRect::new(d_copy.x - 6.0 - 54.0, hy, 54.0, 26.0);
+                    let [d_tts, d_copy] = glass_row(header(dc), [54.0, 72.0], 6.0, true);
+                    let de = editor(dc);
                     dst_retry_btn = self.error_msg.as_ref().map(|_| {
-                        GRect::new(dc.x + 24.0, dc.y + 124.0, 88.0, 30.0)
+                        GRect::new(de.x + 10.0, de.y + (de.h - 34.0).min(80.0), 88.0, 30.0)
                     });
-                    dst_editor_rect = Some(GRect::new(dc.x + 12.0, dc.y + 44.0, dc.w - 24.0, (dc.h - 56.0).max(60.0)));
+                    dst_editor_rect = Some(de);
                     dst_card = Some(dc);
                     dst_tts_btn = Some(d_tts);
                     dst_copy_btn = Some(d_copy);
@@ -12203,21 +11961,19 @@ mod glass_windows {
             }
 
             // Bottom bar buttons
-            let by = bottom_bar.y + (FOOTER_H - 32.0) * 0.5;
+            let by = bottom_bar.y + (bottom_bar.h - 32.0) * 0.5;
             let (zoom_out_btn, zoom_reset_btn, zoom_in_btn) = if self.display_mode != TrDisplayMode::CardText {
-                let zo = GRect::new(bottom_bar.x + 12.0, by + 2.0, 30.0, 28.0);
-                let zr = GRect::new(zo.right() + 4.0, by + 2.0, 62.0, 28.0);
-                let zi = GRect::new(zr.right() + 4.0, by + 2.0, 30.0, 28.0);
+                let row = GRect::new(bottom_bar.x + 8.0, by + 2.0, 122.0, 28.0);
+                let [zo, zr, zi] = glass_row(row, [28.0, 58.0, 28.0], 4.0, false);
                 (Some(zo), Some(zr), Some(zi))
             } else {
                 (None, None, None)
             };
 
-            let footer_copy_btn = GRect::new(bottom_bar.right() - 12.0 - 94.0, by, 94.0, 32.0);
-            let footer_tts_btn = GRect::new(footer_copy_btn.x - 8.0 - 84.0, by, 84.0, 32.0);
-            let save_img_btn = GRect::new(footer_tts_btn.x - 8.0 - 82.0, by, 82.0, 32.0);
-            let copy_img_btn = GRect::new(save_img_btn.x - 8.0 - 82.0, by, 82.0, 32.0);
-            let pin_btn = GRect::new(copy_img_btn.x - 8.0 - 88.0, by, 88.0, 32.0);
+            let start = zoom_in_btn.map_or(bottom_bar.x + 8.0, |zi| zi.right() + 6.0);
+            let actions = GRect::new(start, by, bottom_bar.right() - start - 8.0, 32.0);
+            let [pin_btn, copy_img_btn, save_img_btn, footer_tts_btn, footer_copy_btn] =
+                glass_row(actions, [88.0, 82.0, 82.0, 84.0, 94.0], 4.0, true);
 
             TrGlassLayout {
                 win_w,
@@ -12347,13 +12103,15 @@ mod glass_windows {
             }
             draw_g_specular_top(rt, cache, br, 5.0, GColor::rgba(255, 255, 255, 0.44), scale);
             cache.draw_text(rt, "译", &fonts.badge_center, br, white);
-            cache.draw_text(
-                rt,
-                "AI 翻译",
-                &fonts.title,
-                GRect::new(br.right() + 10.0, layout.topbar.y, 72.0, TOPBAR_H),
-                theme.text_ink,
-            );
+            if layout.mode_seg.x >= br.right() + 80.0 {
+                cache.draw_text(
+                    rt,
+                    "AI 翻译",
+                    &fonts.title,
+                    GRect::new(br.right() + 10.0, layout.topbar.y, 72.0, TOPBAR_H),
+                    theme.text_ink,
+                );
+            }
 
             let mode_hov = match state.hover {
                 Some(TrHit::ModeSeg(i)) => Some(i),
@@ -12365,7 +12123,13 @@ mod glass_windows {
                 fonts,
                 &theme,
                 layout.mode_seg,
-                &["图译图 (原位覆盖)", "图译文 (对照)", "原图译图 (双屏)"],
+                if layout.mode_seg.w < 168.0 {
+                    &["覆盖", "对照", "双屏"]
+                } else if layout.mode_seg.w < 350.0 {
+                    &["图译图", "图译文", "双屏对比"]
+                } else {
+                    &["图译图 (原位覆盖)", "图译文 (对照)", "原图译图 (双屏)"]
+                },
                 state.display_mode as usize,
                 mode_hov,
                 scale,
@@ -12407,6 +12171,8 @@ mod glass_windows {
             let det = &state.ctrl.result.detected_source_lang;
             let src_lbl = if det.is_empty() {
                 "自动检测".to_string()
+            } else if layout.src_lang_pill.w < 96.0 {
+                translation_lang_label_zh(det).to_string()
             } else {
                 format!("自动 · {}", translation_lang_label_zh(det))
             };
@@ -12473,7 +12239,9 @@ mod glass_windows {
                 fonts,
                 &theme,
                 layout.peek_btn,
-                if state.peek_original { "👁 正在查看原图" } else { "按住对比原图 (Space)" },
+                if layout.peek_btn.w < 130.0 {
+                    if state.peek_original { "原图" } else { "按住对比" }
+                } else if state.peek_original { "正在查看原图" } else { "按住对比原图 (Space)" },
                 if state.peek_original { GPillVariant::ActiveChip } else { GPillVariant::Secondary },
                 state.hover == Some(TrHit::PeekOriginalBtn),
                 state.pressed == Some(TrHit::PeekOriginalBtn) || state.peek_original,
@@ -12486,7 +12254,7 @@ mod glass_windows {
                 fonts,
                 &theme,
                 layout.retranslate_btn,
-                if state.loading_stage.is_some() { "翻译中…" } else { "重新翻译" },
+                if state.loading_stage.is_some() { "翻译中…" } else if layout.retranslate_btn.w < 58.0 { "重译" } else { "重新翻译" },
                 GPillVariant::AccentSoft,
                 state.hover == Some(TrHit::RetranslateBtn),
                 state.pressed == Some(TrHit::RetranslateBtn),
@@ -12537,7 +12305,7 @@ mod glass_windows {
                         draw_glass_pane(rt, cache, &theme, rp, false, scale);
 
                         // Headers
-                        let lh_r = GRect::new(lp.x + 14.0, lp.y + 7.0, 140.0, 22.0);
+                        let lh_r = GRect::new(lp.x + 14.0, lp.y + 7.0, (lp.w - 28.0).min(140.0), 22.0);
                         rt.FillRoundedRectangle(&lh_r.to_rounded(11.0), cache.brush(theme.panel_alt));
                         cache.draw_text(rt, "原图 · Original", &fonts.pill_bold, lh_r, theme.text_muted);
 
@@ -12546,7 +12314,7 @@ mod glass_windows {
                         } else {
                             "译图 · Translated (WCAG)"
                         };
-                        let rh_r = GRect::new(rp.x + 14.0, rp.y + 7.0, 174.0, 22.0);
+                        let rh_r = GRect::new(rp.x + 14.0, rp.y + 7.0, (rp.w - 28.0).min(174.0), 22.0);
                         rt.FillRoundedRectangle(&rh_r.to_rounded(11.0), cache.brush(theme.accent_soft));
                         cache.draw_text(rt, rh_txt, &fonts.pill_bold, rh_r, theme.accent);
 
@@ -12579,7 +12347,8 @@ mod glass_windows {
                         }
                         if let Some(ref stage) = state.loading_stage {
                             draw_g_image_scan_shimmer(rt, cache, &theme, rc, state.shimmer_phase);
-                            let pill = GRect::new(rc.x + (rc.w - 220.0) * 0.5, rc.y + 14.0, 220.0, 28.0);
+                            let width = (rc.w - 12.0).min(220.0);
+                            let pill = GRect::new(rc.x + (rc.w - width) * 0.5, rc.y + 14.0, width, 28.0);
                             rt.FillRoundedRectangle(&pill.to_rounded(14.0), cache.brush(theme.popover_bg.with_alpha(0.92)));
                             cache.draw_text(rt, stage, &fonts.small_center, pill, theme.accent);
                         }
@@ -12593,22 +12362,23 @@ mod glass_windows {
                         draw_glass_pane(rt, cache, &theme, sc, true, scale);
                         draw_glass_pane(rt, cache, &theme, dc, false, scale);
 
-                        let src_title_w = layout
-                            .src_merge_btn
-                            .map(|m| (m.x - (sc.x + 14.0) - 8.0).max(40.0))
-                            .unwrap_or(168.0);
+                        let title_width = |card: GRect, first: Option<GRect>| {
+                            first.map_or(card.w - 24.0, |r| (r.x - card.x - 16.0).max(0.0))
+                        };
+                        let src_title_w = title_width(sc, layout.src_merge_btn);
+                        let dst_title_w = title_width(dc, layout.dst_tts_btn);
                         cache.draw_text(
                             rt,
-                            "原文 · Ctrl+Enter 重译",
+                            if src_title_w < 134.0 { "原文" } else { "原文 · Ctrl+Enter 重译" },
                             &fonts.body_med,
-                            GRect::new(sc.x + 14.0, sc.y + 10.0, src_title_w, 26.0),
+                            GRect::new(sc.x + 10.0, sc.y + 10.0, src_title_w, 26.0),
                             theme.text_ink,
                         );
                         if let Some(r) = layout.src_merge_btn {
-                            draw_g_pill_btn(rt, cache, fonts, &theme, r, "合并换行", GPillVariant::Secondary, state.hover == Some(TrHit::SrcMergeLines), state.pressed == Some(TrHit::SrcMergeLines), true, scale);
+                            draw_g_pill_btn(rt, cache, fonts, &theme, r, if r.w < 58.0 { "合并" } else { "合并换行" }, GPillVariant::Secondary, state.hover == Some(TrHit::SrcMergeLines), state.pressed == Some(TrHit::SrcMergeLines), true, scale);
                         }
                         if let Some(r) = layout.src_split_btn {
-                            draw_g_pill_btn(rt, cache, fonts, &theme, r, "拆分标识", GPillVariant::Secondary, state.hover == Some(TrHit::SrcSplitIdents), state.pressed == Some(TrHit::SrcSplitIdents), true, scale);
+                            draw_g_pill_btn(rt, cache, fonts, &theme, r, if r.w < 58.0 { "拆分" } else { "拆分标识" }, GPillVariant::Secondary, state.hover == Some(TrHit::SrcSplitIdents), state.pressed == Some(TrHit::SrcSplitIdents), true, scale);
                         }
                         if let Some(r) = layout.src_tts_btn {
                             draw_g_pill_btn(rt, cache, fonts, &theme, r, "朗读", GPillVariant::Secondary, state.hover == Some(TrHit::SrcTts), state.pressed == Some(TrHit::SrcTts), true, scale);
@@ -12634,9 +12404,9 @@ mod glass_windows {
                         };
                         cache.draw_text(
                             rt,
-                            &dst_title,
+                            if dst_title_w < 90.0 { "译文" } else { &dst_title },
                             &fonts.body_med,
-                            GRect::new(dc.x + 14.0, dc.y + 10.0, 260.0, 26.0),
+                            GRect::new(dc.x + 10.0, dc.y + 10.0, dst_title_w, 26.0),
                             theme.text_ink,
                         );
                         if let Some(r) = layout.dst_tts_btn {
@@ -12649,20 +12419,21 @@ mod glass_windows {
                         if let Some(ref err) = state.error_msg {
                             rt.FillRoundedRectangle(&de.to_rounded(12.0), cache.brush(theme.status_danger.with_alpha(0.11)));
                             rt.DrawRoundedRectangle(&de.inset(0.5, 0.5).to_rounded(11.5), cache.brush(theme.status_danger.with_alpha(0.38)), 1.0, None);
+                            let brief = de.h < 112.0;
                             cache.draw_text(
                                 rt,
-                                "翻译连接失败，请检查网络或代理设置",
-                                &fonts.title,
-                                GRect::new(de.x + 16.0, de.y + 16.0, de.w - 32.0, 24.0),
+                                if brief { err } else { "翻译连接失败，请检查网络或代理设置" },
+                                &fonts.body_med,
+                                GRect::new(de.x + 10.0, de.y + 4.0, de.w - 20.0, 22.0),
                                 theme.status_danger,
                             );
-                            cache.draw_text(
-                                rt,
-                                err,
-                                &fonts.small_med,
-                                GRect::new(de.x + 16.0, de.y + 46.0, de.w - 32.0, 24.0),
-                                theme.text_muted,
-                            );
+                            if !brief {
+                                cache.draw_text(
+                                    rt, err, &fonts.small_med,
+                                    GRect::new(de.x + 10.0, de.y + 34.0, de.w - 20.0, 24.0),
+                                    theme.text_muted,
+                                );
+                            }
                             if let Some(rb) = layout.dst_retry_btn {
                                 draw_g_pill_btn(rt, cache, fonts, &theme, rb, "立即重试", GPillVariant::PrimaryGlass, state.hover == Some(TrHit::DstRetry), state.pressed == Some(TrHit::DstRetry), true, scale);
                             }
@@ -12696,14 +12467,14 @@ mod glass_windows {
                 let ztxt = format!("{:.0}%", state.viewport.zoom * 100.0);
                 draw_g_pill_btn(rt, cache, fonts, &theme, zr, &ztxt, GPillVariant::Secondary, state.hover == Some(TrHit::ZoomReset), state.pressed == Some(TrHit::ZoomReset), true, scale);
                 draw_g_pill_btn(rt, cache, fonts, &theme, zi, "+", GPillVariant::Secondary, state.hover == Some(TrHit::ZoomIn), state.pressed == Some(TrHit::ZoomIn), true, scale);
-                let stat_r = GRect::new(zi.right() + 12.0, layout.bottom_bar.y, (layout.pin_btn.x - zi.right() - 20.0).max(40.0), FOOTER_H);
+                let stat_r = GRect::new(zi.right() + 12.0, layout.bottom_bar.y, (layout.pin_btn.x - zi.right() - 20.0).max(0.0), layout.bottom_bar.h);
                 let info = match state.elapsed_ms {
                     Some(ms) if ms > 0 => format!("{} · {} 段 · {ms} ms", state.provider_label(), state.ctrl.result.regions.len()),
                     _ => format!("{} · 滚轮缩放 / 拖动平移", state.provider_label()),
                 };
                 cache.draw_text(rt, &info, &fonts.subtitle, stat_r, theme.text_subtle);
             } else {
-                let stat_r = GRect::new(layout.bottom_bar.x + 14.0, layout.bottom_bar.y, (layout.pin_btn.x - layout.bottom_bar.x - 24.0).max(80.0), FOOTER_H);
+                let stat_r = GRect::new(layout.bottom_bar.x + 14.0, layout.bottom_bar.y, (layout.pin_btn.x - layout.bottom_bar.x - 24.0).max(0.0), layout.bottom_bar.h);
                 let info = format!(
                     "{} · 按 Ctrl+Enter 重译 · 切换目标语言自动重译",
                     state.provider_label()
@@ -12711,12 +12482,12 @@ mod glass_windows {
                 cache.draw_text(rt, &info, &fonts.subtitle, stat_r, theme.text_subtle);
             }
 
-            draw_g_pill_btn(rt, cache, fonts, &theme, layout.pin_btn, "贴到桌面", GPillVariant::AccentSoft, state.hover == Some(TrHit::PinToDesktop), state.pressed == Some(TrHit::PinToDesktop), true, scale);
-            draw_g_pill_btn(rt, cache, fonts, &theme, layout.copy_img_btn, "复制译图", GPillVariant::Secondary, state.hover == Some(TrHit::CopyTrImage), state.pressed == Some(TrHit::CopyTrImage), true, scale);
-            draw_g_pill_btn(rt, cache, fonts, &theme, layout.save_img_btn, "保存译图", GPillVariant::Secondary, state.hover == Some(TrHit::SaveTrImage), state.pressed == Some(TrHit::SaveTrImage), true, scale);
-            let tts_lbl = if state.tts_busy.load(Ordering::Relaxed) { "朗读中…" } else { "朗读 TTS" };
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.pin_btn, if layout.pin_btn.w < 58.0 { "贴图" } else { "贴到桌面" }, GPillVariant::AccentSoft, state.hover == Some(TrHit::PinToDesktop), state.pressed == Some(TrHit::PinToDesktop), true, scale);
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.copy_img_btn, if layout.copy_img_btn.w < 58.0 { "拷图" } else { "复制译图" }, GPillVariant::Secondary, state.hover == Some(TrHit::CopyTrImage), state.pressed == Some(TrHit::CopyTrImage), true, scale);
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.save_img_btn, if layout.save_img_btn.w < 58.0 { "存图" } else { "保存译图" }, GPillVariant::Secondary, state.hover == Some(TrHit::SaveTrImage), state.pressed == Some(TrHit::SaveTrImage), true, scale);
+            let tts_lbl = if layout.footer_tts_btn.w < 68.0 { "朗读" } else if state.tts_busy.load(Ordering::Relaxed) { "朗读中…" } else { "朗读 TTS" };
             draw_g_pill_btn(rt, cache, fonts, &theme, layout.footer_tts_btn, tts_lbl, GPillVariant::Secondary, state.hover == Some(TrHit::FooterTts), state.pressed == Some(TrHit::FooterTts), true, scale);
-            draw_g_pill_btn(rt, cache, fonts, &theme, layout.footer_copy_btn, "复制译文", GPillVariant::PrimaryGlass, state.hover == Some(TrHit::FooterCopyText), state.pressed == Some(TrHit::FooterCopyText), true, scale);
+            draw_g_pill_btn(rt, cache, fonts, &theme, layout.footer_copy_btn, if layout.footer_copy_btn.w < 58.0 { "复制" } else { "复制译文" }, GPillVariant::PrimaryGlass, state.hover == Some(TrHit::FooterCopyText), state.pressed == Some(TrHit::FooterCopyText), true, scale);
 
             // 6. Floating Language Dropdown
             if let Some(ref dd) = state.dropdown {
@@ -13332,14 +13103,8 @@ mod glass_windows {
             if msg == WM_NCCALCSIZE && wparam.0 != 0 {
                 if IsZoomed(hwnd).as_bool() {
                     let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    let mut mi = MONITORINFO {
-                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                        ..Default::default()
-                    };
-                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                        params.rgrc[0] = mi.rcWork;
-                    }
+                    let monitor = MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST);
+                    params.rgrc[0] = glass_work_area(monitor);
                 }
                 return LRESULT(0);
             }
@@ -13367,6 +13132,7 @@ mod glass_windows {
                 }
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
+            super::dialog::refit_on_work_area_change(hwnd, msg, wparam);
             let cell = &*ptr;
 
             match msg {
@@ -13379,21 +13145,29 @@ mod glass_windows {
                     let _ = EndPaint(hwnd, &ps);
                     LRESULT(0)
                 }
-                WM_DPICHANGED => {
-                    let new_dpi = ((wparam.0 & 0xFFFF) as f32).max(96.0);
-                    if let Ok(mut w) = cell.try_borrow_mut() {
-                        w.dpi = new_dpi;
+                WM_SIZE | WM_DPICHANGED => {
+                    if msg == WM_SIZE && lparam.0 == 0 {
+                        return LRESULT(0);
                     }
-                    let sug = &*(lparam.0 as *const RECT);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        sug.left,
-                        sug.top,
-                        sug.right - sug.left,
-                        sug.bottom - sug.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                    if msg == WM_DPICHANGED && lparam.0 != 0 {
+                        apply_glass_dpi_rect(hwnd, &*(lparam.0 as *const RECT));
+                    }
+                    // A DPI change need not change the client pixel size or send WM_SIZE.
+                    let (dpi, cw, ch, wd, hd) = query_hwnd_metrics(hwnd);
+                    if let Ok(mut w) = cell.try_borrow_mut() {
+                        w.state.is_maximized = IsZoomed(hwnd).as_bool();
+                        if (w.dpi, w.w_dip, w.h_dip) != (dpi, wd, hd) {
+                            w.dpi = dpi;
+                            w.w_dip = wd;
+                            w.h_dip = hd;
+                            if let Some(ref mut r) = w.renderer {
+                                r.resize(cw, ch, dpi);
+                            }
+                            w.state.dropdown = None;
+                            w.rebuild_layout();
+                        }
+                        w.paint_now();
+                    }
                     LRESULT(0)
                 }
                 WM_APP_TR_OCR_READY => {
@@ -13801,9 +13575,7 @@ mod glass_windows {
                     match msg {
                         WM_GETMINMAXINFO => {
                             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-                            let scale = w.dpi / 96.0;
-                            mmi.ptMinTrackSize.x = (TR_MIN_W * scale).round() as i32;
-                            mmi.ptMinTrackSize.y = (TR_MIN_H * scale).round() as i32;
+                            mmi.ptMinTrackSize = glass_min_track(hwnd, TR_MIN_W, TR_MIN_H);
                             LRESULT(0)
                         }
                         WM_NCHITTEST => {
@@ -13835,22 +13607,6 @@ mod glass_windows {
                                 return LRESULT(HTCAPTION as isize);
                             }
                             LRESULT(HTCLIENT as isize)
-                        }
-                        WM_SIZE => {
-                            let wp = (lparam.0 & 0xFFFF) as u32;
-                            let hp = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                            if wp > 0 && hp > 0 {
-                                let dpi = w.dpi;
-                                w.state.is_maximized = IsZoomed(hwnd).as_bool();
-                                w.w_dip = wp as f32 * 96.0 / dpi;
-                                w.h_dip = hp as f32 * 96.0 / dpi;
-                                if let Some(ref mut r) = w.renderer {
-                                    r.resize(wp, hp, dpi);
-                                }
-                                w.rebuild_layout();
-                                w.paint_now();
-                            }
-                            LRESULT(0)
                         }
                         WM_LBUTTONDBLCLK => {
                             let scale = w.dpi / 96.0;
@@ -13972,7 +13728,7 @@ mod glass_windows {
                             let py = pt.y as f32 / scale;
 
                             if let Some(ref mut dd) = w.state.dropdown {
-                                let max_off = dd.options.len().saturating_sub(dd.max_vis());
+                                let max_off = dd.options.len().saturating_sub(dd.max_vis(w.h_dip));
                                 let step_rows = steps.abs().round().max(1.0) as usize;
                                 if steps < 0.0 {
                                     dd.scroll_idx = (dd.scroll_idx + step_rows).min(max_off);
@@ -13994,13 +13750,13 @@ mod glass_windows {
                                 return LRESULT(0);
                             }
                             if let Some(sr) = w.layout.src_editor_rect && sr.contains(px, py) {
-                                w.state.src_editor.scroll_by_smooth(-steps * 52.0, (sr.h - 24.0).max(40.0));
+                                w.state.src_editor.scroll_by_smooth(-steps * 52.0, GlassTextEditor::viewport(sr).h);
                                 w.ensure_anim_timer(hwnd);
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
                             }
                             if let Some(dr) = w.layout.dst_editor_rect && dr.contains(px, py) {
-                                w.state.dst_editor.scroll_by_smooth(-steps * 52.0, (dr.h - 24.0).max(40.0));
+                                w.state.dst_editor.scroll_by_smooth(-steps * 52.0, GlassTextEditor::viewport(dr).h);
                                 w.ensure_anim_timer(hwnd);
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
@@ -14136,12 +13892,12 @@ mod glass_windows {
                                 let src_vh = w
                                     .layout
                                     .src_editor_rect
-                                    .map(|r| (r.h - 24.0).max(40.0))
+                                    .map(|r| GlassTextEditor::viewport(r).h)
                                     .unwrap_or(200.0);
                                 let dst_vh = w
                                     .layout
                                     .dst_editor_rect
-                                    .map(|r| (r.h - 24.0).max(40.0))
+                                    .map(|r| GlassTextEditor::viewport(r).h)
                                     .unwrap_or(200.0);
                                 let src_more = w.state.src_editor.step_smooth_scroll(dt, src_vh);
                                 let dst_more = w.state.dst_editor.step_smooth_scroll(dt, dst_vh);
@@ -14174,7 +13930,11 @@ mod glass_windows {
                             w.closed = true;
                             LRESULT(0)
                         }
-                        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                        _ => {
+                            // DefWindowProcW dispatches nested move, resize and DPI messages.
+                            drop(w_guard);
+                            DefWindowProcW(hwnd, msg, wparam, lparam)
+                        }
                     }
                 }
             }
@@ -14696,6 +14456,13 @@ mod glass_windows {
         btn_primary: Option<(GRect, UpdateHit, &'static str, GPillVariant)>,
     }
 
+    impl UpdateLayout {
+        fn error_box(&self) -> GRect {
+            let (top, bottom) = if self.body.h < 220.0 { (90.0, 8.0) } else { (114.0, 40.0) };
+            GRect::new(self.body.x + 18.0, self.body.y + top, self.body.w - 36.0, self.body.h - top - bottom)
+        }
+    }
+
     struct UpdateGlassState {
         is_dark: bool,
         backdrop_active: bool,
@@ -14842,47 +14609,53 @@ mod glass_windows {
             let pane = GRect::new(
                 SHELL_PAD,
                 SHELL_PAD,
-                (win_w - SHELL_PAD * 2.0).max(260.0),
-                (win_h - SHELL_PAD * 2.0).max(240.0),
+                (win_w - SHELL_PAD * 2.0).max(1.0),
+                (win_h - SHELL_PAD * 2.0).max(1.0),
             );
             let topbar = GRect::new(pane.x, pane.y, pane.w, 54.0);
             let badge_rect = GRect::new(topbar.x + 16.0, topbar.y + 13.0, 28.0, 28.0);
             let close_btn = GRect::new(topbar.right() - 42.0, topbar.y + 12.0, 30.0, 30.0);
-            let footer = GRect::new(pane.x, pane.bottom() - 56.0, pane.w, 56.0);
+            let compact = pane.h < 360.0;
+            let (gap, footer_h) = if win_h < 280.0 {
+                (3.0, 38.0)
+            } else if compact {
+                (6.0, 46.0)
+            } else {
+                (10.0, 56.0)
+            };
+            let footer = GRect::new(pane.x, pane.bottom() - footer_h, pane.w, footer_h);
             let body = GRect::new(
                 pane.x + 16.0,
-                topbar.bottom() + 12.0,
-                (pane.w - 32.0).max(160.0),
-                (footer.y - topbar.bottom() - 24.0).max(100.0),
+                topbar.bottom() + gap,
+                pane.w - 32.0,
+                (footer.y - topbar.bottom() - gap * 2.0).max(1.0),
             );
 
-            let version_strip = GRect::new(body.x, body.y, body.w, 44.0);
+            let version_strip = GRect::new(body.x, body.y, body.w, if compact { 34.0 } else { 44.0 });
             let has_progress = matches!(
                 self.phase,
                 UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToInstall { .. }
             );
-            let (notes_card, progress_card) = if has_progress {
-                let prog_h = 68.0;
-                let notes_h = (body.h - version_strip.h - prog_h - 20.0).max(76.0);
-                let nc = GRect::new(body.x, version_strip.bottom() + 10.0, body.w, notes_h);
-                let pc = GRect::new(body.x, nc.bottom() + 10.0, body.w, prog_h);
-                (nc, Some(pc))
-            } else {
-                let notes_h = (body.h - version_strip.h - 10.0).max(96.0);
-                let nc = GRect::new(body.x, version_strip.bottom() + 10.0, body.w, notes_h);
-                (nc, None)
-            };
+            let progress_card = has_progress.then(|| {
+                let h = if compact { 58.0 } else { 68.0 };
+                GRect::new(body.x, body.bottom() - h, body.w, h)
+            });
+            let notes_bottom = progress_card.map_or(body.bottom(), |pc| pc.y - gap);
+            let notes_top = version_strip.bottom() + gap;
+            let notes_card = GRect::new(body.x, notes_top, body.w, (notes_bottom - notes_top).max(1.0));
+            let header = if notes_card.h < 82.0 { 6.0 } else { 34.0 };
             let notes_viewport = GRect::new(
                 notes_card.x + 14.0,
-                notes_card.y + 34.0,
-                (notes_card.w - 30.0).max(80.0),
-                (notes_card.h - 42.0).max(40.0),
+                notes_card.y + header,
+                notes_card.w - 30.0,
+                (notes_card.h - header - 6.0).max(1.0),
             );
 
             let btn_h = 32.0;
             let btn_y = footer.y + (footer.h - btn_h) * 0.5;
             let right_edge = footer.right() - 16.0;
             let left_edge = footer.x + 16.0;
+            let row = GRect::new(left_edge, btn_y, right_edge - left_edge, btn_h);
 
             let (btn_left, btn_secondary, btn_primary) = match &self.phase {
                 UpdatePhase::Checking => (
@@ -14906,11 +14679,8 @@ mod glass_windows {
                     )),
                 ),
                 UpdatePhase::Available { .. } => {
-                    let pri_w = 136.0;
-                    let sec_w = 88.0;
-                    let pri = GRect::new(right_edge - pri_w, btn_y, pri_w, btn_h);
-                    let sec = GRect::new(pri.x - 10.0 - sec_w, btn_y, sec_w, btn_h);
-                    let left = GRect::new(left_edge, btn_y, 96.0, btn_h);
+                    let [mut left, sec, pri] = glass_row(row, [96.0, 88.0, 136.0], 8.0, true);
+                    left.x = left_edge;
                     (
                         Some((left, UpdateHit::SkipVersion, "跳过此版本", GPillVariant::Ghost)),
                         Some((sec, UpdateHit::LaterOrCancel, "稍后提醒", GPillVariant::Secondary)),
@@ -14949,11 +14719,8 @@ mod glass_windows {
                     )
                 }
                 UpdatePhase::Error { .. } => {
-                    let pri_w = 88.0;
-                    let sec_w = 72.0;
-                    let pri = GRect::new(right_edge - pri_w, btn_y, pri_w, btn_h);
-                    let sec = GRect::new(pri.x - 10.0 - sec_w, btn_y, sec_w, btn_h);
-                    let left = GRect::new(left_edge, btn_y, 142.0, btn_h);
+                    let [mut left, sec, pri] = glass_row(row, [142.0, 72.0, 88.0], 8.0, true);
+                    left.x = left_edge;
                     (
                         Some((
                             left,
@@ -15085,7 +14852,7 @@ mod glass_windows {
             let cur_lbl = format_v_tag(current_version);
             let new_lbl = format_v_tag(&release.version);
             let cur_w = (cur_lbl.len() as f32 * 7.2 + 18.0).clamp(52.0, 96.0);
-            let new_w = (new_lbl.len() as f32 * 7.4 + 22.0).clamp(58.0, 128.0);
+            let new_w = (new_lbl.len() as f32 * 7.4 + 22.0).clamp(58.0, 128.0).min(strip.w - cur_w - 51.0);
             let chip_h = 24.0;
             let chip_y = strip.y + (strip.h - chip_h) * 0.5;
 
@@ -15216,22 +14983,24 @@ mod glass_windows {
                 scale,
             );
 
-            // Card sub-header: Release title
-            let title_str = if release.title.trim().is_empty() {
-                "更新日志"
-            } else {
-                release.title.trim()
-            };
-            let hdr_r = GRect::new(card.x + 14.0, card.y + 4.0, card.w - 28.0, 24.0);
-            cache.draw_text(rt, title_str, &fonts.small_med, hdr_r, theme.text_ink);
-            let div_y = g_snap(card.y + 30.0, scale);
-            rt.DrawLine(
-                g_pt!(card.x + 12.0, div_y),
-                g_pt!(card.right() - 12.0, div_y),
-                cache.brush(theme.card_border),
-                0.9,
-                None,
-            );
+            if viewport.y >= card.y + 34.0 {
+                // Card sub-header: Release title
+                let title_str = if release.title.trim().is_empty() {
+                    "更新日志"
+                } else {
+                    release.title.trim()
+                };
+                let hdr_r = GRect::new(card.x + 14.0, card.y + 4.0, card.w - 28.0, 24.0);
+                cache.draw_text(rt, title_str, &fonts.small_med, hdr_r, theme.text_ink);
+                let div_y = g_snap(card.y + 30.0, scale);
+                rt.DrawLine(
+                    g_pt!(card.x + 12.0, div_y),
+                    g_pt!(card.right() - 12.0, div_y),
+                    cache.brush(theme.card_border),
+                    0.9,
+                    None,
+                );
+            }
 
             // Scrollable DirectWrite release changelog
             let formatted = format_changelog_for_display(&release.notes);
@@ -15264,10 +15033,10 @@ mod glass_windows {
                     card.right() - 9.0,
                     viewport.y + 2.0,
                     5.0,
-                    (viewport.h - 4.0).max(20.0),
+                    (viewport.h - 4.0).max(1.0),
                 );
                 let ratio = (viewport.h / notes_cache.content_h).clamp(0.14, 1.0);
-                let thumb_h = (track.h * ratio).max(22.0);
+                let thumb_h = (track.h * ratio).max(22.0).min(track.h);
                 let max_s = (notes_cache.content_h - viewport.h).max(1.0);
                 let frac = (notes_cache.scroll_y / max_s).clamp(0.0, 1.0);
                 let thumb = GRect::new(
@@ -15381,7 +15150,7 @@ mod glass_windows {
                         cache,
                         fonts,
                         &theme,
-                        layout.body,
+                        GRect { h: layout.body.h - 28.0, ..layout.body },
                         state.shimmer_phase,
                         "正在检查 GitHub Releases...",
                     );
@@ -15411,7 +15180,7 @@ mod glass_windows {
                         None,
                     );
                     let mcx = layout.body.x + layout.body.w * 0.5;
-                    let mcy = layout.body.y + 84.0;
+                    let mcy = layout.body.y + (layout.body.h - 138.0).clamp(34.0, 84.0);
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: g_pt!(mcx, mcy),
@@ -15468,13 +15237,15 @@ mod glass_windows {
                     );
                     cache.draw_text(rt, &v_lbl, &fonts.badge_center, pill_r, theme.status_ok);
 
-                    cache.draw_text(
-                        rt,
-                        "您正在运行 SwiftPin 最新稳定版本，无需更新。",
-                        &fonts.small_center,
-                        GRect::new(layout.body.x + 24.0, mcy + 110.0, layout.body.w - 48.0, 22.0),
-                        theme.text_muted,
-                    );
+                    if mcy + 132.0 <= layout.body.bottom() {
+                        cache.draw_text(
+                            rt,
+                            "您正在运行 SwiftPin 最新稳定版本，无需更新。",
+                            &fonts.small_center,
+                            GRect::new(layout.body.x + 24.0, mcy + 110.0, layout.body.w - 48.0, 22.0),
+                            theme.text_muted,
+                        );
+                    }
                 }
                 UpdatePhase::Available { release } => {
                     draw_update_version_strip(
@@ -15681,7 +15452,8 @@ mod glass_windows {
                         None,
                     );
                     let mcx = layout.body.x + layout.body.w * 0.5;
-                    let mcy = layout.body.y + 52.0;
+                    let err_box = layout.error_box();
+                    let mcy = err_box.y - 62.0;
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: g_pt!(mcx, mcy),
@@ -15724,13 +15496,7 @@ mod glass_windows {
                         rose,
                     );
 
-                    // Wrapped error message box
-                    let err_box = GRect::new(
-                        layout.body.x + 18.0,
-                        mcy + 62.0,
-                        layout.body.w - 36.0,
-                        (layout.body.h - 166.0).max(56.0),
-                    );
+                    // Keep long errors readable with the same wheel scrolling as notes.
                     rt.FillRoundedRectangle(&err_box.to_rounded(9.0), cache.brush(theme.card_bg));
                     rt.DrawRoundedRectangle(
                         &err_box.inset(0.5, 0.5).to_rounded(8.5),
@@ -15739,17 +15505,19 @@ mod glass_windows {
                         None,
                     );
                     let err_inner = err_box.inset(12.0, 10.0);
-                    if let Some(tl) = state.error_cache.ensure_layout(
+                    let has_layout = state.error_cache.ensure_layout(
                         dwrite,
                         &fonts.ui_family,
                         &message,
                         err_inner.w,
                         12.0,
                         18.5,
-                    ) {
+                    ).is_some();
+                    state.error_cache.clamp_scroll(err_inner.h);
+                    if has_layout && let Some(ref tl) = state.error_cache.layout {
                         rt.PushAxisAlignedClip(&err_inner.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
                         rt.DrawTextLayout(
-                            g_pt!(err_inner.x, err_inner.y),
+                            g_pt!(err_inner.x, err_inner.y - state.error_cache.scroll_y),
                             tl,
                             cache.brush(theme.text_ink),
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -15757,18 +15525,20 @@ mod glass_windows {
                         rt.PopAxisAlignedClip();
                     }
 
-                    cache.draw_text(
-                        rt,
-                        "可点击「重试」，或点击「前往 GitHub 下载」手动获取最新版本。",
-                        &fonts.subtitle,
-                        GRect::new(
-                            layout.body.x + 18.0,
-                            layout.body.bottom() - 32.0,
-                            layout.body.w - 36.0,
-                            20.0,
-                        ),
-                        theme.text_muted,
-                    );
+                    if err_box.bottom() <= layout.body.bottom() - 32.0 {
+                        cache.draw_text(
+                            rt,
+                            "可点击「重试」，或点击「前往 GitHub 下载」手动获取最新版本。",
+                            &fonts.subtitle,
+                            GRect::new(
+                                layout.body.x + 18.0,
+                                layout.body.bottom() - 32.0,
+                                layout.body.w - 36.0,
+                                20.0,
+                            ),
+                            theme.text_muted,
+                        );
+                    }
                 }
             }
 
@@ -15792,7 +15562,7 @@ mod glass_windows {
                 let status_r = GRect::new(
                     layout.footer.x + 16.0,
                     layout.footer.y,
-                    (right_limit - (layout.footer.x + 16.0)).max(60.0),
+                    (right_limit - (layout.footer.x + 16.0)).max(0.0),
                     layout.footer.h,
                 );
                 let (foot_txt, foot_col) = match &state.phase {
@@ -16251,6 +16021,11 @@ mod glass_windows {
     ) -> LRESULT {
         unsafe {
             if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+                if IsZoomed(hwnd).as_bool() {
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    let monitor = MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST);
+                    params.rgrc[0] = glass_work_area(monitor);
+                }
                 return LRESULT(0);
             }
             if msg == WM_ERASEBKGND {
@@ -16268,16 +16043,13 @@ mod glass_windows {
                 }
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
+            super::dialog::refit_on_work_area_change(hwnd, msg, wparam);
             let cell = &*ptr;
 
             match msg {
                 WM_GETMINMAXINFO => {
-                    if let Ok(w) = cell.try_borrow() {
-                        let scale = w.dpi / 96.0;
-                        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-                        mmi.ptMinTrackSize.x = (460.0 * scale).round() as i32;
-                        mmi.ptMinTrackSize.y = (380.0 * scale).round() as i32;
-                    }
+                    let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                    mmi.ptMinTrackSize = glass_min_track(hwnd, 360.0, 300.0);
                     LRESULT(0)
                 }
                 WM_NCHITTEST => {
@@ -16339,48 +16111,25 @@ mod glass_windows {
                     }
                     LRESULT(0)
                 }
-                WM_SIZE => {
-                    let cw = (lparam.0 & 0xFFFF) as u32;
-                    let ch = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                    if cw > 0
-                        && ch > 0
-                        && let Ok(mut w) = cell.try_borrow_mut()
-                    {
-                        let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
-                        w.dpi = dpi;
-                        w.w_dip = cw as f32 * 96.0 / dpi;
-                        w.h_dip = ch as f32 * 96.0 / dpi;
-                        if let Some(ref mut r) = w.renderer {
-                            r.resize(cw, ch, dpi);
-                        }
-                        w.rebuild_layout();
-                        w.invalidate(hwnd);
+                WM_SIZE | WM_DPICHANGED => {
+                    if msg == WM_SIZE && lparam.0 == 0 {
+                        return LRESULT(0);
                     }
-                    LRESULT(0)
-                }
-                WM_DPICHANGED => {
-                    let new_dpi = ((wparam.0 & 0xFFFF) as u32 as f32).max(96.0);
-                    if lparam.0 != 0 {
-                        let rc = &*(lparam.0 as *const RECT);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            rc.left,
-                            rc.top,
-                            rc.right - rc.left,
-                            rc.bottom - rc.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
+                    if msg == WM_DPICHANGED && lparam.0 != 0 {
+                        apply_glass_dpi_rect(hwnd, &*(lparam.0 as *const RECT));
                     }
+                    // A DPI change need not change the client pixel size or send WM_SIZE.
+                    let (dpi, cw, ch, wd, hd) = query_hwnd_metrics(hwnd);
                     if let Ok(mut w) = cell.try_borrow_mut() {
-                        let (_, cw, ch, wd, hd) = query_hwnd_metrics(hwnd);
-                        w.dpi = new_dpi;
-                        w.w_dip = wd;
-                        w.h_dip = hd;
-                        if let Some(ref mut r) = w.renderer {
-                            r.resize(cw, ch, new_dpi);
+                        if (w.dpi, w.w_dip, w.h_dip) != (dpi, wd, hd) {
+                            w.dpi = dpi;
+                            w.w_dip = wd;
+                            w.h_dip = hd;
+                            if let Some(ref mut r) = w.renderer {
+                                r.resize(cw, ch, dpi);
+                            }
+                            w.rebuild_layout();
                         }
-                        w.rebuild_layout();
                         w.invalidate(hwnd);
                     }
                     LRESULT(0)
@@ -16455,8 +16204,14 @@ mod glass_windows {
                 WM_MOUSEWHEEL => {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                     if let Ok(mut w) = cell.try_borrow_mut() {
-                        let vh = w.layout.notes_viewport.h;
-                        if w.state.notes_cache.scroll_by(-delta * 42.0, vh) {
+                        let scrolled = if matches!(w.state.phase, UpdatePhase::Error { .. }) {
+                            let vh = w.layout.error_box().inset(12.0, 10.0).h;
+                            w.state.error_cache.scroll_by(-delta * 42.0, vh)
+                        } else {
+                            let vh = w.layout.notes_viewport.h;
+                            w.state.notes_cache.scroll_by(-delta * 42.0, vh)
+                        };
+                        if scrolled {
                             w.invalidate(hwnd);
                         }
                     }
@@ -16691,6 +16446,135 @@ mod glass_windows {
             },
         )?;
         write_rgba_png(out_path, pw, ph, &rgba)
+    }
+
+    #[cfg(test)]
+    mod layout_tests {
+        use super::*;
+
+        fn check_row(area: GRect, buttons: &[GRect]) {
+            let mut left = area.x;
+            for r in buttons {
+                assert!(r.w >= 18.0 && r.h >= 22.0, "small target {r:?}");
+                assert!(r.x >= left - 0.01 && r.right() <= area.right() + 0.01
+                    && r.y >= area.y && r.bottom() <= area.bottom(),
+                    "{r:?} outside {area:?} or overlaps previous button at {left}");
+                left = r.right();
+            }
+        }
+
+        #[test]
+        fn monitor_origin_and_suggested_dpi_bounds() {
+            let work = RECT { left: -1920, top: -240, right: -48, bottom: 800 };
+            let centered = fit_glass_rect(work, 800, 600, None);
+            assert_eq!((centered.left, centered.top), (-1384, -20));
+            assert_eq!(fit_glass_rect(work, 2400, 1500, None), work);
+            let moved = fit_glass_rect(work, 960, 640, Some(POINT { x: -500, y: -320 }));
+            assert_eq!((moved.right, moved.top), (work.right, work.top));
+            assert_eq!((moved.right - moved.left, moved.bottom - moved.top), (960, 640));
+        }
+
+        // Logical sizes include a portrait monitor, the minimum track size, and 200% / 150%.
+        const SIZES: [(f32, f32); 8] = [
+            (320.0, 600.0), (400.0, 260.0), (512.0, 260.0),
+            (360.0, 640.0), (480.0, 320.0), (640.0, 336.0),
+            (1366.0 / 1.5, 728.0 / 1.5), (1200.0, 760.0),
+        ];
+
+        #[test]
+        fn ocr_preview_qr_and_selection_stay_reachable() {
+            let frame = RgbaFrame::from_vec(1, 1, 4, vec![0; 4]).unwrap();
+            let mut state = OcrGlassState::new(frame, None, None, &AppConfig::default(), Some(true));
+            state.ctrl.show_original_image = true;
+            state.qr_results.push(BarcodeResult {
+                format: BarcodeFormat::QrCode,
+                payload: "https://example.invalid/".into(),
+                is_url: true,
+                bounds: RectF::new(0.0, 0.0, 1.0, 1.0),
+            });
+            state.editor = GlassTextEditor::new("选区".into(), false);
+            state.editor.select_all();
+            for (w, h) in SIZES {
+                for ratio in [0.28, 0.65] {
+                    state.splitter_ratio = ratio;
+                    let l = state.compute_layout(w, h);
+                    check_row(l.topbar, &[l.lang_btn, l.toggle_img_btn, l.font_dec_btn, l.font_inc_btn]);
+                    assert!(l.font_inc_btn.right() <= l.topmost_btn.x || l.font_inc_btn.y >= l.topmost_btn.bottom());
+                    check_row(l.qr_banner.unwrap(), &[l.qr_open_btn.unwrap(), l.qr_copy_btn.unwrap(), l.qr_dismiss_btn.unwrap()]);
+                    check_row(l.zoom_hud.unwrap(), &[l.zoom_out_btn.unwrap(), l.zoom_reset_btn.unwrap(), l.zoom_in_btn.unwrap()]);
+                    check_row(l.right_pane, &[l.layout_seg, l.spaces_chip, l.punct_chip, l.vert_chip]);
+                    check_row(l.right_pane, &[l.translate_btn, l.tts_btn, l.wav_btn]);
+                    check_row(l.footer_rect, &[l.copy_closes_chip, l.copy_sel_btn.unwrap(), l.copy_all_btn, l.copy_close_btn]);
+                    assert!(GlassTextEditor::viewport(l.editor_rect).h >= 22.0 * 1.56);
+                    assert!(l.editor_rect.bottom() <= l.footer_rect.y);
+                    for (r, hit) in [(l.copy_img_btn.unwrap(), OcrHit::CopyImage),
+                        (l.copy_sel_btn.unwrap(), OcrHit::CopySelBtn), (l.wav_btn, OcrHit::ExportWavBtn)] {
+                        assert_eq!(state.hit_test(&l, r.x + r.w / 2.0, r.y + r.h / 2.0), Some(hit));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn translation_modes_keep_actions_and_retry_inside_cards() {
+            let frame = RgbaFrame::from_vec(1, 1, 4, vec![0; 4]).unwrap();
+            let mut state = TrGlassState::new(frame, None, None, None, None,
+                ProxyConfig::default(), &AppConfig::default(), Some(false));
+            state.error_msg = Some("重试".into());
+            for (w, h) in SIZES {
+                for mode in [TrDisplayMode::CardText, TrDisplayMode::InPlaceImage, TrDisplayMode::DualSplit] {
+                    state.display_mode = mode;
+                    let l = state.compute_layout(w, h);
+                    check_row(l.topbar, &[l.mode_seg, l.topmost_btn, l.cap_min, l.cap_max, l.cap_close]);
+                    assert!((l.mode_seg.w - 4.0) / 3.0 >= 25.0);
+                    check_row(l.lang_bar, &[l.src_lang_pill, l.swap_btn, l.target_lang_btn, l.fallback_lang_btn]);
+                    check_row(l.lang_bar, &[l.peek_btn, l.retranslate_btn]);
+                    assert!(l.peek_btn.x >= l.fallback_lang_btn.right() || l.peek_btn.y >= l.fallback_lang_btn.bottom());
+                    check_row(l.bottom_bar, &[l.pin_btn, l.copy_img_btn, l.save_img_btn, l.footer_tts_btn, l.footer_copy_btn]);
+                    if mode == TrDisplayMode::CardText {
+                        check_row(l.src_card.unwrap(), &[l.src_merge_btn.unwrap(), l.src_split_btn.unwrap(),
+                            l.src_tts_btn.unwrap(), l.src_copy_btn.unwrap()]);
+                        let r = l.dst_retry_btn.unwrap();
+                        let editor = l.dst_editor_rect.unwrap();
+                        check_row(editor, &[r]);
+                        assert!(r.y >= editor.y + 26.0, "retry overlaps error text");
+                        assert_eq!(state.hit_test(&l, r.x + 10.0, r.y + 10.0), Some(TrHit::DstRetry));
+                    } else {
+                        assert!(l.zoom_in_btn.unwrap().right() < l.pin_btn.x);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn update_notes_progress_and_footer_do_not_collide() {
+            let release = ReleaseInfo {
+                version: "0.3.2".into(), tag_name: "v0.3.2".into(), title: String::new(),
+                notes: String::new(), html_url: String::new(), asset_name: String::new(),
+                download_url: String::new(), expected_sha256: None, asset_size_bytes: 42,
+                is_prerelease: false,
+            };
+            let launch = UpdateDialogLaunch { staging_dir: Some(PathBuf::new()), ..Default::default() };
+            let mut state = UpdateGlassState::new(&AppConfig::default(), launch, Some(false));
+            for phase in [
+                UpdatePhase::Available { release: release.clone() },
+                UpdatePhase::Downloading { release, downloaded: 1, total: 42, verifying: false },
+                UpdatePhase::Error { message: "error".into(), previous_release: None },
+            ] {
+                state.phase = phase;
+                for (w, h) in [(400.0, 260.0), (360.0, 300.0), (480.0, 320.0), (UPDATE_DEFAULT_W, UPDATE_DEFAULT_H)] {
+                    let l = state.compute_layout(w, h);
+                    assert!(l.notes_viewport.h >= 22.0 && l.notes_viewport.bottom() <= l.notes_card.bottom());
+                    assert!(l.error_box().h >= 20.0 + 18.5 && l.error_box().bottom() <= l.body.bottom());
+                    if let Some(p) = l.progress_card {
+                        assert!(l.notes_card.bottom() < p.y && p.bottom() < l.footer.y);
+                    }
+                    let buttons = [l.btn_left, l.btn_secondary, l.btn_primary];
+                    let row: Vec<_> = buttons.into_iter().flatten().map(|b| b.0).collect();
+                    check_row(l.footer, &row);
+                }
+            }
+        }
     }
 
     #[cfg(test)]

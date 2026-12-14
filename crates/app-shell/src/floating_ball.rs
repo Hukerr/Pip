@@ -12,44 +12,46 @@ use core_types::config::{FloatingBarMode, SystemSettings};
 use core_types::{AppCommand, PhysicalPoint, PhysicalRect, RecordingMode, ShotAction};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    GetMonitorInfoW, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
-    AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL,
-    FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    OUT_DEFAULT_PRECIS, TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+    BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
+    CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_BOLD, FW_NORMAL,
+    FW_SEMIBOLD, GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, TOOLTIPS_CLASSW,
-    TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX,
-    TTTOOLINFOW, WM_MOUSELEAVE,
+    ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TOOLTIPS_CLASSW, TTF_IDISHWND,
+    TTF_SUBCLASS, TTM_ADDTOOLW, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    WM_MOUSELEAVE,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, KillTimer, PostMessageW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HWND_TOPMOST,
-    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WINDOW_STYLE,
+    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
+    HWND_TOPMOST, KillTimer, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, ULW_ALPHA, UpdateLayeredWindow, WINDOW_STYLE,
     WM_APP, WM_CAPTURECHANGED, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+use windows::core::{PCWSTR, PWSTR, w};
 
 pub const WM_FLOATING_BALL_ACTION: u32 = WM_APP + 22;
 const IDLE_FADE_TIMER_ID: usize = 701;
 const HOVER_EXPAND_TIMER_ID: usize = 702;
 const HOVER_COLLAPSE_TIMER_ID: usize = 703;
-const EDGE_SNAP_MARGIN_PX: i32 = 28;
+const EDGE_SNAP_MARGIN: i32 = 28;
+const WM_REFLOW_BALL: u32 = WM_APP + 23;
 
 const BALL_DIAMETER: i32 = 46;
 const TOOLBAR_PAD_X: i32 = 8;
@@ -160,8 +162,14 @@ pub fn snap_to_monitor_edge(
     work_area: PhysicalRect,
     snap_margin: i32,
 ) -> PhysicalPoint {
-    let mut x = pos.x.clamp(work_area.left(), work_area.right() - width);
-    let y = pos.y.clamp(work_area.top(), work_area.bottom() - height);
+    let mut x = pos.x.clamp(
+        work_area.left(),
+        (work_area.right() - width).max(work_area.left()),
+    );
+    let y = pos.y.clamp(
+        work_area.top(),
+        (work_area.bottom() - height).max(work_area.top()),
+    );
     if (x - work_area.left()).abs() <= snap_margin {
         x = work_area.left() - width / 4; // subtle tuck-in on left edge
     } else if ((work_area.right() - width) - x).abs() <= snap_margin {
@@ -297,10 +305,8 @@ impl Drop for CachedBallDib {
 struct BallInner {
     shell_hwnd: HWND,
     tooltip_hwnd: Option<HWND>,
-    ball_font: HFONT,
-    toolbar_font: HFONT,
-    toolbar_bold_font: HFONT,
-    tooltip_font: HFONT,
+    layout: BallLayout,
+    fonts: BallFonts,
     cached_dib: Option<CachedBallDib>,
     mode: FloatingBarMode,
     hover_expanded: bool,
@@ -350,7 +356,47 @@ fn ensure_ball_class() -> Result<(), String> {
         .clone()
 }
 
-unsafe fn create_yahei_font(height: i32, weight: i32, cleartype: bool) -> HFONT {
+struct BallFonts {
+    family: String,
+    ball: HFONT,
+    toolbar: HFONT,
+    bold: HFONT,
+    tooltip: HFONT,
+}
+
+impl BallFonts {
+    fn new(layout: BallLayout, family: &str) -> Self {
+        let face = to_wide(if family.trim().is_empty() {
+            "Microsoft YaHei UI"
+        } else {
+            family.trim()
+        });
+        let font = |height, weight, clear| unsafe {
+            create_ball_font(PCWSTR(face.as_ptr()), layout.px(height), weight, clear)
+        };
+        Self {
+            family: family.to_owned(),
+            ball: font(14, FW_BOLD.0 as i32, false),
+            toolbar: font(13, FW_NORMAL.0 as i32, false),
+            bold: font(13, FW_SEMIBOLD.0 as i32, false),
+            tooltip: font(14, FW_NORMAL.0 as i32, true),
+        }
+    }
+}
+
+impl Drop for BallFonts {
+    fn drop(&mut self) {
+        for f in [self.ball, self.toolbar, self.bold, self.tooltip] {
+            if !f.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(f.into());
+                }
+            }
+        }
+    }
+}
+
+unsafe fn create_ball_font(face: PCWSTR, height: i32, weight: i32, cleartype: bool) -> HFONT {
     let quality = if cleartype {
         CLEARTYPE_QUALITY
     } else {
@@ -371,7 +417,7 @@ unsafe fn create_yahei_font(height: i32, weight: i32, cleartype: bool) -> HFONT 
             CLIP_DEFAULT_PRECIS,
             quality,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Microsoft YaHei UI"),
+            face,
         )
     }
 }
@@ -397,7 +443,12 @@ unsafe fn create_tooltip_window(parent: HWND, font: HFONT, initial_tip: &str) ->
     };
     if !font.is_invalid() {
         unsafe {
-            let _ = SendMessageW(tt, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
+            let _ = SendMessageW(
+                tt,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(0)),
+            );
         }
     }
     let mut wide = to_wide(initial_tip);
@@ -468,7 +519,10 @@ impl FloatingBallWindow {
         initial_pos: PhysicalPoint,
     ) -> Result<Self, String> {
         ensure_ball_class()?;
-        let (w, h) = dimensions_for_mode(mode);
+        let layout = BallLayout::at(initial_pos);
+        let expanded = mode == FloatingBarMode::ExpandedToolbar;
+        let (w, h) = layout.size(expanded);
+        let initial_pos = layout.constrain(initial_pos, expanded);
         let hwnd = unsafe {
             let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
             CreateWindowExW(
@@ -488,24 +542,15 @@ impl FloatingBallWindow {
             .map_err(|e| format!("创建悬浮球窗口失败（CreateWindowExW）: {e}"))?
         };
 
-        let (ball_font, toolbar_font, toolbar_bold_font, tooltip_font) = unsafe {
-            (
-                create_yahei_font(14, FW_BOLD.0 as i32, false),
-                create_yahei_font(13, FW_NORMAL.0 as i32, false),
-                create_yahei_font(13, FW_SEMIBOLD.0 as i32, false),
-                create_yahei_font(13, FW_NORMAL.0 as i32, true),
-            )
-        };
+        let fonts = BallFonts::new(layout, "");
         let initial_tip = tooltip_for_state(mode, None);
-        let tooltip_hwnd = unsafe { create_tooltip_window(hwnd, tooltip_font, initial_tip) };
+        let tooltip_hwnd = unsafe { create_tooltip_window(hwnd, fonts.tooltip, initial_tip) };
 
         let boxed = Box::new(BallInner {
             shell_hwnd,
             tooltip_hwnd,
-            ball_font,
-            toolbar_font,
-            toolbar_bold_font,
-            tooltip_font,
+            layout,
+            fonts,
             cached_dib: None,
             mode,
             hover_expanded: false,
@@ -564,7 +609,7 @@ impl FloatingBallWindow {
             let _ = KillTimer(Some(self.hwnd), HOVER_COLLAPSE_TIMER_ID);
             inner.mode = mode;
             inner.hover_expanded = false;
-            inner.pos = inner.collapsed_pos;
+            fit_ball(inner);
             inner.hover_slot = None;
             inner.idle_opacity = ((idle_opacity_percent.clamp(20, 100) as u32 * 255) / 100) as u8;
             let (w, h) = dimensions_for_inner(inner);
@@ -581,6 +626,26 @@ impl FloatingBallWindow {
         }
         self.redraw();
         self.set_visible(mode != FloatingBarMode::Disabled);
+    }
+
+    pub fn set_ui_font(&mut self, family: &str) {
+        unsafe {
+            let inner = &mut *self.inner_ptr;
+            if inner.fonts.family == family {
+                return;
+            }
+            let fonts = BallFonts::new(inner.layout, family);
+            if let Some(tt) = inner.tooltip_hwnd {
+                SendMessageW(
+                    tt,
+                    WM_SETFONT,
+                    Some(WPARAM(fonts.tooltip.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+            inner.fonts = fonts;
+        }
+        self.redraw();
     }
 
     pub fn current_pos(&self) -> PhysicalPoint {
@@ -614,18 +679,6 @@ impl Drop for FloatingBallWindow {
                 if let Some(tt) = inner.tooltip_hwnd {
                     let _ = DestroyWindow(tt);
                 }
-                if !inner.ball_font.is_invalid() {
-                    let _ = DeleteObject(inner.ball_font.into());
-                }
-                if !inner.toolbar_font.is_invalid() {
-                    let _ = DeleteObject(inner.toolbar_font.into());
-                }
-                if !inner.toolbar_bold_font.is_invalid() {
-                    let _ = DeleteObject(inner.toolbar_bold_font.into());
-                }
-                if !inner.tooltip_font.is_invalid() {
-                    let _ = DeleteObject(inner.tooltip_font.into());
-                }
             }
             let _ = DestroyWindow(self.hwnd);
         }
@@ -637,38 +690,139 @@ fn is_effectively_expanded(inner: &BallInner) -> bool {
         || (inner.mode == FloatingBarMode::FloatingBall && inner.hover_expanded)
 }
 
-fn dimensions_for_mode(mode: FloatingBarMode) -> (i32, i32) {
-    match mode {
-        FloatingBarMode::ExpandedToolbar => (TOOLBAR_WIDTH, TOOLBAR_HEIGHT),
-        _ => (BALL_DIAMETER, BALL_DIAMETER),
+#[derive(Clone, Copy)]
+struct BallLayout {
+    dpi: i32,
+    work: PhysicalRect,
+    columns: i32,
+    pad: i32,
+    slot: i32,
+    row: i32,
+}
+
+impl BallLayout {
+    fn new(work: PhysicalRect, dpi: i32) -> Self {
+        let dpi = dpi.clamp(96, 768);
+        let px = |v| (v * dpi + 48) / 96;
+        let pad = px(TOOLBAR_PAD_X);
+        let slot = px(TOOLBAR_SLOT_WIDTH);
+        let columns = [8, 4, 2, 1]
+            .into_iter()
+            .find(|&n| n * slot + pad * 2 <= work.width as i32)
+            .unwrap_or(1);
+        Self {
+            dpi,
+            work,
+            columns,
+            pad,
+            slot,
+            row: px(TOOLBAR_HEIGHT),
+        }
+    }
+
+    fn at(pt: PhysicalPoint) -> Self {
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: pt.x, y: pt.y }, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let r = mi.rcWork;
+                PhysicalRect::from_ltrb(r.left, r.top, r.right, r.bottom)
+            } else {
+                PhysicalRect::new(0, 0, 1920, 1040)
+            };
+            let (mut dpi, mut y) = (96, 96);
+            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
+            Self::new(work, dpi as i32)
+        }
+    }
+
+    fn px(self, v: i32) -> i32 {
+        (v * self.dpi + 48) / 96
+    }
+
+    fn size(self, expanded: bool) -> (i32, i32) {
+        if expanded {
+            (
+                2 * self.pad + self.columns * self.slot,
+                self.row * TOOLBAR_SLOT_COUNT as i32 / self.columns,
+            )
+        } else {
+            let d = self.px(BALL_DIAMETER);
+            (d, d)
+        }
+    }
+
+    fn slot_rect(self, i: usize) -> RECT {
+        let left = self.pad + i as i32 % self.columns * self.slot;
+        let top = i as i32 / self.columns * self.row;
+        RECT {
+            left,
+            top,
+            right: left + self.slot,
+            bottom: top + self.row,
+        }
+    }
+
+    fn hit(self, x: i32, y: i32) -> Option<usize> {
+        let dx = x - self.pad;
+        if dx < 0 || dx >= self.slot * self.columns || y < 0 || y >= self.size(true).1 {
+            return None;
+        }
+        Some((dx / self.slot + y / self.row * self.columns) as usize)
+    }
+
+    fn constrain(self, p: PhysicalPoint, expanded: bool) -> PhysicalPoint {
+        let (w, h) = self.size(expanded);
+        // The collapsed ball may tuck into the edge. A toolbar must expose every command.
+        let tuck = if expanded { 0 } else { w / 4 };
+        let min_x = self.work.left() - tuck;
+        PhysicalPoint::new(
+            p.x.clamp(min_x, (self.work.right() - w + tuck).max(min_x)),
+            p.y.clamp(
+                self.work.top(),
+                (self.work.bottom() - h).max(self.work.top()),
+            ),
+        )
     }
 }
 
 fn dimensions_for_inner(inner: &BallInner) -> (i32, i32) {
-    if is_effectively_expanded(inner) {
-        (TOOLBAR_WIDTH, TOOLBAR_HEIGHT)
-    } else {
-        (BALL_DIAMETER, BALL_DIAMETER)
-    }
+    inner.layout.size(is_effectively_expanded(inner))
 }
 
-fn monitor_work_area_for_point(pt: PhysicalPoint) -> PhysicalRect {
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x: pt.x, y: pt.y }, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return PhysicalRect::from_ltrb(
-                mi.rcWork.left,
-                mi.rcWork.top,
-                mi.rcWork.right,
-                mi.rcWork.bottom,
-            );
+fn update_ball_layout(inner: &mut BallInner, layout: BallLayout) {
+    if inner.layout.dpi != layout.dpi {
+        let fonts = BallFonts::new(layout, &inner.fonts.family);
+        if let Some(tt) = inner.tooltip_hwnd {
+            unsafe {
+                SendMessageW(
+                    tt,
+                    WM_SETFONT,
+                    Some(WPARAM(fonts.tooltip.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
         }
+        inner.fonts = fonts;
     }
-    PhysicalRect::new(0, 0, 1920, 1040)
+    inner.layout = layout;
+    inner.hover_slot = None;
+}
+
+fn fit_ball(inner: &mut BallInner) {
+    let layout = inner.layout;
+    inner.collapsed_pos = layout.constrain(
+        inner.collapsed_pos,
+        inner.mode == FloatingBarMode::ExpandedToolbar,
+    );
+    let mut point = inner.collapsed_pos;
+    if inner.hover_expanded {
+        point.y += (layout.size(false).1 - layout.size(true).1) / 2;
+    }
+    inner.pos = layout.constrain(point, is_effectively_expanded(inner));
 }
 
 unsafe fn set_hover_expanded(hwnd: HWND, inner: &mut BallInner, expanded: bool) {
@@ -677,18 +831,9 @@ unsafe fn set_hover_expanded(hwnd: HWND, inner: &mut BallInner, expanded: bool) 
     }
     inner.hover_expanded = expanded;
     inner.hover_slot = None;
-    let work = monitor_work_area_for_point(inner.collapsed_pos);
-    let (w, h, target_pos) = if expanded {
-        let max_x = (work.right() - TOOLBAR_WIDTH).max(work.left());
-        let max_y = (work.bottom() - TOOLBAR_HEIGHT).max(work.top());
-        let x = inner.collapsed_pos.x.clamp(work.left(), max_x);
-        let y = (inner.collapsed_pos.y + (BALL_DIAMETER - TOOLBAR_HEIGHT) / 2)
-            .clamp(work.top(), max_y);
-        (TOOLBAR_WIDTH, TOOLBAR_HEIGHT, PhysicalPoint::new(x, y))
-    } else {
-        (BALL_DIAMETER, BALL_DIAMETER, inner.collapsed_pos)
-    };
-    inner.pos = target_pos;
+    fit_ball(inner);
+    let target_pos = inner.pos;
+    let (w, h) = dimensions_for_inner(inner);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -783,6 +928,11 @@ unsafe fn render_floating_ball_surface(hwnd: HWND, inner: &mut BallInner) {
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
     let r = (h as f32 * 0.46).max(1.0);
+    let layout = inner.layout;
+    let radius = layout.px(12) as f32;
+    let hover = inner.hover_slot.map(|i| layout.slot_rect(i));
+    let margin = layout.px(4);
+    let sep_margin = layout.px(9);
 
     for y in 0..h {
         for x in 0..w {
@@ -791,12 +941,10 @@ unsafe fn render_floating_ball_surface(hwnd: HWND, inner: &mut BallInner) {
             let dist = if expanded {
                 let half_w = w as f32 * 0.5 - 1.5;
                 let half_h = h as f32 * 0.5 - 1.5;
-                let rad = half_h.min(12.0);
+                let rad = half_h.min(radius);
                 let qx = (fx - cx).abs() - (half_w - rad);
                 let qy = (fy - cy).abs() - (half_h - rad);
-                (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
-                    + qx.max(qy).min(0.0)
-                    - rad
+                (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad
             } else {
                 ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - r
             };
@@ -812,13 +960,14 @@ unsafe fn render_floating_ball_surface(hwnd: HWND, inner: &mut BallInner) {
                 if is_rim {
                     (76u8, 152u8, 248u8)
                 } else {
-                    let slot = toolbar_slot_at_x(x);
-                    let is_hover = slot.is_some() && slot == inner.hover_slot && y >= 4 && y < h - 4;
-                    let is_sep = x > TOOLBAR_PAD_X
-                        && x < TOOLBAR_WIDTH - TOOLBAR_PAD_X
-                        && ((x - TOOLBAR_PAD_X) % TOOLBAR_SLOT_WIDTH == 0)
-                        && y >= 9
-                        && y < h - 9;
+                    let is_hover = hover.is_some_and(|r| {
+                        x >= r.left && x < r.right && y >= r.top + margin && y < r.bottom - margin
+                    });
+                    let is_sep = x > layout.pad
+                        && x < w - layout.pad
+                        && (x - layout.pad) % layout.slot == 0
+                        && y % layout.row >= sep_margin
+                        && y % layout.row < layout.row - sep_margin;
                     if is_hover {
                         (4u8, 133u8, 247u8)
                     } else if is_sep {
@@ -846,17 +995,11 @@ unsafe fn render_floating_ball_surface(hwnd: HWND, inner: &mut BallInner) {
     if expanded {
         let mut draw_items: Vec<(&str, RECT, HFONT)> = Vec::with_capacity(TOOLBAR_SLOT_COUNT);
         for (idx, item) in TOOLBAR_BUTTONS.iter().enumerate() {
-            let left = TOOLBAR_PAD_X + (idx as i32) * TOOLBAR_SLOT_WIDTH;
-            let rect = RECT {
-                left,
-                top: 0,
-                right: left + TOOLBAR_SLOT_WIDTH,
-                bottom: h,
-            };
+            let rect = layout.slot_rect(idx);
             let font = if inner.hover_slot == Some(idx) {
-                inner.toolbar_bold_font
+                inner.fonts.bold
             } else {
-                inner.toolbar_font
+                inner.fonts.toolbar
             };
             draw_items.push((item.label, rect, font));
         }
@@ -871,7 +1014,7 @@ unsafe fn render_floating_ball_surface(hwnd: HWND, inner: &mut BallInner) {
             bottom: h,
         };
         unsafe {
-            composite_yahei_labels_cached(dib, px, &[(BALL_LABEL, rect, inner.ball_font)]);
+            composite_yahei_labels_cached(dib, px, &[(BALL_LABEL, rect, inner.fonts.ball)]);
         }
     }
 
@@ -887,7 +1030,10 @@ unsafe fn render_floating_ball_surface(hwnd: HWND, inner: &mut BallInner) {
         let _ = UpdateLayeredWindow(
             hwnd,
             None,
-            None,
+            Some(&POINT {
+                x: inner.pos.x,
+                y: inner.pos.y,
+            }),
             Some(&sz),
             Some(dib.hdc),
             Some(&pt_src),
@@ -1006,9 +1152,31 @@ unsafe extern "system" fn floating_ball_wnd_proc(
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+    };
+    if matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE) {
+        // Moving the layered window may reenter this procedure. Wait until SetWindowPos returns.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_REFLOW_BALL, WPARAM(0), LPARAM(0));
+        }
+        return LRESULT(0);
+    }
     let inner = unsafe { &mut *ptr };
 
     match msg {
+        WM_REFLOW_BALL => {
+            if !inner.dragging {
+                let layout = BallLayout::at(inner.collapsed_pos);
+                update_ball_layout(inner, layout);
+                fit_ball(inner);
+                unsafe {
+                    update_tooltip_text(hwnd, inner);
+                    render_floating_ball_surface(hwnd, inner);
+                }
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == IDLE_FADE_TIMER_ID => {
             if !inner.dragging && !inner.hovered {
                 unsafe {
@@ -1097,7 +1265,7 @@ unsafe extern "system" fn floating_ball_wnd_proc(
             if !inner.dragging {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let next_slot = if is_effectively_expanded(inner) {
-                    toolbar_slot_at_x(x)
+                    inner.layout.hit(x, (lparam.0 >> 16) as i16 as i32)
                 } else {
                     None
                 };
@@ -1164,25 +1332,31 @@ unsafe extern "system" fn floating_ball_wnd_proc(
                     let _ = SetTimer(Some(hwnd), IDLE_FADE_TIMER_ID, 3000, None);
                 }
                 if inner.drag_moved {
+                    let mut cursor = POINT::default();
+                    let mouse = if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                        PhysicalPoint::new(cursor.x, cursor.y)
+                    } else {
+                        inner.pos
+                    };
+                    let layout = BallLayout::at(mouse);
+                    update_ball_layout(inner, layout);
                     let (w, h) = dimensions_for_inner(inner);
-                    let work = monitor_work_area_for_point(PhysicalPoint::new(
-                        inner.pos.x + w / 2,
-                        inner.pos.y + h / 2,
-                    ));
-                    let snapped =
-                        snap_to_monitor_edge(inner.pos, w, h, work, EDGE_SNAP_MARGIN_PX);
-                    inner.pos = snapped;
-                    inner.collapsed_pos = snapped;
+                    inner.collapsed_pos = if is_effectively_expanded(inner) {
+                        layout.constrain(inner.pos, true)
+                    } else {
+                        snap_to_monitor_edge(
+                            inner.pos,
+                            w,
+                            h,
+                            layout.work,
+                            layout.px(EDGE_SNAP_MARGIN),
+                        )
+                    };
+                    let snapped = inner.collapsed_pos;
+                    fit_ball(inner);
                     unsafe {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            snapped.x,
-                            snapped.y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
+                        update_tooltip_text(hwnd, inner);
+                        render_floating_ball_surface(hwnd, inner);
                     }
                     inner
                         .pending_events
@@ -1191,7 +1365,9 @@ unsafe extern "system" fn floating_ball_wnd_proc(
                 } else {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let cmd = if is_effectively_expanded(inner) {
-                        let slot = toolbar_slot_at_x(x).unwrap_or(0);
+                        let Some(slot) = inner.layout.hit(x, (lparam.0 >> 16) as i16 as i32) else {
+                            return LRESULT(0);
+                        };
                         command_for_toolbar_slot(slot)
                     } else {
                         AppCommand::StartScreenshot {
@@ -1247,6 +1423,35 @@ unsafe extern "system" fn floating_ball_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_toolbar_tracks_dpi_and_wraps_all_eight_targets() {
+        for (width, height, dpi, cols) in [
+            (1920, 1040, 96, 8),
+            (1920, 1040, 192, 8),
+            (1080, 1800, 240, 4),
+            (800, 548, 288, 4),
+            (600, 720, 288, 2),
+        ] {
+            let work = PhysicalRect::new(-(width as i32), -200, width, height);
+            let l = BallLayout::new(work, dpi);
+            assert_eq!(l.columns, cols);
+            let (w, h) = l.size(true);
+            let p = l.constrain(PhysicalPoint::new(1600, 900), true);
+            assert!(p.x >= work.left() && p.x + w <= work.right());
+            assert!(p.y >= work.top() && p.y + h <= work.bottom());
+            for i in 0..TOOLBAR_SLOT_COUNT {
+                let r = l.slot_rect(i);
+                assert_eq!(
+                    l.hit((r.left + r.right) / 2, (r.top + r.bottom) / 2),
+                    Some(i)
+                );
+                assert!(r.right <= w && r.bottom <= h);
+            }
+            assert_eq!(l.hit(l.pad - 1, 0), None);
+            assert_eq!(l.hit(w / 2, h), None);
+        }
+    }
 
     #[test]
     fn floating_ball_auto_hide_and_edge_snap() {

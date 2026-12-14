@@ -91,10 +91,7 @@ use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
-};
+
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
@@ -114,19 +111,19 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, IsWindow, KillTimer, MessageBoxW, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetCursorPos, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, WindowFromPoint, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
-    CS_VREDRAW, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, HMENU, IDYES, MB_ICONQUESTION, MB_YESNO,
-    MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    IsWindow, KillTimer, MessageBoxW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetCursorPos, SetTimer, SetWindowLongPtrW,
+    TranslateMessage, WindowFromPoint,
+    GA_ROOT, GWLP_USERDATA, IDYES, MB_ICONQUESTION, MB_YESNO,
+    MSG, PM_REMOVE, SW_SHOWNORMAL, WM_APP,
+    WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\SwiftPin_SingleInstance_v1");
@@ -1355,7 +1352,7 @@ impl AppController {
             .floating_ball_pos
             .map(|(x, y)| PhysicalPoint::new(x, y))
             .unwrap_or_else(|| PhysicalPoint::new(16, 220));
-        let floating_ball = if config.system.floating_bar_mode != FloatingBarMode::Disabled {
+        let mut floating_ball = if config.system.floating_bar_mode != FloatingBarMode::Disabled {
             FloatingBallWindow::create(
                 hwnd,
                 config.system.floating_bar_mode,
@@ -1367,6 +1364,9 @@ impl AppController {
             None
         };
 
+        if let Some(ball) = &mut floating_ball {
+            ball.set_ui_font(&config.appearance.theme_font);
+        }
         let ipc = if start_ipc {
             Some(IpcPipeServer::start(hwnd))
         } else {
@@ -1946,9 +1946,10 @@ impl AppController {
             } => {
                 if delay_secs > 0.0 {
                     let _modal = ModalGuard::enter(&self.bridge);
-                    if !app_shell::feature_windows::run_delay_countdown_banner(
+                    if !app_shell::feature_windows::run_delay_countdown_banner_with_config(
                         delay_secs.min(60.0),
                         show_countdown,
+                        &self.config,
                     ) {
                         return;
                     }
@@ -3384,7 +3385,7 @@ impl AppController {
         match engine.recognize(frame, lang.as_deref()) {
             Ok(ocr) => {
                 let table = extract_table_from_ocr(&ocr);
-                let _ = app_shell::feature_windows::open_table_window(frame, table);
+                let _ = app_shell::feature_windows::open_table_window_with_config(frame, table, &self.config);
             }
             Err(e) => self.notify_toast("表格识别失败", &e.to_string()),
         }
@@ -3397,7 +3398,7 @@ impl AppController {
         match engine.recognize(frame, lang.as_deref()) {
             Ok(ocr) => {
                 let formulas = detect_formulas_from_ocr(&ocr);
-                let _ = app_shell::feature_windows::open_formula_window(frame, formulas);
+                let _ = app_shell::feature_windows::open_formula_window_with_config(frame, formulas, &self.config);
             }
             Err(e) => self.notify_toast("公式识别失败", &e.to_string()),
         }
@@ -3410,7 +3411,7 @@ impl AppController {
         match engine.recognize(frame, lang.as_deref()) {
             Ok(ocr) => {
                 let doc = extract_document_from_ocr(&ocr);
-                let _ = app_shell::feature_windows::open_document_window(frame, doc);
+                let _ = app_shell::feature_windows::open_document_window_with_config(frame, doc, &self.config);
             }
             Err(e) => self.notify_toast("文档识别失败", &e.to_string()),
         }
@@ -3431,9 +3432,10 @@ impl AppController {
             if let Some(spec) = result.spec {
                 if spec.delay_secs > 0.0 {
                     let _modal = ModalGuard::enter(&self.bridge);
-                    if !app_shell::feature_windows::run_delay_countdown_banner(
+                    if !app_shell::feature_windows::run_delay_countdown_banner_with_config(
                         spec.delay_secs.min(60.0),
                         true,
+                        &self.config,
                     ) {
                         return;
                     }
@@ -4026,6 +4028,10 @@ impl AppController {
             .ok();
         }
 
+        if let Some(ball) = &mut self.floating_ball {
+            ball.set_ui_font(&self.config.appearance.theme_font);
+        }
+
         // Update PinManager (including all 18 `pin_mouse` bindings + `builtin_shortcuts`!), History & Residency
         self.pin_manager.update_input_configs(
             self.config.pin.clone(),
@@ -4270,6 +4276,9 @@ impl AppController {
                                     pos,
                                 )
                                 .ok();
+                                if let Some(ref mut ball) = self.floating_ball {
+                                    ball.set_ui_font(&self.config.appearance.theme_font);
+                                }
                             }
                             let _ = self.paths.save_config(&self.config);
                             self.sync_timers();
@@ -4425,7 +4434,7 @@ impl AppController {
                     PinEvent::RequestRename { id, current_title } => {
                         let _modal = ModalGuard::enter(&self.bridge);
                         if let Some(next_title) =
-                            prompt_pin_rename_dialog(self.hwnd, current_title.as_deref())
+                            app_shell::feature_windows::prompt_pin_rename_dialog(self.hwnd, current_title.as_deref(), &self.config)
                         {
                             self.pin_manager.rename_pin(id, next_title);
                         }
@@ -4437,7 +4446,7 @@ impl AppController {
                             .and_then(|s| s.title.clone());
                         let _modal = ModalGuard::enter(&self.bridge);
                         if let Some(next_title) =
-                            prompt_pin_rename_dialog(self.hwnd, current.as_deref())
+                            app_shell::feature_windows::prompt_pin_rename_dialog(self.hwnd, current.as_deref(), &self.config)
                         {
                             self.pin_manager.rename_pin(id, next_title);
                         }
@@ -4716,7 +4725,7 @@ impl AppController {
                 let current = self.pin_manager.pin_state(id).and_then(|s| s.title.clone());
                 let _modal = ModalGuard::enter(&self.bridge);
                 if let Some(next_title) =
-                    prompt_pin_rename_dialog(self.hwnd, current.as_deref())
+                    app_shell::feature_windows::prompt_pin_rename_dialog(self.hwnd, current.as_deref(), &self.config)
                 {
                     self.pin_manager.rename_pin(id, next_title);
                 }
@@ -5448,296 +5457,7 @@ fn export_clean_no_double_composite(
     }
 }
 
-// ============================================================================
-// Native Win32 Pin Rename Input Dialog (`F2`, `P0-16`)
-// ============================================================================
 
-static RENAME_DLG_CLASS: OnceLock<Result<(), String>> = OnceLock::new();
-const ID_RENAME_EDIT: u16 = 7101;
-const ID_RENAME_OK: u16 = 7102;
-const ID_RENAME_CANCEL: u16 = 7103;
-
-struct RenameDlgState {
-    edit_hwnd: HWND,
-    accepted: bool,
-    done: bool,
-    result_text: String,
-}
-
-unsafe extern "system" fn rename_dlg_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameDlgState };
-    if ptr.is_null() {
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    }
-    let st = unsafe { &mut *ptr };
-    match msg {
-        WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as u16;
-            if id == ID_RENAME_OK {
-                let mut buf = [0u16; 512];
-                let len = unsafe { GetWindowTextW(st.edit_hwnd, &mut buf) as usize };
-                st.result_text = String::from_utf16_lossy(&buf[..len]).trim().to_string();
-                st.accepted = true;
-                st.done = true;
-                return LRESULT(0);
-            } else if id == ID_RENAME_CANCEL {
-                st.accepted = false;
-                st.done = true;
-                return LRESULT(0);
-            }
-        }
-        WM_KEYDOWN => {
-            let vk = wparam.0 as u32;
-            if vk == 0x1B {
-                st.accepted = false;
-                st.done = true;
-                return LRESULT(0);
-            } else if vk == 0x0D {
-                let mut buf = [0u16; 512];
-                let len = unsafe { GetWindowTextW(st.edit_hwnd, &mut buf) as usize };
-                st.result_text = String::from_utf16_lossy(&buf[..len]).trim().to_string();
-                st.accepted = true;
-                st.done = true;
-                return LRESULT(0);
-            }
-        }
-        WM_CLOSE => {
-            st.accepted = false;
-            st.done = true;
-            return LRESULT(0);
-        }
-        _ => {}
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
-/// Show a lightweight native Win32 modal rename input dialog (`F2`).
-/// Returns `None` on cancel, `Some(None)` when cleared to empty, or `Some(Some(title))`.
-fn prompt_pin_rename_dialog(owner: HWND, current: Option<&str>) -> Option<Option<String>> {
-    let cls_ok = RENAME_DLG_CLASS
-        .get_or_init(|| unsafe {
-            let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(rename_dlg_wnd_proc),
-                hInstance: hinst.into(),
-                lpszClassName: w!("SwiftPinRenameDlg"),
-                ..Default::default()
-            };
-            if RegisterClassExW(&wc) == 0 {
-                return Err("RegisterClassExW failed".into());
-            }
-            Ok(())
-        })
-        .is_ok();
-    if !cls_ok {
-        return None;
-    }
-
-    let hinst = unsafe { GetModuleHandleW(None).ok()? };
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
-    let dw = 360;
-    let dh = 140;
-    let dx = (sw - dw) / 2;
-    let dy = (sh - dh) / 2;
-
-    let dlg = unsafe {
-        CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            w!("SwiftPinRenameDlg"),
-            w!("设置贴图标题"),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            dx,
-            dy,
-            dw,
-            dh,
-            Some(owner),
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .ok()?
-    };
-
-    let font: HFONT = unsafe {
-        CreateFontW(
-            -14,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Microsoft YaHei UI"),
-        )
-    };
-
-    let mut st = RenameDlgState {
-        edit_hwnd: HWND::default(),
-        accepted: false,
-        done: false,
-        result_text: String::new(),
-    };
-    let st_ptr = &mut st as *mut RenameDlgState as isize;
-
-    unsafe {
-        let lbl_w = to_wide("请输入贴图标题（留空则隐藏标题栏）：");
-        let lbl = CreateWindowExW(
-            Default::default(),
-            w!("STATIC"),
-            PCWSTR(lbl_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            14,
-            12,
-            320,
-            20,
-            Some(dlg),
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap_or_default();
-        let _ = SendMessageW(lbl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-
-        let init_w = to_wide(current.unwrap_or(""));
-        st.edit_hwnd = CreateWindowExW(
-            Default::default(),
-            w!("EDIT"),
-            PCWSTR(init_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            14,
-            38,
-            318,
-            26,
-            Some(dlg),
-            Some(HMENU(ID_RENAME_EDIT as usize as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap_or_default();
-        let _ = SendMessageW(
-            st.edit_hwnd,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
-
-        let ok_w = to_wide("确定");
-        let ok_btn = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            PCWSTR(ok_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            166,
-            74,
-            78,
-            28,
-            Some(dlg),
-            Some(HMENU(ID_RENAME_OK as usize as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap_or_default();
-        let _ = SendMessageW(
-            ok_btn,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
-
-        let cancel_w = to_wide("取消");
-        let cancel_btn = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            PCWSTR(cancel_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            254,
-            74,
-            78,
-            28,
-            Some(dlg),
-            Some(HMENU(ID_RENAME_CANCEL as usize as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap_or_default();
-        let _ = SendMessageW(
-            cancel_btn,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
-
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, st_ptr);
-        let _ = ShowWindow(dlg, SW_SHOWNORMAL);
-        let _ = SetForegroundWindow(dlg);
-        let _ = SetFocus(Some(st.edit_hwnd));
-    }
-
-    let mut msg = MSG::default();
-    while !st.done {
-        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0).0 };
-        if ret < 0 {
-            break;
-        }
-        if ret == 0 {
-            unsafe {
-                PostQuitMessage(msg.wParam.0 as i32);
-            }
-            break;
-        }
-        if msg.message == WM_KEYDOWN && msg.hwnd == st.edit_hwnd {
-            let vk = msg.wParam.0 as u32;
-            if vk == 0x0D {
-                let mut buf = [0u16; 512];
-                let len = unsafe { GetWindowTextW(st.edit_hwnd, &mut buf) as usize };
-                st.result_text = String::from_utf16_lossy(&buf[..len]).trim().to_string();
-                st.accepted = true;
-                st.done = true;
-                break;
-            } else if vk == 0x1B {
-                st.accepted = false;
-                st.done = true;
-                break;
-            }
-        }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    unsafe {
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
-        let _ = DestroyWindow(dlg);
-        if !font.is_invalid() {
-            let _ = DeleteObject(font.into());
-        }
-    }
-
-    if st.accepted {
-        if st.result_text.is_empty() {
-            Some(None)
-        } else {
-            Some(Some(st.result_text))
-        }
-    } else {
-        None
-    }
-}
 
 // ============================================================================
 // System Helpers
