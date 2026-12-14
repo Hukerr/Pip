@@ -16,32 +16,31 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkColor, SetBkMode,
-    SetStretchBltMode, SetTextColor, StretchDIBits, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT,
+    CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FrameRect, GetMonitorInfoW,
+    GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, SelectObject, SetStretchBltMode,
+    StretchDIBits, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    DT_CENTER, DT_LEFT, FF_DONTCARE, FW_NORMAL, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_LWIN, VK_MENU,
     VK_RETURN, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsChild, KillTimer, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetDlgItem,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsChild, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HTCLIENT, HTTRANSPARENT, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_COMMAND, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
-    WM_SETFONT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_COMMAND,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const TIMER_CAPTURE_TICK_ID: usize = 1101;
@@ -49,7 +48,7 @@ const CAPTURE_TICK_MS: u32 = 60;
 const AUTO_SCROLL_INTERVAL_TICKS: u32 = 3; // ~180ms per smooth wheel step
 const AUTO_SCROLL_STALL_LIMIT: u32 = 14; // stop auto-scroll after ~2.5s without growth
 const BORDER_PAD: i32 = 5;
-const TOOLBAR_SIZE: PhysicalSize = PhysicalSize::new(780, 74);
+const TOOLBAR_FONT_DIP: i32 = 16;
 
 // Toolbar button control IDs
 const ID_BTN_START_STOP: u16 = 6101;
@@ -84,52 +83,295 @@ pub struct LongShotOutcome {
     pub super_long: bool,
 }
 
-/// Compute layout rects for `(border_rect, preview_rect, toolbar_rect)` given the capture region
-/// and monitor work area. Pure function so it can be thoroughly unit-tested!
+// Defer monitor queries until Windows finishes moving the popup (WM_DPICHANGED
+// can be sent synchronously by SetWindowPos).
+pub(super) const WM_REFLOW_TOOLBAR: u32 = WM_APP + 36;
+
+/// Both capture tools anchor their chrome to the monitor containing the selection
+/// centre. Only UI dimensions are scaled. The desktop origin and selection are pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OverlayMonitor {
+    pub work: PhysicalRect,
+    pub dpi: i32,
+}
+
+impl OverlayMonitor {
+    pub fn for_region(region: PhysicalRect) -> Self {
+        let pt = region.center();
+        unsafe {
+            let monitor = MonitorFromPoint(POINT { x: pt.x, y: pt.y }, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let r = info.rcWork;
+                PhysicalRect::from_ltrb(r.left, r.top, r.right, r.bottom)
+            } else {
+                region
+            };
+            let (mut x, mut y) = (0, 0);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_err() || x == 0 {
+                x = GetDpiForSystem().max(96);
+            }
+            Self {
+                work,
+                dpi: x as i32,
+            }
+        }
+    }
+
+    pub fn px(self, dip: i32) -> i32 {
+        (dip * self.dpi + 48) / 96
+    }
+
+    pub fn position(self, border: PhysicalRect, size: PhysicalSize) -> PhysicalRect {
+        let gap = self.px(8);
+        let work = self.work;
+        let w = size.width.min(work.width);
+        let h = size.height.min(work.height);
+        let right = work.right() - w as i32;
+        let bottom = work.bottom() - h as i32;
+        let mx = gap.min((right - work.x) / 2);
+        let x = border.x.clamp(work.x + mx, right - mx);
+        let y = if border.bottom() + gap <= bottom {
+            border.bottom() + gap
+        } else if border.top() - gap - h as i32 >= work.y {
+            border.top() - gap - h as i32
+        } else {
+            bottom - gap
+        };
+        PhysicalRect::new(x, y.clamp(work.y, bottom), w, h)
+    }
+
+    /// Start the action group on a second row on wide displays. When the
+    /// controls already wrap, use the spare space before adding a status row.
+    pub fn toolbar<const N: usize>(
+        self,
+        widths: [(u16, i32); N],
+        group_start: u16,
+        status_width: i32,
+        reserve_height: i32,
+    ) -> ToolbarLayout<N> {
+        let compact =
+            self.work.width < self.px(500) as u32 || self.work.height < self.px(320) as u32;
+        let (pad, gap, margin) = if self.work.height < self.px(240) as u32 {
+            (self.px(4), self.px(2), 0)
+        } else if compact {
+            (self.px(6), self.px(4), self.px(6))
+        } else {
+            (self.px(10), self.px(6), self.px(10))
+        };
+        let width = (self.work.width as i32 - 2 * margin).clamp(1, self.px(960));
+        let inner = (width - 2 * pad).max(1);
+        let mut x = 0;
+        let mut row = 0;
+        let mut controls = widths.map(|(id, w)| {
+            let w = self.px(w).min(inner);
+            if x > 0 && (x + w > inner || (id == group_start && row == 0 && !compact)) {
+                row += 1;
+                x = 0;
+            }
+            let rect = PhysicalRect::new(pad + x, row, w as u32, 0);
+            x += w + gap;
+            (id, rect)
+        });
+        if inner - x < self.px(status_width) {
+            row += 1;
+            x = 0;
+        }
+        let mut status = PhysicalRect::new(pad + x, row, (inner - x) as u32, 0);
+        let available = (self.work.height as i32 - 2 * pad - row * gap).max(1);
+        let rows = row + 1;
+        let row_h = self
+            .px(34)
+            .min(((available - self.px(reserve_height)) / rows).max(self.px(28)))
+            .min((available / rows).max(1));
+        for rect in controls.iter_mut().map(|(_, r)| r).chain([&mut status]) {
+            rect.y = pad + rect.y * (row_h + gap);
+            rect.height = row_h as u32;
+        }
+        ToolbarLayout {
+            size: PhysicalSize::new(width as u32, (status.bottom() + pad) as u32),
+            controls,
+            status,
+        }
+    }
+}
+
+pub(super) struct ToolbarLayout<const N: usize> {
+    pub size: PhysicalSize,
+    pub controls: [(u16, PhysicalRect); N],
+    pub status: PhysicalRect,
+}
+
+pub(super) fn place_window(hwnd: HWND, rect: PhysicalRect) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            rect.x,
+            rect.y,
+            rect.width as i32,
+            rect.height as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub(super) struct ToolbarFont {
+    handle: HFONT,
+    dc: HDC,
+}
+
+impl ToolbarFont {
+    pub fn new(family: &str, monitor: OverlayMonitor) -> Self {
+        let family = family.trim();
+        let face = to_wide(if family.is_empty() {
+            "Microsoft YaHei UI"
+        } else {
+            family
+        });
+        unsafe {
+            let handle = CreateFontW(
+                -monitor.px(TOOLBAR_FONT_DIP),
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                PCWSTR(face.as_ptr()),
+            );
+            let dc = CreateCompatibleDC(None);
+            SelectObject(dc, handle.into());
+            Self { handle, dc }
+        }
+    }
+
+    pub fn fits(&self, text: &str, width: i32) -> bool {
+        let mut size = SIZE::default();
+        let wide: Vec<_> = text.encode_utf16().collect();
+        unsafe { GetTextExtentPoint32W(self.dc, &wide, &mut size).as_bool() && size.cx <= width }
+    }
+
+    pub fn best_fit<const N: usize>(&self, width: u32, labels: [String; N]) -> String {
+        let mut chosen = String::new();
+        for label in labels {
+            chosen = label;
+            if self.fits(&chosen, width as i32) {
+                break;
+            }
+        }
+        chosen
+    }
+
+    pub fn apply(&self, hwnd: HWND) {
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(self.handle.0 as usize)), None);
+        }
+    }
+}
+
+impl Drop for ToolbarFont {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteDC(self.dc);
+            let _ = DeleteObject(self.handle.into());
+        }
+    }
+}
+
+/// Default bindings and 96 DPI for callers that supply only physical rectangles.
 pub fn compute_longshot_window_rects(
     capture_rect: PhysicalRect,
     work_area: PhysicalRect,
 ) -> (PhysicalRect, PhysicalRect, PhysicalRect) {
-    longshot_window_rects(capture_rect, work_area, TOOLBAR_SIZE)
+    let monitor = OverlayMonitor {
+        work: work_area,
+        dpi: 96,
+    };
+    let config = BuiltInShortcutsConfig::default();
+    let shortcuts = LongShotShortcuts::new(&config, |_| false);
+    longshot_window_rects(
+        capture_rect,
+        monitor,
+        shortcuts.toolbar_layout(monitor).size,
+    )
 }
 
 fn longshot_window_rects(
     capture_rect: PhysicalRect,
-    work_area: PhysicalRect,
+    monitor: OverlayMonitor,
     toolbar_size: PhysicalSize,
 ) -> (PhysicalRect, PhysicalRect, PhysicalRect) {
-    let border_rect = capture_rect.inflate(BORDER_PAD);
-
-    let preview_w = 248u32;
-    let preview_h = (capture_rect.height).clamp(280, 620).min(work_area.height.max(200));
-    let space_right = work_area.right() - border_rect.right();
-    let preview_x = if space_right >= (preview_w as i32) + 8 {
-        border_rect.right() + 8
-    } else if border_rect.left() - work_area.left() >= (preview_w as i32) + 8 {
-        border_rect.left() - (preview_w as i32) - 8
+    let border = capture_rect.inflate(BORDER_PAD);
+    let toolbar = monitor.position(border, toolbar_size);
+    let work = monitor.work;
+    let gap = monitor.px(8);
+    let width = monitor.px(264).min(work.width as i32);
+    let right = work.right() - width;
+    let x = if border.right() + gap <= right {
+        border.right() + gap
+    } else if border.left() - gap - width >= work.left() {
+        border.left() - gap - width
     } else {
-        (work_area.right() - preview_w as i32 - 8).max(work_area.left())
-    };
-    let preview_y = border_rect
-        .top()
-        .clamp(work_area.top(), (work_area.bottom() - preview_h as i32).max(work_area.top()));
-    let preview_rect = PhysicalRect::new(preview_x, preview_y, preview_w, preview_h);
+        right - gap
+    }
+    .clamp(work.x, right);
 
-    let toolbar_w = toolbar_size.width.min(work_area.width.saturating_sub(16).max(320));
-    let toolbar_h = toolbar_size.height;
-    let toolbar_x = border_rect
-        .left()
-        .clamp(work_area.left() + 4, (work_area.right() - toolbar_w as i32 - 4).max(work_area.left()));
-    let toolbar_y = if work_area.bottom() - border_rect.bottom() >= (toolbar_h as i32) + 8 {
-        border_rect.bottom() + 8
-    } else if border_rect.top() - work_area.top() >= (toolbar_h as i32) + 8 {
-        border_rect.top() - (toolbar_h as i32) - 8
-    } else {
-        (work_area.bottom() - toolbar_h as i32 - 8).max(work_area.top())
-    };
-    let toolbar_rect = PhysicalRect::new(toolbar_x, toolbar_y, toolbar_w, toolbar_h);
+    // A full-height or very small selection can put both popups on the same
+    // side. Fit the thumbnail in the larger free strip above/below the bar.
+    let (mut top, mut bottom) = (work.top(), work.bottom());
+    if x < toolbar.right() && x + width > toolbar.left() {
+        if toolbar.top() - top >= bottom - toolbar.bottom() {
+            bottom = (toolbar.top() - gap).max(top);
+        } else {
+            top = (toolbar.bottom() + gap).min(bottom);
+        }
+    }
+    let height = (capture_rect.height as i32)
+        .clamp(monitor.px(280), monitor.px(620))
+        .min(bottom - top);
+    let y = border.top().clamp(top, bottom - height);
+    (
+        border,
+        PhysicalRect::new(x, y, width as u32, height as u32),
+        toolbar,
+    )
+}
 
-    (border_rect, preview_rect, toolbar_rect)
+// Widths include the longest state label, plus one key where a shortcut is shown.
+const LONGSHOT_CONTROLS: [(u16, &str, i32); 12] = [
+    (ID_BTN_START_STOP, "开始", 84),
+    (ID_BTN_AUTO_SCROLL, "自动滚动", 116),
+    (ID_BTN_DIRECTION, "纵向", 56),
+    (ID_BTN_TRIM_BEFORE, "裁顶", 84),
+    (ID_BTN_TRIM_AFTER, "裁底", 84),
+    (ID_BTN_RESET, "重截", 56),
+    (ID_BTN_EDIT, "编辑", 84),
+    (ID_BTN_PIN, "贴图", 56),
+    (ID_BTN_COPY, "复制", 56),
+    (ID_BTN_SAVE, "保存", 56),
+    (ID_BTN_CANCEL, "取消", 56),
+    (ID_CHK_REV_TRIM, "反向自动裁剪 [Pro]", 184),
+];
+
+fn shows_binding(id: u16) -> bool {
+    matches!(
+        id,
+        ID_BTN_START_STOP
+            | ID_BTN_AUTO_SCROLL
+            | ID_BTN_TRIM_BEFORE
+            | ID_BTN_TRIM_AFTER
+            | ID_BTN_EDIT
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,37 +527,39 @@ impl<'a> LongShotShortcuts<'a> {
         }
     }
 
-    // Keep the original single-key widths. Wrap whole buttons when extra chord text
-    // would otherwise push the remaining controls beyond the monitor's work area.
-    fn toolbar_layout(&self, work_width: u32) -> (PhysicalSize, [(u16, &'static str, PhysicalRect); 11]) {
-        let max_width = work_width.saturating_sub(16).max(320);
-        let mut size = PhysicalSize::new(TOOLBAR_SIZE.width.min(max_width), TOOLBAR_SIZE.height);
-        let (mut x, mut y) = (8, 8);
-        let extra = |id| self.binding(id).unwrap_or_default().len().saturating_sub(1) as u32 * 8;
-        let buttons = [
-            (ID_BTN_START_STOP, "开始", 74 + extra(ID_BTN_START_STOP)),
-            (ID_BTN_AUTO_SCROLL, "自动滚动", 92 + extra(ID_BTN_AUTO_SCROLL)),
-            (ID_BTN_DIRECTION, "纵向", 48),
-            (ID_BTN_TRIM_BEFORE, "裁顶", 66 + extra(ID_BTN_TRIM_BEFORE)),
-            (ID_BTN_TRIM_AFTER, "裁底", 66 + extra(ID_BTN_TRIM_AFTER)),
-            (ID_BTN_RESET, "重截", 48),
-            (ID_BTN_EDIT, "编辑", 68 + extra(ID_BTN_EDIT)),
-            (ID_BTN_PIN, "贴图", 52),
-            (ID_BTN_COPY, "复制", 52),
-            (ID_BTN_SAVE, "保存", 52),
-            (ID_BTN_CANCEL, "取消", 52),
-        ].map(|(id, title, width)| {
-            if x + width + 8 > max_width {
-                x = 8;
-                y += 32;
-                size.height += 32;
-            }
-            let rect = PhysicalRect::new(x as i32, y, width, 28);
-            size.width = size.width.max(x + width + 8);
-            x += width + if id == ID_BTN_RESET { 6 } else { 4 };
-            (id, title, rect)
+    fn toolbar_layout(&self, monitor: OverlayMonitor) -> ToolbarLayout<12> {
+        let widths = LONGSHOT_CONTROLS.map(|(id, _, width)| {
+            let extra = if shows_binding(id) {
+                self.binding(id)
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+                    .saturating_sub(1) as i32
+                    * 10
+            } else {
+                0
+            };
+            (id, width + extra)
         });
-        (size, buttons)
+        let layout = monitor.toolbar(widths, ID_CHK_REV_TRIM, 640, 104);
+        if layout.size.height + monitor.px(72) as u32 > monitor.work.height {
+            // Keep full-size action titles (one em per Chinese character) and
+            // leave the bindings active even when their hints don't fit.
+            let compact = LONGSHOT_CONTROLS.map(|(id, title, width)| {
+                let title_width = title.chars().count() as i32 * TOOLBAR_FONT_DIP + 10;
+                (
+                    id,
+                    if id == ID_CHK_REV_TRIM {
+                        width
+                    } else {
+                        title_width
+                    },
+                )
+            });
+            monitor.toolbar(compact, ID_CHK_REV_TRIM, 640, 72)
+        } else {
+            layout
+        }
     }
 
     fn command(&self, key: KeyChord, focused: bool) -> Option<u16> {
@@ -370,8 +614,10 @@ impl<'a> LongShotShortcuts<'a> {
 
 struct SessionState<'a> {
     capture_rect: PhysicalRect,
-    work_area: PhysicalRect,
-    toolbar_size: PhysicalSize,
+    monitor: OverlayMonitor,
+    layout: ToolbarLayout<12>,
+    appearance: &'a core_types::config::AppearanceSettings,
+    dark: bool,
     stitcher: LongShotStitcher,
     config: LongShotConfig,
     respond_to_shortcuts: bool,
@@ -399,15 +645,9 @@ struct SessionState<'a> {
     border_hwnd: HWND,
     preview_hwnd: HWND,
     toolbar_hwnd: HWND,
-    btn_start_stop: HWND,
-    btn_auto_scroll: HWND,
-    btn_direction: HWND,
-    btn_trim_before: HWND,
-    btn_trim_after: HWND,
     chk_rev_trim: HWND,
     lbl_status: HWND,
-    ui_font: HFONT,
-    header_font: HFONT,
+    ui_font: ToolbarFont,
 
     // Scanner-Drag state on border window
     dragging_border: bool,
@@ -422,6 +662,49 @@ struct SessionState<'a> {
 }
 
 impl<'a> SessionState<'a> {
+    fn apply_layout(&mut self, monitor: OverlayMonitor) {
+        let new_font = (self.monitor.dpi != monitor.dpi)
+            .then(|| ToolbarFont::new(&self.appearance.theme_font, monitor));
+        let font = new_font.as_ref().unwrap_or(&self.ui_font);
+        for (id, rect) in self.layout.controls {
+            if let Ok(control) = unsafe { GetDlgItem(Some(self.toolbar_hwnd), id as i32) } {
+                font.apply(control);
+                place_window(control, rect);
+            }
+        }
+        font.apply(self.lbl_status);
+        place_window(self.lbl_status, self.layout.status);
+        self.monitor = monitor;
+        if let Some(font) = new_font {
+            // Release the previous HFONT only after all children have switched.
+            self.ui_font = font;
+            self.preview_cache = None;
+            self.refresh_preview_cache();
+        }
+        self.dark = crate::dialog_style::is_dark(self.appearance.theme_mode);
+        crate::dialog_style::style_toolbar(
+            self.toolbar_hwnd,
+            self.dark,
+            &[ID_BTN_START_STOP, ID_BTN_AUTO_SCROLL],
+            monitor.dpi,
+        );
+        self.last_controls_key = None;
+        unsafe {
+            let _ = InvalidateRect(Some(self.toolbar_hwnd), None, true);
+        }
+    }
+
+    fn reposition(&mut self) {
+        let monitor = OverlayMonitor::for_region(self.capture_rect);
+        self.layout = self.shortcuts.toolbar_layout(monitor);
+        let (_, preview, toolbar) =
+            longshot_window_rects(self.capture_rect, monitor, self.layout.size);
+        place_window(self.preview_hwnd, preview);
+        place_window(self.toolbar_hwnd, toolbar);
+        self.apply_layout(monitor);
+        self.sync_ui();
+    }
+
     fn refresh_preview_cache(&mut self) {
         let len = self.stitcher.total_length();
         let fc = self.stitcher.frame_count();
@@ -435,8 +718,10 @@ impl<'a> SessionState<'a> {
             || self.preview_cache_len != len
             || self.preview_cache_frames != fc
         {
-            // Zero-clone strided preview thumbnail (< 0.3 ms; eliminates 50-200 MiB finalize() clone!)
-            if let Some(thumb) = self.stitcher.build_preview_thumbnail(232, 1800) {
+            // Only the cached thumbnail scales with the UI. The stitcher keeps source pixels.
+            let width = self.monitor.px(248) as u32;
+            let height = self.monitor.px(620) as u32;
+            if let Some(thumb) = self.stitcher.build_preview_thumbnail(width, height) {
                 self.preview_cache = Some(thumb);
                 self.preview_cache_len = len;
                 self.preview_cache_frames = fc;
@@ -607,14 +892,26 @@ impl<'a> SessionState<'a> {
                     ScrollDirection::Vertical => ("纵向", "裁顶", "裁底"),
                     ScrollDirection::Horizontal => ("横向", "裁左", "裁右"),
                 };
-                set_ctrl_text(self.btn_direction, dir);
-                for (button, id, title) in [
-                    (self.btn_start_stop, ID_BTN_START_STOP, start),
-                    (self.btn_auto_scroll, ID_BTN_AUTO_SCROLL, auto),
-                    (self.btn_trim_before, ID_BTN_TRIM_BEFORE, before),
-                    (self.btn_trim_after, ID_BTN_TRIM_AFTER, after),
-                ] {
-                    set_ctrl_text(button, &self.shortcuts.label(id, title));
+                for (id, rect) in self.layout.controls {
+                    let title = match id {
+                        ID_BTN_START_STOP => start,
+                        ID_BTN_AUTO_SCROLL => auto,
+                        ID_BTN_DIRECTION => dir,
+                        ID_BTN_TRIM_BEFORE => before,
+                        ID_BTN_TRIM_AFTER => after,
+                        ID_BTN_EDIT => "编辑",
+                        _ => continue,
+                    };
+                    let label = self.shortcuts.label(id, title);
+                    let width = rect.width as i32 - self.monitor.px(6);
+                    let caption = if self.ui_font.fits(&label, width) {
+                        &label
+                    } else {
+                        title
+                    };
+                    if let Ok(button) = GetDlgItem(Some(self.toolbar_hwnd), id as i32) {
+                        set_ctrl_text(button, caption);
+                    }
                 }
                 let _ = SendMessageW(
                     self.chk_rev_trim,
@@ -624,12 +921,21 @@ impl<'a> SessionState<'a> {
                 );
             }
             let (w, h) = self.stitcher.preview_dimensions();
-            let status = format!(
-                "{}×{} px | 帧数 {} | {} | 拖动绿框可扫描续接",
-                w,
-                h,
-                self.stitcher.frame_count(),
-                self.status_note
+            let frames = self.stitcher.frame_count();
+            let note = &self.status_note;
+            let status = self.ui_font.best_fit(
+                self.layout.status.width,
+                [
+                    format!("{w}×{h} px | 帧数 {frames} | {note} | 拖动绿框可扫描续接"),
+                    format!("{w}×{h} | {frames} 帧 | {note}"),
+                    format!("{frames} 帧 | {note}"),
+                    note.clone(),
+                    note.split(['（', '(', '，'])
+                        .next()
+                        .unwrap_or(note)
+                        .trim()
+                        .to_owned(),
+                ],
             );
             if status != self.last_status_text {
                 self.last_status_text = status;
@@ -745,11 +1051,11 @@ where
         return None;
     }
 
-    let work_area = monitor_work_area_for(initial_rect.center());
+    let monitor = OverlayMonitor::for_region(initial_rect);
     let shortcuts = LongShotShortcuts::new(&config.builtin_shortcuts, async_key_down);
-    let (toolbar_size, buttons) = shortcuts.toolbar_layout(work_area.width);
+    let layout = shortcuts.toolbar_layout(monitor);
     let (border_rect, preview_rect, toolbar_rect) =
-        longshot_window_rects(initial_rect, work_area, toolbar_size);
+        longshot_window_rects(initial_rect, monitor, layout.size);
 
     let mut ls_cfg = config.screenshot.long_shot.clone();
     let start_immediately = match ls_cfg.default_start {
@@ -766,13 +1072,12 @@ where
     let respond_shortcuts = ls_cfg.respond_to_hotkeys;
     let stitcher = LongShotStitcher::new(ls_cfg.clone());
 
-    let ui_font = unsafe { create_ui_font(13, FW_NORMAL.0 as i32) };
-    let header_font = unsafe { create_ui_font(13, FW_SEMIBOLD.0 as i32) };
-
     let mut state = SessionState {
         capture_rect: initial_rect,
-        work_area,
-        toolbar_size,
+        monitor,
+        layout,
+        appearance: &config.appearance,
+        dark: crate::dialog_style::is_dark(config.appearance.theme_mode),
         stitcher,
         config: ls_cfg,
         respond_to_shortcuts: respond_shortcuts,
@@ -798,15 +1103,9 @@ where
         border_hwnd: HWND::default(),
         preview_hwnd: HWND::default(),
         toolbar_hwnd: HWND::default(),
-        btn_start_stop: HWND::default(),
-        btn_auto_scroll: HWND::default(),
-        btn_direction: HWND::default(),
-        btn_trim_before: HWND::default(),
-        btn_trim_after: HWND::default(),
         chk_rev_trim: HWND::default(),
         lbl_status: HWND::default(),
-        ui_font,
-        header_font,
+        ui_font: ToolbarFont::new(&config.appearance.theme_font, monitor),
         dragging_border: false,
         drag_start_cursor: POINT::default(),
         drag_start_rect: initial_rect,
@@ -816,16 +1115,7 @@ where
     };
 
     let state_ptr = &mut state as *mut SessionState<'_> as isize;
-    let hinst = match unsafe { GetModuleHandleW(None) } {
-        Ok(h) => h,
-        Err(_) => {
-            unsafe {
-                let _ = DeleteObject(ui_font.into());
-                let _ = DeleteObject(header_font.into());
-            }
-            return None;
-        }
-    };
+    let hinst = unsafe { GetModuleHandleW(None).ok()? };
 
     // 1. Create Capture Border Window (`WDA_EXCLUDEFROMCAPTURE`)
     let border_hwnd = unsafe {
@@ -843,14 +1133,7 @@ where
             Some(hinst.into()),
             None,
         )
-        .ok()
-    };
-    let Some(border_hwnd) = border_hwnd else {
-        unsafe {
-            let _ = DeleteObject(ui_font.into());
-            let _ = DeleteObject(header_font.into());
-        }
-        return None;
+        .ok()?
     };
 
     // 2. Create Side Preview Window (`WDA_EXCLUDEFROMCAPTURE`)
@@ -874,8 +1157,6 @@ where
     let Some(preview_hwnd) = preview_hwnd else {
         unsafe {
             let _ = DestroyWindow(border_hwnd);
-            let _ = DeleteObject(ui_font.into());
-            let _ = DeleteObject(header_font.into());
         }
         return None;
     };
@@ -902,8 +1183,6 @@ where
         unsafe {
             let _ = DestroyWindow(preview_hwnd);
             let _ = DestroyWindow(border_hwnd);
-            let _ = DeleteObject(ui_font.into());
-            let _ = DeleteObject(header_font.into());
         }
         return None;
     };
@@ -921,83 +1200,49 @@ where
         SetWindowLongPtrW(preview_hwnd, GWLP_USERDATA, state_ptr);
         SetWindowLongPtrW(toolbar_hwnd, GWLP_USERDATA, state_ptr);
 
-        let edit_label = state.shortcuts.label(ID_BTN_EDIT, "编辑");
-        for (id, title, rect) in buttons {
-            let wide = to_wide(if id == ID_BTN_EDIT { &edit_label } else { title });
+        for (id, title, _) in LONGSHOT_CONTROLS {
+            let wide = to_wide(title);
+            let style = if id == ID_CHK_REV_TRIM {
+                BS_AUTOCHECKBOX
+            } else {
+                BS_PUSHBUTTON
+            };
             let btn = CreateWindowExW(
                 Default::default(),
                 w!("BUTTON"),
                 PCWSTR(wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                rect.x,
-                rect.y,
-                rect.width as i32,
-                rect.height as i32,
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style as u32),
+                0,
+                0,
+                0,
+                0,
                 Some(toolbar_hwnd),
                 Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as usize as *mut _)),
                 Some(hinst.into()),
                 None,
             )
             .unwrap_or_default();
-            let _ = SendMessageW(btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
-            match id {
-                ID_BTN_START_STOP => state.btn_start_stop = btn,
-                ID_BTN_AUTO_SCROLL => state.btn_auto_scroll = btn,
-                ID_BTN_DIRECTION => state.btn_direction = btn,
-                ID_BTN_TRIM_BEFORE => state.btn_trim_before = btn,
-                ID_BTN_TRIM_AFTER => state.btn_trim_after = btn,
-                _ => {}
+            if id == ID_CHK_REV_TRIM {
+                state.chk_rev_trim = btn;
             }
         }
 
-        let status_y = toolbar_size.height as i32 - 32;
-        let rev_w = to_wide("反向自动裁剪 [Pro]");
-        state.chk_rev_trim = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            PCWSTR(rev_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            8,
-            status_y,
-            152,
-            24,
-            Some(toolbar_hwnd),
-            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
-                ID_CHK_REV_TRIM as usize as *mut _,
-            )),
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap_or_default();
-        let _ = SendMessageW(
-            state.chk_rev_trim,
-            WM_SETFONT,
-            Some(WPARAM(ui_font.0 as usize)),
-            Some(LPARAM(1)),
-        );
-
-        let st_w = to_wide("准备就绪");
         state.lbl_status = CreateWindowExW(
             Default::default(),
             w!("STATIC"),
-            PCWSTR(st_w.as_ptr()),
+            w!("准备就绪"),
             WS_CHILD | WS_VISIBLE,
-            168,
-            status_y + 3,
-            (toolbar_rect.width as i32 - 176).max(120),
-            22,
+            0,
+            0,
+            0,
+            0,
             Some(toolbar_hwnd),
             None,
             Some(hinst.into()),
             None,
         )
         .unwrap_or_default();
-        let _ = SendMessageW(
-            state.lbl_status,
-            WM_SETFONT,
-            Some(WPARAM(ui_font.0 as usize)),
-            Some(LPARAM(1)),
-        );
+        state.apply_layout(monitor);
 
         let _ = ShowWindow(border_hwnd, SW_SHOWNOACTIVATE);
         let _ = ShowWindow(preview_hwnd, SW_SHOWNOACTIVATE);
@@ -1008,7 +1253,7 @@ where
     state.capture_one_step();
     if !start_immediately && state.visual_state != MatchVisualState::LowConfidence {
         state.status_note = format!(
-            "点击“{}”或“{}”开始拼接",
+            "准备拼接（点击“{}”或“{}”）",
             state.shortcuts.label(ID_BTN_START_STOP, "开始"),
             state.shortcuts.label(ID_BTN_AUTO_SCROLL, "自动滚动"),
         );
@@ -1066,12 +1311,6 @@ where
         let _ = DestroyWindow(toolbar_hwnd);
         let _ = DestroyWindow(preview_hwnd);
         let _ = DestroyWindow(border_hwnd);
-        if !ui_font.is_invalid() {
-            let _ = DeleteObject(ui_font.into());
-        }
-        if !header_font.is_invalid() {
-            let _ = DeleteObject(header_font.into());
-        }
     }
 
     let action = state.chosen_action?;
@@ -1199,29 +1438,8 @@ unsafe extern "system" fn border_wnd_proc(
                 }
                 if st.capturing {
                     st.capture_one_step();
-                    st.sync_ui();
                 }
-                let (_, pv, tb) = longshot_window_rects(st.capture_rect, st.work_area, st.toolbar_size);
-                unsafe {
-                    let _ = SetWindowPos(
-                        st.preview_hwnd,
-                        None,
-                        pv.x,
-                        pv.y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    let _ = SetWindowPos(
-                        st.toolbar_hwnd,
-                        None,
-                        tb.x,
-                        tb.y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
+                st.reposition();
             }
             LRESULT(0)
         }
@@ -1272,15 +1490,14 @@ unsafe extern "system" fn toolbar_wnd_proc(
             st.handle_command((wparam.0 & 0xFFFF) as u16);
             LRESULT(0)
         }
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {
             unsafe {
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let bg = CreateSolidBrush(COLORREF(0x00F4_F6FA));
-                let _ = FillRect(hdc, &ps.rcPaint, bg);
-                let _ = DeleteObject(bg.into());
-                let _ = EndPaint(hwnd, &ps);
+                let _ = PostMessageW(Some(hwnd), WM_REFLOW_TOOLBAR, WPARAM(0), LPARAM(0));
             }
+            LRESULT(0)
+        }
+        WM_REFLOW_TOOLBAR => {
+            st.reposition();
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1399,55 +1616,50 @@ unsafe fn paint_preview_window(hwnd: HWND, st: &SessionState<'_>) {
     };
     let hdc = if use_mem { mem_dc } else { win_hdc };
 
-    // Dark clean panel background
-    let bg = unsafe { CreateSolidBrush(COLORREF(0x0024_1E18)) };
-    unsafe {
-        let _ = FillRect(hdc, &client, bg);
-        let _ = DeleteObject(bg.into());
-    }
-
-    // Header bar
-    let header_h = 30;
-    let hdr_rc = RECT {
-        left: 0,
-        top: 0,
-        right: cw,
-        bottom: header_h,
+    let skin = crate::dialog_style::Skin::new(st.dark);
+    crate::dialog_style::fill(hdc, client, skin.canvas);
+    let pad = st.monitor.px(8).min(cw / 4).min(ch / 6);
+    let header_h = if ch >= st.monitor.px(80) {
+        st.monitor.px(36)
+    } else {
+        0
     };
-    let hdr_bg = unsafe { CreateSolidBrush(COLORREF(0x0034_281E)) };
-    unsafe {
-        let _ = FillRect(hdc, &hdr_rc, hdr_bg);
-        let _ = DeleteObject(hdr_bg.into());
-        let old_f = SelectObject(hdc, st.header_font.into());
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-        let (pw, ph) = st.stitcher.preview_dimensions();
-        let hdr_text = format!("长图预览  {pw}×{ph} px");
-        let mut wide: Vec<u16> = hdr_text.encode_utf16().collect();
-        let mut text_rc = RECT {
-            left: 10,
-            top: 0,
-            right: cw - 8,
+    if header_h > 0 {
+        let header = RECT {
             bottom: header_h,
+            ..client
         };
-        let _ = DrawTextW(
-            hdc,
-            &mut wide,
-            &mut text_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        crate::dialog_style::fill(hdc, header, skin.card);
+        let (pw, ph) = st.stitcher.preview_dimensions();
+        let title = st.ui_font.best_fit(
+            (cw - pad * 2) as u32,
+            [
+                format!("长图预览  {pw}×{ph} px"),
+                format!("{pw}×{ph} px"),
+                "长图预览".into(),
+            ],
         );
-        SelectObject(hdc, old_f);
+        crate::dialog_style::label(
+            hdc,
+            RECT {
+                left: pad,
+                right: cw - pad,
+                ..header
+            },
+            st.ui_font.handle,
+            skin.text,
+            &title,
+            DT_LEFT,
+        );
     }
 
     // Draw stitched panorama fitted inside preview area
-    let pad = 8;
     let avail_w = (cw - pad * 2).max(1);
     let avail_h = (ch - header_h - pad * 2).max(1);
 
     if let Some(ref prev) = st.preview_cache {
         let scale = (avail_w as f32 / prev.width.max(1) as f32)
-            .min(avail_h as f32 / prev.height.max(1) as f32)
-            .max(0.01);
+            .min(avail_h as f32 / prev.height.max(1) as f32);
         let draw_w = ((prev.width as f32 * scale).round() as i32).clamp(1, avail_w);
         let draw_h = ((prev.height as f32 * scale).round() as i32).clamp(1, avail_h);
         let draw_x = pad + (avail_w - draw_w) / 2;
@@ -1495,7 +1707,7 @@ unsafe fn paint_preview_window(hwnd: HWND, st: &SessionState<'_>) {
                 let y1 = (draw_y
                     + (((vp_off + vp_len).min(total_len) as f32 / total_len as f32)
                         * draw_h as f32) as i32)
-                    .max(y0 + 4);
+                    .max(y0 + st.monitor.px(4));
                 RECT {
                     left: draw_x,
                     top: y0,
@@ -1508,7 +1720,7 @@ unsafe fn paint_preview_window(hwnd: HWND, st: &SessionState<'_>) {
                 let x1 = (draw_x
                     + (((vp_off + vp_len).min(total_len) as f32 / total_len as f32)
                         * draw_w as f32) as i32)
-                    .max(x0 + 4);
+                    .max(x0 + st.monitor.px(4));
                 RECT {
                     left: x0,
                     top: draw_y,
@@ -1522,41 +1734,31 @@ unsafe fn paint_preview_window(hwnd: HWND, st: &SessionState<'_>) {
             _ => COLORREF(0x005E_C522),
         };
         unsafe {
-            let pen = CreatePen(PS_SOLID, 2, pen_color);
             let brush = CreateSolidBrush(pen_color);
-            let old_p = SelectObject(hdc, pen.into());
-            let _ = FrameRect(hdc, &box_rc, brush);
-            let inner = RECT {
-                left: box_rc.left + 1,
-                top: box_rc.top + 1,
-                right: (box_rc.right - 1).max(box_rc.left + 1),
-                bottom: (box_rc.bottom - 1).max(box_rc.top + 1),
-            };
-            let _ = FrameRect(hdc, &inner, brush);
-            SelectObject(hdc, old_p);
-            let _ = DeleteObject(pen.into());
+            let mut frame = box_rc;
+            for _ in 0..st.monitor.px(2) {
+                if frame.left >= frame.right || frame.top >= frame.bottom {
+                    break;
+                }
+                let _ = FrameRect(hdc, &frame, brush);
+                frame = crate::dialog_style::inset(frame, 1);
+            }
             let _ = DeleteObject(brush.into());
         }
     } else {
-        unsafe {
-            let old_f = SelectObject(hdc, st.ui_font.into());
-            let _ = SetBkColor(hdc, COLORREF(0x0024_1E18));
-            let _ = SetTextColor(hdc, COLORREF(0x00B0_BAC8));
-            let mut wide: Vec<u16> = "等待拼接首帧...".encode_utf16().collect();
-            let mut rc = RECT {
+        crate::dialog_style::label(
+            hdc,
+            RECT {
                 left: pad,
                 top: header_h + pad,
                 right: cw - pad,
                 bottom: ch - pad,
-            };
-            let _ = DrawTextW(
-                hdc,
-                &mut wide,
-                &mut rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            SelectObject(hdc, old_f);
-        }
+            },
+            st.ui_font.handle,
+            skin.muted,
+            "等待拼接首帧...",
+            DT_CENTER,
+        );
     }
 
     unsafe {
@@ -1573,46 +1775,6 @@ unsafe fn paint_preview_window(hwnd: HWND, st: &SessionState<'_>) {
             let _ = DeleteDC(mem_dc);
         }
         let _ = EndPaint(hwnd, &ps);
-    }
-}
-
-fn monitor_work_area_for(pt: PhysicalPoint) -> PhysicalRect {
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x: pt.x, y: pt.y }, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return PhysicalRect::from_ltrb(
-                mi.rcWork.left,
-                mi.rcWork.top,
-                mi.rcWork.right,
-                mi.rcWork.bottom,
-            );
-        }
-    }
-    PhysicalRect::new(0, 0, 1920, 1040)
-}
-
-unsafe fn create_ui_font(height: i32, weight: i32) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Microsoft YaHei UI"),
-        )
     }
 }
 
@@ -1741,17 +1903,72 @@ mod tests {
     #[test]
     fn longshot_long_chords_keep_toolbar_buttons_visible() {
         let mut config = BuiltInShortcutsConfig::default();
-        let shortcuts = LongShotShortcuts::new(&config, |_| false);
-        assert_eq!(shortcuts.toolbar_layout(1920).0, TOOLBAR_SIZE);
+        let wide = OverlayMonitor {
+            work: PhysicalRect::new(0, 0, 1920, 1040),
+            dpi: 96,
+        };
+        let normal = LongShotShortcuts::new(&config, |_| false).toolbar_layout(wide);
         for (index, spec) in config.long_shot.values_mut().enumerate() {
             *spec = format!("Ctrl+Shift+Alt+Win+F{}", index + 1);
         }
         let shortcuts = LongShotShortcuts::new(&config, |_| false);
-        let (size, buttons) = shortcuts.toolbar_layout(800);
-        assert!(size.width <= 800 - 16 && size.height > TOOLBAR_SIZE.height);
-        for (_, _, rect) in buttons {
-            assert!(rect.right() <= size.width as i32 - 8);
-            assert!(rect.bottom() < size.height as i32 - 32);
+        let narrow = OverlayMonitor {
+            work: PhysicalRect::new(0, 0, 800, 600),
+            dpi: 96,
+        };
+        let layout = shortcuts.toolbar_layout(narrow);
+        assert!(layout.size.width <= 800 - 16 && layout.size.height > normal.size.height);
+        assert!(layout.controls[0].1.width > normal.controls[0].1.width);
+        assert!(
+            layout
+                .controls
+                .iter()
+                .all(|(_, r)| !r.intersects(layout.status))
+        );
+    }
+
+    #[test]
+    fn longshot_reflows_preview_and_controls_without_scaling_capture() {
+        let config = BuiltInShortcutsConfig::default();
+        let shortcuts = LongShotShortcuts::new(&config, |_| false);
+        for (width, height, dpi) in [
+            (320, 480, 96),
+            (640, 480, 192),
+            (800, 540, 144),
+            (800, 600, 288),
+            (1024, 720, 240),
+            (1280, 680, 120),
+            (3840, 2080, 192),
+        ] {
+            let work = PhysicalRect::new(-4000, -1200, width, height);
+            let monitor = OverlayMonitor { work, dpi };
+            let layout = shortcuts.toolbar_layout(monitor);
+            let client = PhysicalRect::new(0, 0, layout.size.width, layout.size.height);
+            assert_eq!(layout.status.intersection(client), Some(layout.status));
+            assert!(layout.status.height >= monitor.px(28) as u32);
+            for (i, (_, rect)) in layout.controls.iter().enumerate() {
+                assert_eq!(rect.intersection(client), Some(*rect));
+                assert!(rect.height >= monitor.px(28) as u32);
+                assert!(!rect.intersects(layout.status));
+                assert!(
+                    layout.controls[..i]
+                        .iter()
+                        .all(|(_, other)| !rect.intersects(*other))
+                );
+            }
+            for capture in [
+                work,
+                work.inflate(-20),
+                PhysicalRect::new(-3900, -1100, 120, 80),
+            ] {
+                let (border, preview, bar) = longshot_window_rects(capture, monitor, layout.size);
+                assert_eq!(border, capture.inflate(BORDER_PAD));
+                assert_eq!(bar.size(), layout.size);
+                assert_eq!(bar.intersection(work), Some(bar));
+                assert_eq!(preview.intersection(work), Some(preview));
+                assert!(!preview.intersects(bar));
+                assert!(preview.height >= monitor.px(32) as u32);
+            }
         }
     }
 

@@ -13,6 +13,9 @@
 //!   so 0 idle DLL overhead!) + high-resolution waitable timer so 60 FPS hits rock-solid **60 FPS**!
 //! - External global hotkey hooks (`Ctrl+Shift+R` stop, pause hotkey) via atomic HUD HWND messaging.
 
+use crate::longshot_ui::{
+    OverlayMonitor, ToolbarFont, ToolbarLayout, WM_REFLOW_TOOLBAR, place_window,
+};
 use capture_engine::CaptureSession;
 use core_types::{
     AppConfig, AudioMixConfig, FpsPreset, PhysicalPoint, PhysicalRect, RecordingMode,
@@ -32,12 +35,9 @@ use windows::Win32::Foundation::{
     WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, FillRect, GetMonitorInfoW, MonitorFromPoint, SelectObject,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, InvalidateRect, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    FF_DONTCARE, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{
@@ -49,17 +49,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, ReleaseCapture, SetCapture,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, IsChild, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, UpdateLayeredWindow, UpdateLayeredWindowIndirect, BM_GETCHECK,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetDlgItem,
+    GetMessageW, GetWindowLongPtrW, IsChild, KillTimer, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    UpdateLayeredWindowIndirect, BM_GETCHECK,
     BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT, HTTRANSPARENT, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    CB_SETCURSEL, CB_SETITEMHEIGHT, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT,
+    HTTRANSPARENT, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA,
     UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
-    WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
-    WM_SETFONT, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const BORDER_PAD: i32 = 5;
@@ -271,25 +273,50 @@ pub enum RecordingHudOutcome {
     Error(String),
 }
 
-/// Pure layout calculator for `(border_rect, hud_rect)` clamped inside monitor `work_area`.
+/// Each combo box occupies one row in height. Its drop list is sized separately.
+fn recording_layout(monitor: OverlayMonitor) -> ToolbarLayout<12> {
+    // Keep the longest captions ("取消倒计时" and "停止完成") readable even
+    // when three actions must share a row on a short, high-DPI display.
+    let short = monitor.work.height < monitor.px(240) as u32;
+    monitor.toolbar(
+        [
+            (ID_CB_FPS, 104),
+            (ID_CB_DELAY, 128),
+            (ID_CB_MODE, 152),
+            (ID_CHK_SYS_AUDIO, 80),
+            (ID_CHK_MIC_AUDIO, 80),
+            (ID_CHK_INPUT_HUD, 96),
+            (ID_CHK_WEBCAM, 130),
+            (ID_CHK_ANNOTATE, 114),
+            (ID_BTN_START_PAUSE, if short { 92 } else { 100 }),
+            (ID_BTN_STOP, if short { 76 } else { 92 }),
+            (ID_BTN_CLEAR_INK, if short { 76 } else { 92 }),
+            (ID_BTN_DISCARD, if short { 56 } else { 60 }),
+        ],
+        ID_BTN_START_PAUSE,
+        if monitor.work.height < monitor.px(300) as u32 {
+            200
+        } else {
+            440
+        },
+        0,
+    )
+}
+
+/// Default 96 DPI layout for callers that supply only physical rectangles.
 pub fn compute_recording_hud_rects(
     region: PhysicalRect,
     work_area: PhysicalRect,
 ) -> (PhysicalRect, PhysicalRect) {
-    let border_rect = region.inflate(BORDER_PAD);
-    let hud_w = 780u32.min(work_area.width.saturating_sub(16).max(360));
-    let hud_h = 84u32;
-    let hud_x = border_rect
-        .left()
-        .clamp(work_area.left() + 4, (work_area.right() - hud_w as i32 - 4).max(work_area.left()));
-    let hud_y = if work_area.bottom() - border_rect.bottom() >= (hud_h as i32) + 8 {
-        border_rect.bottom() + 8
-    } else if border_rect.top() - work_area.top() >= (hud_h as i32) + 8 {
-        border_rect.top() - (hud_h as i32) - 8
-    } else {
-        (work_area.bottom() - hud_h as i32 - 8).max(work_area.top())
+    let monitor = OverlayMonitor {
+        work: work_area,
+        dpi: 96,
     };
-    (border_rect, PhysicalRect::new(hud_x, hud_y, hud_w, hud_h))
+    let border = region.inflate(BORDER_PAD);
+    (
+        border,
+        monitor.position(border, recording_layout(monitor).size),
+    )
 }
 
 /// Format recording elapsed milliseconds as `MM:SS.d`.
@@ -691,7 +718,9 @@ impl CaptureWorkerHandle {
 
 struct HudState {
     region: PhysicalRect,
-    work_area: PhysicalRect,
+    monitor: OverlayMonitor,
+    layout: ToolbarLayout<12>,
+    ui_font: ToolbarFont,
     config: AppConfig,
     recovery_dir: PathBuf,
     quick_mp4_target: Option<PathBuf>,
@@ -741,6 +770,61 @@ struct HudState {
 }
 
 impl HudState {
+    fn apply_layout(&mut self, monitor: OverlayMonitor) {
+        let new_font = (self.monitor.dpi != monitor.dpi)
+            .then(|| ToolbarFont::new(&self.config.appearance.theme_font, monitor));
+        let font = new_font.as_ref().unwrap_or(&self.ui_font);
+        for (id, mut rect) in self.layout.controls {
+            let Ok(control) = (unsafe { GetDlgItem(Some(self.hud_hwnd), id as i32) }) else {
+                continue;
+            };
+            font.apply(control);
+            if matches!(id, ID_CB_FPS | ID_CB_DELAY | ID_CB_MODE) {
+                // A DROPDOWNLIST's window height includes its drop list. Only
+                // its selection field belongs to the toolbar row.
+                let field_h = (rect.height as i32 - monitor.px(6)).max(1);
+                unsafe {
+                    let _ = SendMessageW(
+                        control,
+                        CB_SETITEMHEIGHT,
+                        Some(WPARAM(usize::MAX)),
+                        Some(LPARAM(field_h as isize)),
+                    );
+                }
+                rect.height += (monitor.px(180) as u32).min(monitor.work.height / 2);
+            }
+            place_window(control, rect);
+        }
+        font.apply(self.lbl_status);
+        place_window(self.lbl_status, self.layout.status);
+        if let Some(font) = new_font {
+            self.ui_font = font;
+        }
+        self.monitor = monitor;
+        crate::dialog_style::style_toolbar(
+            self.hud_hwnd,
+            crate::dialog_style::is_dark(self.config.appearance.theme_mode),
+            &[ID_BTN_START_PAUSE],
+            monitor.dpi,
+        );
+        unsafe {
+            let _ = InvalidateRect(Some(self.hud_hwnd), None, true);
+        }
+    }
+
+    fn reposition(&mut self, monitor: OverlayMonitor, refresh: bool) {
+        let changed = refresh || monitor != self.monitor;
+        if changed {
+            self.layout = recording_layout(monitor);
+        }
+        let hud = monitor.position(self.region.inflate(BORDER_PAD), self.layout.size);
+        place_window(self.hud_hwnd, hud);
+        if changed {
+            self.apply_layout(monitor);
+            self.update_status_only();
+        }
+    }
+
     fn sync_controls_from_ui(&mut self) {
         unsafe {
             let fps_idx = SendMessageW(self.cb_fps, CB_GETCURSEL, None, None).0 as usize;
@@ -1152,19 +1236,34 @@ impl HudState {
     }
 
     fn update_status_only(&mut self) {
+        let width = self.layout.status.width;
         let status = match self.phase {
-            RecPhase::Ready => format!(
-                "就绪  {}×{}  |  点击“开始录制”或拖动边框微调区域",
-                self.region.width, self.region.height
-            ),
+            RecPhase::Ready => {
+                let size = format!("{}×{}", self.region.width, self.region.height);
+                self.ui_font.best_fit(
+                    width,
+                    [
+                        format!("就绪  {size}  |  点击“开始录制”或拖动边框微调区域"),
+                        format!("就绪  {size}  |  拖动边框微调区域"),
+                        format!("就绪  {size}"),
+                    ],
+                )
+            }
             RecPhase::Countdown => {
                 let rem = self
                     .countdown_until
                     .map(|t| t.saturating_duration_since(Instant::now()).as_secs_f32())
                     .unwrap_or(0.0);
-                format!("倒计时 {:.1} 秒后开始录制（Esc 取消）...", rem.max(0.0))
+                self.ui_font.best_fit(
+                    width,
+                    [
+                        format!("倒计时 {rem:.1} 秒后开始录制（Esc 取消）..."),
+                        format!("倒计时 {rem:.1} 秒 | Esc 取消"),
+                        format!("倒计时 {rem:.1} 秒"),
+                    ],
+                )
             }
-            RecPhase::Recording => {
+            RecPhase::Recording | RecPhase::Paused => {
                 let (ms, frames) = self
                     .worker
                     .as_ref()
@@ -1175,30 +1274,29 @@ impl HudState {
                         )
                     })
                     .unwrap_or((0, 0));
-                let ann_hint = if self.live_annotate { " | 标注画笔开" } else { "" };
-                format!(
-                    "● 录制中  {}  |  {} FPS  |  {} 帧{ann_hint}",
-                    format_elapsed_ms(ms),
-                    self.selected_fps.as_fps(),
-                    frames
-                )
-            }
-            RecPhase::Paused => {
-                let (ms, frames) = self
-                    .worker
-                    .as_ref()
-                    .map(|w| {
-                        (
-                            w.elapsed_ms.load(Ordering::Acquire),
-                            w.frame_count.load(Ordering::Acquire),
-                        )
-                    })
-                    .unwrap_or((0, 0));
-                format!(
-                    "❚❚ 已暂停  {}  |  {} 帧  |  点击“继续”恢复或“停止完成”",
-                    format_elapsed_ms(ms),
-                    frames
-                )
+                let elapsed = format_elapsed_ms(ms);
+                if self.phase == RecPhase::Paused {
+                    self.ui_font.best_fit(width, [
+                        format!("❚❚ 已暂停  {elapsed}  |  {frames} 帧  |  点击“继续”恢复或“停止完成”"),
+                        format!("已暂停  {elapsed}  |  {frames} 帧"),
+                        format!("已暂停  {elapsed}"),
+                    ])
+                } else {
+                    let ann_hint = if self.live_annotate {
+                        " | 标注画笔开"
+                    } else {
+                        ""
+                    };
+                    let fps = self.selected_fps.as_fps();
+                    self.ui_font.best_fit(
+                        width,
+                        [
+                            format!("● 录制中  {elapsed}  |  {fps} FPS  |  {frames} 帧{ann_hint}"),
+                            format!("录制中  {elapsed}  |  {fps} FPS{ann_hint}"),
+                            format!("录制中  {elapsed}"),
+                        ],
+                    )
+                }
             }
         };
         if status != self.last_status_text {
@@ -1275,13 +1373,16 @@ pub fn run_interactive_recording_hud(
         return RecordingHudOutcome::Error(e);
     }
 
-    let work_area = monitor_work_area_for(initial_region.center());
-    let (border_rect, hud_rect) = compute_recording_hud_rects(initial_region, work_area);
-    let ui_font = unsafe { create_ui_font(13, FW_NORMAL.0 as i32) };
+    let monitor = OverlayMonitor::for_region(initial_region);
+    let layout = recording_layout(monitor);
+    let border_rect = initial_region.inflate(BORDER_PAD);
+    let hud_rect = monitor.position(border_rect, layout.size);
 
     let mut state = HudState {
         region: initial_region,
-        work_area,
+        monitor,
+        layout,
+        ui_font: ToolbarFont::new(&config.appearance.theme_font, monitor),
         config: config.clone(),
         recovery_dir,
         quick_mp4_target,
@@ -1324,9 +1425,6 @@ pub fn run_interactive_recording_hud(
 
     let state_ptr = &mut state as *mut HudState as isize;
     let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
-        unsafe {
-            let _ = DeleteObject(ui_font.into());
-        }
         return RecordingHudOutcome::Error("GetModuleHandleW failed".into());
     };
 
@@ -1348,9 +1446,6 @@ pub fn run_interactive_recording_hud(
         .ok()
     };
     let Some(border_hwnd) = border_hwnd else {
-        unsafe {
-            let _ = DeleteObject(ui_font.into());
-        }
         return RecordingHudOutcome::Error("创建录屏边框窗口失败".into());
     };
 
@@ -1374,7 +1469,6 @@ pub fn run_interactive_recording_hud(
     let Some(hud_hwnd) = hud_hwnd else {
         unsafe {
             let _ = DestroyWindow(border_hwnd);
-            let _ = DeleteObject(ui_font.into());
         }
         return RecordingHudOutcome::Error("创建录屏控制栏窗口失败".into());
     };
@@ -1398,23 +1492,33 @@ pub fn run_interactive_recording_hud(
         SetWindowLongPtrW(border_hwnd, GWLP_USERDATA, state_ptr);
         SetWindowLongPtrW(hud_hwnd, GWLP_USERDATA, state_ptr);
 
-        let mk_combo = |id: u16, x: i32, y: i32, w: i32, h: i32, items: &[&str], sel: usize| -> HWND {
-            let cb = CreateWindowExW(
+        // Populate all native controls before sizing and styling them. Reflow
+        // changes only their bounds and font, preserving selections and state.
+        let child = |id: u16, class: PCWSTR, label: &str, style: WINDOW_STYLE| -> HWND {
+            let wide = to_wide(label);
+            CreateWindowExW(
                 Default::default(),
-                w!("COMBOBOX"),
-                PCWSTR::null(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                x,
-                y,
-                w,
-                h,
+                class,
+                PCWSTR(wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE | style,
+                0,
+                0,
+                0,
+                0,
                 Some(hud_hwnd),
                 Some(HMENU(id as usize as *mut _)),
                 Some(hinst.into()),
                 None,
             )
-            .unwrap_or_default();
-            let _ = SendMessageW(cb, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
+            .unwrap_or_default()
+        };
+        let mk_combo = |id: u16, items: &[&str], sel: usize| -> HWND {
+            let cb = child(
+                id,
+                w!("COMBOBOX"),
+                "",
+                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            );
             for item in items {
                 let w = to_wide(item);
                 let _ = SendMessageW(cb, CB_ADDSTRING, None, Some(LPARAM(w.as_ptr() as isize)));
@@ -1422,105 +1526,38 @@ pub fn run_interactive_recording_hud(
             let _ = SendMessageW(cb, CB_SETCURSEL, Some(WPARAM(sel)), None);
             cb
         };
-
-        let mk_chk = |id: u16, label: &str, x: i32, y: i32, w: i32, checked: bool| -> HWND {
-            let wl = to_wide(label);
-            let chk = CreateWindowExW(
-                Default::default(),
+        let mk_chk = |id: u16, label: &str, checked: bool| -> HWND {
+            let chk = child(
+                id,
                 w!("BUTTON"),
-                PCWSTR(wl.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                x,
-                y,
-                w,
-                24,
-                Some(hud_hwnd),
-                Some(HMENU(id as usize as *mut _)),
-                Some(hinst.into()),
-                None,
-            )
-            .unwrap_or_default();
-            let _ = SendMessageW(chk, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
-            let _ = SendMessageW(
-                chk,
-                BM_SETCHECK,
-                Some(WPARAM(if checked { 1 } else { 0 })),
-                None,
+                label,
+                WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
             );
+            let _ = SendMessageW(chk, BM_SETCHECK, Some(WPARAM(usize::from(checked))), None);
             chk
         };
-
-        let mk_btn = |id: u16, label: &str, x: i32, y: i32, w: i32| -> HWND {
-            let wl = to_wide(label);
-            let btn = CreateWindowExW(
-                Default::default(),
-                w!("BUTTON"),
-                PCWSTR(wl.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                x,
-                y,
-                w,
-                28,
-                Some(hud_hwnd),
-                Some(HMENU(id as usize as *mut _)),
-                Some(hinst.into()),
-                None,
-            )
-            .unwrap_or_default();
-            let _ = SendMessageW(btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
-            btn
+        let mk_btn = |id: u16, label: &str| {
+            child(id, w!("BUTTON"), label, WINDOW_STYLE(BS_PUSHBUTTON as u32))
         };
 
-        // Row 1: FPS, Delay, Mode, Audio/HUD/Cam/Annotate toggles
         let fps_labels: Vec<&str> = FPS_PRESETS.iter().map(|(_, s)| *s).collect();
         let delay_labels: Vec<&str> = DELAY_OPTIONS.iter().map(|(_, s)| *s).collect();
         let mode_labels = ["普通可剪辑", "快速 MP4 直录"];
-        let mut x = 8;
-        state.cb_fps = mk_combo(ID_CB_FPS, x, 8, 76, 160, &fps_labels, 2); // 24 FPS default
-        x += 80;
-        state.cb_delay = mk_combo(ID_CB_DELAY, x, 8, 86, 180, &delay_labels, 0);
-        x += 90;
+        state.cb_fps = mk_combo(ID_CB_FPS, &fps_labels, 2); // 24 FPS default
+        state.cb_delay = mk_combo(ID_CB_DELAY, &delay_labels, 0);
         let init_mode_sel = usize::from(initial_mode == RecordingMode::QuickDirectMp4);
-        state.cb_mode = mk_combo(ID_CB_MODE, x, 8, 114, 120, &mode_labels, init_mode_sel);
-        x += 120;
-        state.chk_sys = mk_chk(ID_CHK_SYS_AUDIO, "系统音", x, 9, 68, true);
-        x += 70;
-        state.chk_mic = mk_chk(ID_CHK_MIC_AUDIO, "麦克风", x, 9, 68, false);
-        x += 70;
-        state.chk_input = mk_chk(ID_CHK_INPUT_HUD, "键鼠动画", x, 9, 80, true);
-        x += 82;
-        state.chk_cam = mk_chk(ID_CHK_WEBCAM, "摄像头画中画", x, 9, 108, false);
-        x += 110;
-        state.chk_annotate = mk_chk(ID_CHK_ANNOTATE, "边录边标注", x, 9, 96, false);
-
-        // Row 2: Action buttons + live elapsed timer status
-        state.btn_start_pause = mk_btn(ID_BTN_START_PAUSE, "开始录制", 8, 44, 84);
-        state.btn_stop = mk_btn(ID_BTN_STOP, "停止完成", 96, 44, 80);
-        state.btn_clear_ink = mk_btn(ID_BTN_CLEAR_INK, "清除标注", 180, 44, 76);
-        let _ = mk_btn(ID_BTN_DISCARD, "放弃", 260, 44, 56);
-
-        let st_w = to_wide("就绪");
-        state.lbl_status = CreateWindowExW(
-            Default::default(),
-            w!("STATIC"),
-            PCWSTR(st_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            326,
-            49,
-            (hud_rect.width as i32 - 334).max(120),
-            22,
-            Some(hud_hwnd),
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap_or_default();
-        let _ = SendMessageW(
-            state.lbl_status,
-            WM_SETFONT,
-            Some(WPARAM(ui_font.0 as usize)),
-            Some(LPARAM(1)),
-        );
+        state.cb_mode = mk_combo(ID_CB_MODE, &mode_labels, init_mode_sel);
+        state.chk_sys = mk_chk(ID_CHK_SYS_AUDIO, "系统音", true);
+        state.chk_mic = mk_chk(ID_CHK_MIC_AUDIO, "麦克风", false);
+        state.chk_input = mk_chk(ID_CHK_INPUT_HUD, "键鼠动画", true);
+        state.chk_cam = mk_chk(ID_CHK_WEBCAM, "摄像头画中画", false);
+        state.chk_annotate = mk_chk(ID_CHK_ANNOTATE, "边录边标注", false);
+        state.btn_start_pause = mk_btn(ID_BTN_START_PAUSE, "开始录制");
+        state.btn_stop = mk_btn(ID_BTN_STOP, "停止完成");
+        state.btn_clear_ink = mk_btn(ID_BTN_CLEAR_INK, "清除标注");
+        let _ = mk_btn(ID_BTN_DISCARD, "放弃");
+        state.lbl_status = child(0, w!("STATIC"), "就绪", WINDOW_STYLE(0));
+        state.apply_layout(monitor);
 
         let _ = ShowWindow(border_hwnd, SW_SHOWNOACTIVATE);
         let _ = ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE);
@@ -1583,9 +1620,6 @@ pub fn run_interactive_recording_hud(
         SetWindowLongPtrW(hud_hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hud_hwnd);
         let _ = DestroyWindow(border_hwnd);
-        if !ui_font.is_invalid() {
-            let _ = DeleteObject(ui_font.into());
-        }
     }
 
     state.outcome.unwrap_or(RecordingHudOutcome::Discarded)
@@ -1692,7 +1726,7 @@ unsafe extern "system" fn rec_border_wnd_proc(
                     st.drag_start_region.width,
                     st.drag_start_region.height,
                 );
-                let (b, h) = compute_recording_hud_rects(st.region, st.work_area);
+                let b = st.region.inflate(BORDER_PAD);
                 unsafe {
                     // Pure SetWindowPos move with SWP_NOZORDER — ZERO 33 MiB DIB rebuilds!
                     let _ = SetWindowPos(
@@ -1704,17 +1738,8 @@ unsafe extern "system" fn rec_border_wnd_proc(
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    let _ = SetWindowPos(
-                        st.hud_hwnd,
-                        None,
-                        h.x,
-                        h.y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
                 }
-                st.update_status_only();
+                st.reposition(OverlayMonitor::for_region(st.region), false);
             }
             LRESULT(0)
         }
@@ -1803,15 +1828,14 @@ unsafe extern "system" fn rec_hud_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {
             unsafe {
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let bg = CreateSolidBrush(COLORREF(0x00F4_F6FA));
-                let _ = FillRect(hdc, &ps.rcPaint, bg);
-                let _ = DeleteObject(bg.into());
-                let _ = EndPaint(hwnd, &ps);
+                let _ = PostMessageW(Some(hwnd), WM_REFLOW_TOOLBAR, WPARAM(0), LPARAM(0));
             }
+            LRESULT(0)
+        }
+        WM_REFLOW_TOOLBAR => {
+            st.reposition(OverlayMonitor::for_region(st.region), true);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1919,46 +1943,6 @@ unsafe fn present_cached_border_dib(
     }
 }
 
-fn monitor_work_area_for(pt: PhysicalPoint) -> PhysicalRect {
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x: pt.x, y: pt.y }, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return PhysicalRect::from_ltrb(
-                mi.rcWork.left,
-                mi.rcWork.top,
-                mi.rcWork.right,
-                mi.rcWork.bottom,
-            );
-        }
-    }
-    PhysicalRect::new(0, 0, 1920, 1040)
-}
-
-unsafe fn create_ui_font(height: i32, weight: i32) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Microsoft YaHei UI"),
-        )
-    }
-}
-
 unsafe fn set_ctrl_text(hwnd: HWND, text: &str) {
     if hwnd.is_invalid() {
         return;
@@ -1976,6 +1960,58 @@ fn to_wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_hud_reflows_all_controls_and_status_at_monitor_dpi() {
+        for (width, height, dpi) in [
+            (300, 520, 96),
+            (640, 480, 192),
+            (800, 600, 144),
+            (800, 600, 288),
+            (1024, 720, 240),
+            (1280, 680, 120),
+            (3840, 2080, 192),
+        ] {
+            let work = PhysicalRect::new(-4100, -1200, width, height);
+            let monitor = OverlayMonitor { work, dpi };
+            let layout = recording_layout(monitor);
+            let region = PhysicalRect::new(work.right() - 101, work.bottom() - 80, 100, 80);
+            let border = region.inflate(BORDER_PAD);
+            let hud = monitor.position(border, layout.size);
+            assert_eq!(hud.intersection(work), Some(hud));
+            assert_eq!(hud.size(), layout.size);
+            if border.top() - work.top() >= hud.height as i32 + monitor.px(8) {
+                assert!(hud.bottom() <= border.top());
+            }
+            let client = PhysicalRect::new(0, 0, hud.width, hud.height);
+            assert_eq!(layout.status.intersection(client), Some(layout.status));
+            assert!(layout.status.width >= monitor.px(200) as u32);
+            assert!(layout.status.height >= monitor.px(28) as u32);
+            for (i, (_, rect)) in layout.controls.iter().enumerate() {
+                assert_eq!(rect.intersection(client), Some(*rect));
+                assert!(rect.height >= monitor.px(28) as u32);
+                assert!(!rect.intersects(layout.status));
+                assert!(
+                    layout.controls[..i]
+                        .iter()
+                        .all(|(_, other)| !rect.intersects(*other))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recording_dpi_scales_controls_but_preserves_physical_border() {
+        let region = PhysicalRect::new(-1000, -500, 720, 360);
+        let work = PhysicalRect::new(-3840, -1080, 3840, 2160);
+        let (border, normal) = compute_recording_hud_rects(region, work);
+        let monitor = OverlayMonitor { work, dpi: 192 };
+        let large = monitor.position(border, recording_layout(monitor).size);
+        assert_eq!(border, region.inflate(BORDER_PAD));
+        assert_eq!(large.width, 2 * normal.width);
+        assert_eq!(large.height, 2 * normal.height);
+        assert_eq!(large.top(), border.bottom() + monitor.px(8));
+    }
 
     #[test]
     fn recording_hud_layout_timer_webcam_and_ink() {
