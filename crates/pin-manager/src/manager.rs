@@ -262,6 +262,11 @@ impl PinManager {
         self.notify_target.set(hwnd, msg_id);
     }
 
+    /// A failed Win32 post needs one direct drain at the next host dispatch.
+    pub fn missed_input_wakeup(&self) -> bool {
+        self.notify_target.delivery_failed()
+    }
+
     /// Clear the host wakeup target (call on shutdown).
     pub fn clear_event_notify_hwnd(&mut self) {
         self.notify_target.clear();

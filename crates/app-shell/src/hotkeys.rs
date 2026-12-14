@@ -6,8 +6,8 @@
 use core_types::config::{
     ActionShortcutEntry, BuiltInShortcutsConfig, ShortcutsAndActionsSettings,
 };
-use crossbeam_channel::bounded;
-use parking_lot::Mutex;
+use crossbeam_channel::{bounded, Sender};
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -40,8 +40,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// Custom window message posted by the lazy `WH_KEYBOARD_LL` fallback hook when a conflicted
 /// hotkey (such as `PrtSc` owned by Windows 11 Snipping Tool or `Win+Shift+S`) is triggered.
-/// `wparam` carries the registered hotkey `id` (same ID space as `WM_HOTKEY`).
+/// `wparam` carries the action ID resolved by the same table as `WM_HOTKEY`.
 pub const WM_APP_LL_HOTKEY: u32 = WM_APP + 25;
+
+// Private messages can use IDs above the Win32 RegisterHotKey range. Never reset
+// these on unregister: an old WM_APP_LL_HOTKEY may still be queued in the shell.
+const FIRST_LL_ID: i32 = 0x1_0000;
 
 const PRTSC_REG_SUBKEY: &str = r"Control Panel\Keyboard";
 const PRTSC_REG_VALUE: &str = "PrintScreenKeyForSnippingEnabled";
@@ -344,22 +348,160 @@ pub fn match_ll_binding(
     })
 }
 
-struct LlHookShared {
-    notify_hwnd: isize,
-    bindings: Vec<LlHotkeyBinding>,
-    disabled: bool,
-    pressed_vks: [bool; 256],
+// Windows delivers low-level hooks on the installing thread. Give each worker its
+// own queue and lifetime, including when startup fails or times out.
+pub(crate) struct MessageThread {
+    thread_id: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
 }
 
-static LL_HOOK_STATE: Mutex<Option<Arc<Mutex<LlHookShared>>>> = Mutex::new(None);
-static LL_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+impl MessageThread {
+    pub(crate) fn start(
+        builder: thread::Builder,
+        name: &'static str,
+        run: impl FnOnce(&AtomicBool, Sender<Result<(), String>>) + Send + 'static,
+    ) -> Result<Self, String> {
+        let (ready_tx, ready_rx) = bounded(1);
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let tid = Arc::clone(&thread_id);
+        let stopping = Arc::clone(&stop);
+        let join = builder
+            .spawn(move || {
+                let mut msg = MSG::default();
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+                    tid.store(GetCurrentThreadId(), Ordering::SeqCst);
+                }
+                // Paired with Drop: either the queue is visible to the caller, or
+                // cancellation is visible before the worker can enter GetMessageW.
+                if !stopping.load(Ordering::SeqCst) {
+                    run(&stopping, ready_tx);
+                }
+                tid.store(0, Ordering::Release);
+            })
+            .map_err(|e| format!("启动{name}线程失败: {e}"))?;
+        let worker = Self {
+            thread_id,
+            stop,
+            join: Some(join),
+        };
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| format!("{name}线程初始化超时"))??;
+        Ok(worker)
+    }
+
+    pub(crate) fn post(&self, message: u32) -> bool {
+        let tid = self.thread_id.load(Ordering::SeqCst);
+        tid != 0 && unsafe { PostThreadMessageW(tid, message, WPARAM(0), LPARAM(0)).is_ok() }
+    }
+
+    fn is_running(&self) -> bool {
+        self.thread_id.load(Ordering::Acquire) != 0
+            && self.join.as_ref().is_some_and(|thread| !thread.is_finished())
+    }
+}
+
+impl Drop for MessageThread {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            if !join.is_finished() {
+                self.post(WM_QUIT);
+            }
+            let _ = join.join();
+        }
+    }
+}
+
+struct LlBindings {
+    entries: Vec<LlHotkeyBinding>,
+    candidates: [bool; 256],
+    disabled: AtomicBool,
+}
+
+impl LlBindings {
+    fn new(entries: Vec<LlHotkeyBinding>, disabled: bool) -> Self {
+        let mut candidates = [false; 256];
+        for entry in &entries {
+            if let Some(candidate) = candidates.get_mut(entry.parsed.vk as usize) {
+                *candidate = true;
+            }
+        }
+        Self {
+            entries,
+            candidates,
+            disabled: AtomicBool::new(disabled),
+        }
+    }
+}
+
+struct LlHookState {
+    notify_hwnd: isize,
+    bindings: Arc<LlBindings>,
+    pressed: [Cell<bool>; 256],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LlDecision {
+    Pass,
+    Swallow,
+    Trigger(LlHotkeyBinding),
+}
+
+impl LlHookState {
+    fn new(notify_hwnd: isize, bindings: Arc<LlBindings>) -> Self {
+        Self {
+            notify_hwnd,
+            bindings,
+            pressed: [const { Cell::new(false) }; 256],
+        }
+    }
+
+    fn handle_key(
+        &self,
+        vk: u32,
+        is_up: bool,
+        modifiers: impl FnOnce() -> (bool, bool, bool, bool),
+    ) -> LlDecision {
+        if !self.bindings.candidates.get(vk as usize).copied().unwrap_or(false) {
+            return LlDecision::Pass;
+        }
+        let pressed = &self.pressed[vk as usize];
+        // Preserve the paired release even if disabled or modifiers changed mid-press.
+        if is_up {
+            return if pressed.replace(false) {
+                LlDecision::Swallow
+            } else {
+                LlDecision::Pass
+            };
+        }
+        // A swallowed key's auto-repeat must not leak into the foreground app
+        // when a modifier is released or the binding is disabled mid-press.
+        if pressed.get() {
+            return LlDecision::Swallow;
+        }
+        if self.bindings.disabled.load(Ordering::Acquire) {
+            return LlDecision::Pass;
+        }
+        let (ctrl, shift, alt, win) = modifiers();
+        let Some(binding) = match_ll_binding(&self.bindings.entries, vk, ctrl, shift, alt, win) else {
+            return LlDecision::Pass;
+        };
+        pressed.set(true);
+        LlDecision::Trigger(binding)
+    }
+}
+
+thread_local! {
+    static LL_HOOK_STATE: OnceCell<LlHookState> = const { OnceCell::new() };
+}
 
 struct KeyboardLlFallback {
-    thread_id: Arc<AtomicU32>,
-    stop_flag: Arc<AtomicBool>,
-    exited_flag: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
-    shared: Arc<Mutex<LlHookShared>>,
+    worker: MessageThread,
+    bindings: Arc<LlBindings>,
 }
 
 impl KeyboardLlFallback {
@@ -368,118 +510,42 @@ impl KeyboardLlFallback {
         bindings: Vec<LlHotkeyBinding>,
         disabled: bool,
     ) -> Result<Self, String> {
-        let shared = Arc::new(Mutex::new(LlHookShared {
-            notify_hwnd: notify_hwnd.0 as isize,
-            bindings,
-            disabled,
-            pressed_vks: [false; 256],
-        }));
-        *LL_HOOK_STATE.lock() = Some(Arc::clone(&shared));
-        LL_HOOK_ACTIVE.store(true, Ordering::Release);
-
-        let thread_id = Arc::new(AtomicU32::new(0));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let exited_flag = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = bounded::<Result<(), String>>(1);
-
-        let tid_c = Arc::clone(&thread_id);
-        let stop_c = Arc::clone(&stop_flag);
-        let exit_c = Arc::clone(&exited_flag);
-
-        let join = thread::Builder::new()
-            .name("swiftpin-hotkey-ll".into())
-            .spawn(move || {
-                struct ExitGuard(Arc<AtomicBool>);
-                impl Drop for ExitGuard {
-                    fn drop(&mut self) {
-                        LL_HOOK_ACTIVE.store(false, Ordering::Release);
-                        self.0.store(true, Ordering::Release);
+        let bindings = Arc::new(LlBindings::new(bindings, disabled));
+        let state = LlHookState::new(notify_hwnd.0 as isize, Arc::clone(&bindings));
+        let worker = MessageThread::start(
+            thread::Builder::new().name("swiftpin-hotkey-ll".into()),
+            "低级键盘钩子",
+            move |stop, ready_tx| unsafe {
+                LL_HOOK_STATE.with(|slot| {
+                    let _ = slot.set(state);
+                });
+                let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), None, 0) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("安装低级键盘钩子失败: {e}")));
+                        return;
                     }
+                };
+                let _ = ready_tx.send(Ok(()));
+                let mut msg = MSG::default();
+                while !stop.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
-                let _guard = ExitGuard(exit_c);
-
-                unsafe {
-                    let tid = GetCurrentThreadId();
-                    tid_c.store(tid, Ordering::Release);
-
-                    // Allocate thread message queue BEFORE signaling readiness (zero shutdown race!)
-                    let mut msg = MSG::default();
-                    let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
-
-                    let hook =
-                        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), None, 0) {
-                            Ok(h) => h,
-                            Err(e) => {
-                                let _ = ready_tx.send(Err(format!("安装低级键盘钩子失败: {e}")));
-                                return;
-                            }
-                        };
-                    let _ = ready_tx.send(Ok(()));
-
-                    while !stop_c.load(Ordering::Acquire) {
-                        let ret = GetMessageW(&mut msg, None, 0, 0).0;
-                        if ret <= 0 {
-                            break;
-                        }
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    let _ = UnhookWindowsHookEx(hook);
-                }
-            })
-            .map_err(|e| format!("启动低级键盘钩子线程失败: {e}"))?;
-
-        match ready_rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(())) => Ok(Self {
-                thread_id,
-                stop_flag,
-                exited_flag,
-                join: Some(join),
-                shared,
-            }),
-            Ok(Err(e)) => {
-                LL_HOOK_ACTIVE.store(false, Ordering::Release);
-                *LL_HOOK_STATE.lock() = None;
-                let _ = join.join();
-                Err(e)
-            }
-            Err(_) => {
-                LL_HOOK_ACTIVE.store(false, Ordering::Release);
-                *LL_HOOK_STATE.lock() = None;
-                Err("低级键盘钩子初始化超时".into())
-            }
-        }
+                let _ = UnhookWindowsHookEx(hook);
+            },
+        )?;
+        Ok(Self { worker, bindings })
     }
 
     fn set_disabled(&self, disabled: bool) {
-        self.shared.lock().disabled = disabled;
-    }
-
-    fn stop_inner(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        LL_HOOK_ACTIVE.store(false, Ordering::Release);
-        let tid = self.thread_id.load(Ordering::Acquire);
-        if tid != 0 {
-            for _ in 0..20 {
-                if self.exited_flag.load(Ordering::Acquire) {
-                    break;
-                }
-                unsafe {
-                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-        *LL_HOOK_STATE.lock() = None;
+        self.bindings.disabled.store(disabled, Ordering::Release);
     }
 }
 
 impl Drop for KeyboardLlFallback {
     fn drop(&mut self) {
-        self.stop_inner();
+        self.set_disabled(true);
     }
 }
 
@@ -502,59 +568,49 @@ fn suppress_win_start_menu_ll() {
     }
 }
 
+fn current_ll_modifiers() -> (bool, bool, bool, bool) {
+    let down = |vk: VIRTUAL_KEY| unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 };
+    (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU), down(VK_LWIN) || down(VK_RWIN))
+}
+
 unsafe extern "system" fn keyboard_ll_proc(
     code: i32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && LL_HOOK_ACTIVE.load(Ordering::Relaxed) && lparam.0 != 0 {
-        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        // Ignore injected synthetic events to avoid recursion or swallowing SendInput!
-        if (info.flags.0 & LLKHF_INJECTED.0) == 0 {
-            let vk = info.vkCode;
-            let msg = wparam.0 as u32;
-            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-
-            if (is_down || is_up) && vk < 256 {
-                if let Some(shared_arc) = LL_HOOK_STATE.lock().as_ref().cloned() {
-                    let mut st = shared_arc.lock();
-                    if is_up {
-                        if st.pressed_vks[vk as usize] {
-                            st.pressed_vks[vk as usize] = false;
-                            // Swallow paired keyup for a key we swallowed on keydown!
-                            return LRESULT(1);
+    if code >= 0 && lparam.0 != 0 {
+        let msg = wparam.0 as u32;
+        if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+            let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            if info.flags.0 & LLKHF_INJECTED.0 == 0 {
+                let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+                let (decision, hwnd) = LL_HOOK_STATE.with(|slot| {
+                    let Some(state) = slot.get() else {
+                        return (LlDecision::Pass, 0);
+                    };
+                    (
+                        state.handle_key(info.vkCode, is_up, current_ll_modifiers),
+                        state.notify_hwnd,
+                    )
+                });
+                match decision {
+                    LlDecision::Pass => {}
+                    LlDecision::Swallow => return LRESULT(1),
+                    LlDecision::Trigger(binding) => {
+                        if binding.parsed.win() {
+                            suppress_win_start_menu_ll();
                         }
-                    } else if is_down && !st.disabled {
-                        let down =
-                            |k: i32| unsafe { (GetAsyncKeyState(k) as u16 & 0x8000) != 0 };
-                        let ctrl = down(VK_CONTROL.0 as i32);
-                        let shift = down(VK_SHIFT.0 as i32);
-                        let alt = down(VK_MENU.0 as i32);
-                        let win = down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32);
-
-                        if let Some(binding) = match_ll_binding(&st.bindings, vk, ctrl, shift, alt, win)
-                        {
-                            let already_held = st.pressed_vks[vk as usize];
-                            st.pressed_vks[vk as usize] = true;
-                            if !already_held {
-                                if binding.parsed.win() {
-                                    suppress_win_start_menu_ll();
-                                }
-                                if st.notify_hwnd != 0 {
-                                    unsafe {
-                                        let _ = PostMessageW(
-                                            Some(HWND(st.notify_hwnd as *mut _)),
-                                            WM_APP_LL_HOTKEY,
-                                            WPARAM(binding.id as usize),
-                                            LPARAM(0),
-                                        );
-                                    }
-                                }
+                        if hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd as *mut _)),
+                                    WM_APP_LL_HOTKEY,
+                                    WPARAM(binding.id as usize),
+                                    LPARAM(0),
+                                );
                             }
-                            // Swallow key so Windows Snipping Tool / Explorer / OneDrive never steals it!
-                            return LRESULT(1);
                         }
+                        return LRESULT(1);
                     }
                 }
             }
@@ -590,6 +646,7 @@ pub struct HotkeyManager {
     register_ids: Vec<i32>,
     ll_fallback: Option<KeyboardLlFallback>,
     next_id: i32,
+    next_ll_id: i32,
     pub disabled: bool,
 }
 
@@ -601,12 +658,13 @@ impl HotkeyManager {
             register_ids: Vec::new(),
             ll_fallback: None,
             next_id: 100,
+            next_ll_id: FIRST_LL_ID,
             disabled: false,
         }
     }
 
     pub fn is_ll_fallback_active(&self) -> bool {
-        self.ll_fallback.is_some()
+        self.ll_fallback.as_ref().is_some_and(|ll| ll.worker.is_running())
     }
 
     pub fn hotkey_id_for_action(&self, action_id: &str) -> Option<i32> {
@@ -623,27 +681,53 @@ impl HotkeyManager {
     }
 
     pub fn unregister_all(&mut self) {
+        // The settings recorder needs the hook fully removed, including held-key state.
         self.ll_fallback = None;
+        self.clear_registrations();
+    }
+
+    fn clear_registrations(&mut self) -> HashMap<i32, ActionShortcutEntry> {
         for id in self.register_ids.drain(..) {
             unsafe {
                 let _ = UnregisterHotKey(Some(self.hwnd), id);
             }
         }
-        self.id_to_action.clear();
-        // Reset hotkey ID counter so repeated reloads never exceed Win32's 0xBFFF limit!
+        // Only the native registrations have Win32's 0xBFFF limit.
         self.next_id = 100;
+        std::mem::take(&mut self.id_to_action)
+    }
+
+    fn ll_binding_for_reload(
+        &mut self,
+        index: usize,
+        parsed: ParsedHotkey,
+        action: &ActionShortcutEntry,
+        previous: &HashMap<i32, ActionShortcutEntry>,
+    ) -> LlHotkeyBinding {
+        if let Some(ll) = &self.ll_fallback {
+            if let Some(binding) = ll.bindings.entries.get(index) {
+                if binding.parsed == parsed && previous.get(&binding.id) == Some(action) {
+                    return *binding;
+                }
+            }
+        }
+        let id = self.next_ll_id;
+        self.next_ll_id = id.checked_add(1).unwrap_or(FIRST_LL_ID);
+        LlHotkeyBinding { id, parsed }
     }
 
     pub fn reload(&mut self, settings: &ShortcutsAndActionsSettings) -> HotkeyRegistrationReport {
-        self.unregister_all();
+        // Pause dispatch while rebuilding the ID map. Only an unchanged, live
+        // fallback may be reused. Explicit unregister_all always joins it.
+        if let Some(ll) = &self.ll_fallback {
+            ll.set_disabled(true);
+        }
+        let previous = self.clear_registrations();
         let mut report = HotkeyRegistrationReport::default();
         let mut ll_candidates: Vec<(LlHotkeyBinding, ActionShortcutEntry, String)> = Vec::new();
-        let win11_claims_prtsc = query_win11_prtsc_snipping_enabled();
+        let mut win11_claims_prtsc = None;
 
         for action in &settings.actions {
-            if action.id == "capture_prtsc" && !settings.intercept_print_screen {
-                continue;
-            }
             let Some(hk_str) = action.hotkey.as_deref().map(str::trim).filter(|s| !s.is_empty())
             else {
                 continue;
@@ -655,12 +739,16 @@ impl HotkeyManager {
                 continue;
             };
 
+            let is_prtsc = parsed.vk == VK_SNAPSHOT.0 as u32;
+            if is_prtsc && action.id == "capture_prtsc" && !settings.intercept_print_screen {
+                continue;
+            }
             let id = self.next_id;
             self.next_id += 1;
 
-            let is_prtsc = parsed.vk == VK_SNAPSHOT.0 as u32;
-            let force_ll_for_prtsc =
-                is_prtsc && settings.intercept_print_screen && win11_claims_prtsc;
+            let force_ll_for_prtsc = is_prtsc
+                && settings.intercept_print_screen
+                && *win11_claims_prtsc.get_or_insert_with(query_win11_prtsc_snipping_enabled);
 
             if !force_ll_for_prtsc {
                 let ok = unsafe {
@@ -686,31 +774,39 @@ impl HotkeyManager {
             let eligible_for_ll = !self.hwnd.is_invalid()
                 && is_ll_fallback_eligible(parsed, settings.intercept_print_screen);
             if eligible_for_ll {
-                ll_candidates.push((
-                    LlHotkeyBinding { id, parsed },
-                    action.clone(),
-                    hk_str.to_string(),
-                ));
+                let binding = self.ll_binding_for_reload(
+                    ll_candidates.len(),
+                    parsed,
+                    action,
+                    &previous,
+                );
+                ll_candidates.push((binding, action.clone(), hk_str.to_string()));
             } else {
                 report.conflicts.push((action.id.clone(), hk_str.to_string()));
             }
         }
 
-        if !ll_candidates.is_empty() {
-            let bindings: Vec<LlHotkeyBinding> = ll_candidates.iter().map(|(b, _, _)| *b).collect();
-            match KeyboardLlFallback::start(self.hwnd, bindings, self.disabled) {
-                Ok(hook) => {
-                    self.ll_fallback = Some(hook);
-                    for (binding, action, _) in ll_candidates {
-                        self.id_to_action.insert(binding.id, action);
-                        report.registered += 1;
-                        report.ll_fallback_count += 1;
-                    }
+        if ll_candidates.is_empty() {
+            self.ll_fallback = None;
+        } else {
+            let bindings: Vec<_> = ll_candidates.iter().map(|(b, _, _)| *b).collect();
+            let reuse = self.ll_fallback.as_ref().is_some_and(|ll| {
+                ll.worker.is_running() && ll.bindings.entries == bindings
+            });
+            if !reuse {
+                self.ll_fallback = None;
+                self.ll_fallback = KeyboardLlFallback::start(self.hwnd, bindings, true).ok();
+            }
+            if let Some(ll) = &self.ll_fallback {
+                for (binding, action, _) in ll_candidates {
+                    self.id_to_action.insert(binding.id, action);
+                    report.registered += 1;
+                    report.ll_fallback_count += 1;
                 }
-                Err(_) => {
-                    for (_, action, spec) in ll_candidates {
-                        report.conflicts.push((action.id, spec));
-                    }
+                ll.set_disabled(self.disabled);
+            } else {
+                for (_, action, spec) in ll_candidates {
+                    report.conflicts.push((action.id, spec));
                 }
             }
         }
@@ -909,6 +1005,36 @@ mod tests {
         assert!(is_ll_fallback_eligible(wss, true));
         assert!(is_ll_fallback_eligible(wss, false));
         assert!(!is_ll_fallback_eligible(ctrl1, true));
+    }
+
+    #[test]
+    fn hook_pairs_releases_without_querying_modifiers_on_unrelated_keys() {
+        let binding = LlHotkeyBinding { id: 103, parsed: parse_hotkey("Win+Shift+S").unwrap() };
+        let state = LlHookState::new(0, Arc::new(LlBindings::new(vec![binding], false)));
+        let key = binding.parsed.vk;
+        let unused = || panic!("unexpected modifier lookup");
+        assert_eq!(state.handle_key(0x41, false, unused), LlDecision::Pass);
+        assert_eq!(state.handle_key(key, false, || (false, true, false, true)), LlDecision::Trigger(binding));
+        state.bindings.disabled.store(true, Ordering::Release);
+        assert_eq!(state.handle_key(key, false, unused), LlDecision::Swallow);
+        assert_eq!(state.handle_key(key, true, unused), LlDecision::Swallow);
+        assert_eq!(state.handle_key(key, false, unused), LlDecision::Pass);
+        assert_eq!(state.handle_key(key, true, unused), LlDecision::Pass);
+    }
+
+    #[test]
+    fn message_worker_shutdown_wakes_its_own_queue_and_joins() {
+        let (done, rx) = bounded(1);
+        let worker = MessageThread::start(thread::Builder::new(), "test", move |stop, ready| {
+            ready.send(Ok(())).unwrap();
+            let mut msg = MSG::default();
+            while !stop.load(Ordering::Acquire)
+                && unsafe { GetMessageW(&mut msg, None, 0, 0).0 } > 0 {}
+            done.send(true).unwrap();
+        }).unwrap();
+        assert!(worker.is_running());
+        drop(worker);
+        assert_eq!(rx.try_recv(), Ok(true));
     }
 
     #[test]

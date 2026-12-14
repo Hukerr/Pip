@@ -2246,6 +2246,31 @@ fn make_test_primary_monitor() -> MonitorInfo {
 }
 
 #[test]
+fn remapped_overlay_controls_ignore_old_keys_and_release_refresh() {
+    let mut cfg = AppConfig::default();
+    cfg.builtin_shortcuts.screenshot.insert("toggle_toolbar".into(), "F6".into());
+    cfg.builtin_shortcuts.screenshot.insert("refresh_frame".into(), "F7".into());
+    cfg.builtin_shortcuts.shared.insert("close".into(), "F8".into());
+    let desktop = VirtualDesktop::from_monitors(vec![make_test_primary_monitor()]);
+    let sel = CaptureRegion::from_rect(PhysicalRect::new(100, 100, 800, 600));
+    let mut st = OverlayState::new(cfg, desktop, Some(sel), None);
+    let visible = st.show_toolbar;
+    for vk in [0x20, 0x74, 0x1B] {
+        st.handle_key_down(vk, KeyMods::default(), &[], false);
+        assert!(!st.f5_held && !st.cancelled && st.show_toolbar == visible);
+        st.handle_key_up(vk);
+    }
+    st.handle_key_down(0x75, KeyMods::default(), &[], false);
+    assert_ne!(st.show_toolbar, visible);
+    st.handle_key_down(0x76, KeyMods::default(), &[], false);
+    assert!(st.f5_held);
+    st.handle_key_up(0x76);
+    assert!(!st.f5_held);
+    st.handle_key_down(0x77, KeyMods::default(), &[], false);
+    assert!(st.cancelled);
+}
+
+#[test]
 fn wheel_accumulator_full_13_tool_matrix_live_edit_and_hud_lifecycle() {
     let mon = make_test_primary_monitor();
     let desktop = VirtualDesktop::from_monitors(vec![mon]);
@@ -4104,16 +4129,19 @@ fn gpu_scratch_bitmap_reuse_for_live_blur_and_multiply_plus_toolbar_preview_png(
         let sc = gpu_sc
             .create_monitor_swapchain_deferred(hwnd, 320, 200, 96.0, 96.0)
             .expect("create_monitor_swapchain_deferred must succeed");
-        assert!(
-            sc.alpha_mode_opaque,
-            "Opaque capture overlay swapchain must use DXGI_ALPHA_MODE_IGNORE for DirectFlip!"
-        );
+        // A composition driver may require premultiplied alpha. Wait for frame 0
+        // before touching its back buffer, exactly as in the modal overlay.
+        if let Some(handle) = sc.latency_handle {
+            use windows::Win32::Foundation::WAIT_OBJECT_0;
+            use windows::Win32::System::Threading::WaitForSingleObjectEx;
+            assert_eq!(unsafe { WaitForSingleObjectEx(handle, 1000, false) }, WAIT_OBJECT_0);
+        }
         unsafe {
             sc.d2d_context.BeginDraw();
             sc.d2d_context.EndDraw(None, None).expect("Frame 0 EndDraw");
         }
+        assert!(sc.present_nonblocking().expect("first DXGI frame"));
         gpu_sc.commit_dcomp().expect("Single batched DComp::Commit()");
-        sc.present_nonblocking();
         drop(sc);
         gpu_sc.release_resources();
         unsafe {

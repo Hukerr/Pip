@@ -1,17 +1,6 @@
-//! Smart Window & UI Element Detector (`UiElementDetector`).
-//!
-//! Two-layer non-blocking architecture engineered for locked 144–240 FPS hover (`< 0.005 ms`
-//! UI-thread lookup):
-//! - **Layer 1 (Instant, `< 0.005 ms`)**: Lock-free-friendly Z-order top-level window rect cache
-//!   built via `EnumWindows` + `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS / DWMWA_CLOAKED)`
-//!   with zero `OpenProcess` / `GetWindowTextW` overhead on the capture/hover hot path.
-//! - **Layer 2 (Async STA `IUIAutomation` with `IUIAutomationCacheRequest` + Push Wakeup)**:
-//!   Dedicated STA background thread initialized **lazily** ONLY when `UiDetectionMode::DetectElements`
-//!   is active, using a latest-only atomic sequence slot, `IUIAutomationCacheRequest` batched
-//!   property/child caching (~1–5 ms instead of 33+ ms), excluded-HWND overlay drill-through via
-//!   `ElementFromHandleBuildCache`, and immediate `PostMessageW(notify_hwnd, msg_id, ...)` push
-//!   notification the instant a refined UIA hierarchy completes. Torn down cleanly on
-//!   `set_mode(WindowsOnly / Disabled)`, `shutdown()`, and `Drop` (zero idle RAM).
+//! Smart window and UI element detection. Hover first consults a Z-order snapshot of
+//! external windows. A lazy MTA worker refines only the latest hit, walking cached
+//! children from that HWND so a fullscreen overlay cannot intercept the query.
 
 use crate::gdi::get_window_dwm_bounds;
 use crate::monitor::{utf16_z_to_string, DpiAwarenessGuard};
@@ -21,37 +10,39 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
-    IUIAutomationElement, IUIAutomationTreeWalker, TreeScope, TreeScope_Children,
-    TreeScope_Element, UIA_BoundingRectanglePropertyId, UIA_NativeWindowHandlePropertyId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+    IUIAutomationElement, TreeScope, TreeScope_Children, TreeScope_Element,
+    UIA_BoundingRectanglePropertyId, UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    EnumWindows, GetClassNameW, GetDesktopWindow, GetLayeredWindowAttributes, GetShellWindow,
+    GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    PostMessageW, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{Interface, BOOL, PWSTR};
 
 /// Minimum and maximum PixPin element detection margin (pixels).
 pub const MIN_ELEMENT_PADDING: i16 = -50;
 pub const MAX_ELEMENT_PADDING: i16 = 999;
 
-/// Maximum per-request STA UIA drill-down time budget so giant DOMs never starve cursor moves.
+// UIA2 timeouts bound individual provider calls where supported. The shorter
+// cooperative budget below limits how many calls we start for a single hover.
+const UIA_CONNECTION_TIMEOUT_MS: u32 = 100;
+const UIA_TRANSACTION_TIMEOUT_MS: u32 = 100;
 const UIA_DRILLDOWN_BUDGET: Duration = Duration::from_millis(16);
 /// Maximum UIA child descent depth when drilling down from a top-level HWND.
 const UIA_MAX_DESCENT_DEPTH: usize = 16;
@@ -70,381 +61,267 @@ pub struct ElementHit {
     pub hierarchy: Vec<PhysicalRect>,
 }
 
-/// Compact 24-byte `Copy` Layer-1 window rect entry (zero heap allocations during hover scan!).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CachedWindow {
     hwnd: u64,
+    pid: u32,
     bounds: PhysicalRect,
 }
 
-#[derive(Debug, Clone)]
+type Hierarchy = Arc<[PhysicalRect]>;
+type NotifyTarget = (isize, u32);
+
 struct UiaRequest {
     seq: u64,
     pt: PhysicalPoint,
-    top_hwnd: u64,
-    top_bounds: Option<PhysicalRect>,
+    win: CachedWindow,
+    excluded: Arc<HashSet<u64>>,
+    notify: Option<NotifyTarget>,
 }
 
-#[derive(Debug, Clone)]
-struct UiaResult {
-    seq: u64,
-    query_pt: PhysicalPoint,
-    top_hwnd: u64,
-    resolved_hwnd: u64,
-    deepest_bounds: PhysicalRect,
-    hierarchy: Vec<PhysicalRect>,
-}
-
+#[derive(Default)]
 struct UiaPendingState {
     shutdown: bool,
     pending: Option<UiaRequest>,
+    last_key: Option<(PhysicalPoint, CachedWindow)>,
     completed_seq: u64,
+    latest: Option<Hierarchy>,
 }
 
-#[inline]
-fn pack_point_key(pt: PhysicalPoint, top_hwnd: u64) -> u64 {
-    // Mix point coordinates with low bits of top_hwnd so z-order changes trigger a fresh query.
-    let xy = ((pt.x as u32 as u64) & 0xFFFF_FFFF) | (((pt.y as u32 as u64) & 0xFFFF_FFFF) << 32);
-    xy ^ top_hwnd.rotate_left(17)
+#[derive(Default)]
+struct UiaQueue {
+    state: Mutex<UiaPendingState>,
+    wake: Condvar,
+    // Writes are serialized with submission and publication. The worker can
+    // cheaply check for cancellation between provider calls without the lock.
+    latest_seq: AtomicU64,
 }
 
-struct UiaWorker {
-    pending: Arc<(Mutex<UiaPendingState>, Condvar)>,
-    latest_seq: Arc<AtomicU64>,
-    last_submitted_key: AtomicU64,
-    latest: Arc<Mutex<Option<Arc<UiaResult>>>>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl UiaWorker {
-    fn spawn(
-        excluded: Arc<RwLock<HashSet<u64>>>,
-        notify_hwnd: Arc<AtomicIsize>,
-        notify_msg_id: Arc<AtomicU32>,
-    ) -> Self {
-        let pending = Arc::new((
-            Mutex::new(UiaPendingState {
-                shutdown: false,
-                pending: None,
-                completed_seq: 0,
-            }),
-            Condvar::new(),
-        ));
-        let latest_seq = Arc::new(AtomicU64::new(0));
-        let latest: Arc<Mutex<Option<Arc<UiaResult>>>> = Arc::new(Mutex::new(None));
-
-        let pending_bg = Arc::clone(&pending);
-        let latest_seq_bg = Arc::clone(&latest_seq);
-        let latest_bg = Arc::clone(&latest);
-
-        let handle = thread::Builder::new()
-            .name("swiftpin-uia-sta".into())
-            .spawn(move || {
-                uia_sta_worker_loop(
-                    pending_bg,
-                    latest_seq_bg,
-                    latest_bg,
-                    excluded,
-                    notify_hwnd,
-                    notify_msg_id,
-                );
-            })
-            .ok();
-
-        Self {
-            pending,
-            latest_seq,
-            last_submitted_key: AtomicU64::new(u64::MAX),
-            latest,
-            handle,
-        }
-    }
-
-    /// Non-blocking latest-only submit for 144–240 FPS hover (`detect_at`).
-    /// Deduplicates identical `(pt, top_hwnd)` pairs atomically without acquiring any mutex!
-    fn submit_if_changed(
+impl UiaQueue {
+    fn submit(
         &self,
         pt: PhysicalPoint,
-        top_hwnd: u64,
-        top_bounds: Option<PhysicalRect>,
-    ) -> Option<u64> {
-        let key = pack_point_key(pt, top_hwnd);
-        if self.last_submitted_key.swap(key, Ordering::AcqRel) == key {
+        win: CachedWindow,
+        excluded: &Arc<HashSet<u64>>,
+        notify: Option<NotifyTarget>,
+        wait: Option<Duration>,
+    ) -> Option<Hierarchy> {
+        let mut st = self.state.lock();
+        if st.shutdown {
             return None;
         }
-        Some(self.submit_inner(pt, top_hwnd, top_bounds))
-    }
-
-    /// Forced submit used by `detect_at_blocking` so callers always receive a fresh completion seq.
-    fn submit_forced(
-        &self,
-        pt: PhysicalPoint,
-        top_hwnd: u64,
-        top_bounds: Option<PhysicalRect>,
-    ) -> u64 {
-        let key = pack_point_key(pt, top_hwnd);
-        self.last_submitted_key.store(key, Ordering::Release);
-        self.submit_inner(pt, top_hwnd, top_bounds)
-    }
-
-    fn submit_inner(
-        &self,
-        pt: PhysicalPoint,
-        top_hwnd: u64,
-        top_bounds: Option<PhysicalRect>,
-    ) -> u64 {
-        let seq = self.latest_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-        let (lock, cvar) = &*self.pending;
-        // `try_lock` keeps the UI thread strictly non-blocking; if worker is reading `pending`
-        // (takes <100 ns), fall back to brief lock only if needed.
-        let mut st = lock.lock();
+        let key = (pt, win);
+        if wait.is_none() && st.last_key == Some(key) {
+            return st.latest.clone();
+        }
+        let seq = self.latest_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        st.last_key = Some(key);
+        st.latest = None;
         st.pending = Some(UiaRequest {
             seq,
             pt,
-            top_hwnd,
-            top_bounds,
+            win,
+            excluded: Arc::clone(excluded),
+            notify,
         });
-        cvar.notify_one();
-        seq
-    }
-
-    /// Lock-free / non-blocking snapshot of the latest completed UIA hierarchy.
-    /// Uses `try_lock()` on a tiny pointer-swap mutex so the UI thread NEVER stalls!
-    fn try_latest_result(&self) -> Option<Arc<UiaResult>> {
-        self.latest.try_lock().and_then(|g| g.clone())
-    }
-
-    fn invalidate_cache_for_excluded(&self, excluded: &HashSet<u64>) {
-        self.last_submitted_key.store(u64::MAX, Ordering::Release);
-        let mut guard = self.latest.lock();
-        if let Some(ref res) = *guard {
-            if excluded.contains(&res.top_hwnd) || excluded.contains(&res.resolved_hwnd) {
-                *guard = None;
+        // Wake both the consumer and any superseded blocking callers.
+        self.wake.notify_all();
+        // Hover returns immediately. Only an explicit blocking request waits,
+        // and only its own completion can satisfy that wait.
+        let timeout = wait?;
+        let started = Instant::now();
+        while !st.shutdown && self.is_current(seq) {
+            if st.completed_seq == seq {
+                return st.latest.clone();
             }
-        }
-    }
-
-    fn wait_for_seq(&self, target_seq: u64, timeout: Duration) -> Option<Arc<UiaResult>> {
-        let (lock, cvar) = &*self.pending;
-        let mut st = lock.lock();
-        let deadline = Instant::now() + timeout;
-        while !st.shutdown && st.completed_seq < target_seq {
-            let now = Instant::now();
-            if now >= deadline {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                // A late completion must not populate the next hover at this point.
+                self.cancel_locked(&mut st);
                 break;
             }
-            let _ = cvar.wait_for(&mut st, deadline - now);
+            self.wake.wait_for(&mut st, remaining);
         }
-        drop(st);
-        self.latest.lock().clone()
+        None
     }
 
-    fn shutdown(&mut self) {
-        {
-            let (lock, cvar) = &*self.pending;
-            let mut st = lock.lock();
-            st.shutdown = true;
-            cvar.notify_all();
+    fn invalidate(&self, shutdown: bool) {
+        let mut st = self.state.lock();
+        if shutdown || st.last_key.is_some() {
+            st.shutdown |= shutdown;
+            self.cancel_locked(&mut st);
         }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+    }
+
+    fn cancel_locked(&self, st: &mut UiaPendingState) {
+        self.latest_seq.fetch_add(1, Ordering::AcqRel);
+        st.pending = None;
+        st.last_key = None;
+        st.latest = None;
+        self.wake.notify_all();
+    }
+
+    fn next_request(&self) -> Option<UiaRequest> {
+        let mut st = self.state.lock();
+        while !st.shutdown && st.pending.is_none() {
+            self.wake.wait(&mut st);
         }
+        st.pending.take()
+    }
+
+    fn is_current(&self, seq: u64) -> bool {
+        self.latest_seq.load(Ordering::Acquire) == seq
+    }
+
+    fn complete(&self, req: &UiaRequest, hierarchy: Option<Hierarchy>) {
+        let mut st = self.state.lock();
+        if st.shutdown || !self.is_current(req.seq) {
+            return;
+        }
+        st.completed_seq = req.seq;
+        st.latest = hierarchy;
+        // Serialize the asynchronous post with invalidation so clearing the
+        // target cannot race a late post to a destroyed/reused overlay HWND.
+        if let (Some(_), Some((hwnd, msg))) = (&st.latest, req.notify) {
+            let target = HWND(hwnd as *mut c_void);
+            if unsafe { IsWindow(Some(target)).as_bool() } {
+                let _ = unsafe {
+                    PostMessageW(Some(target), msg, WPARAM(req.seq as usize), LPARAM(0))
+                };
+            }
+        }
+        self.wake.notify_all();
+    }
+}
+
+// A provider (or COM teardown) can outlive its detector even with UIA2 timeouts.
+// Allow one replacement while a previous thread drains, including across detector
+// recreation. The thread owns its slot through CoUninitialize, even on early exit.
+const MAX_UIA_WORKERS: usize = 2;
+static UIA_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct WorkerSlot<'a>(&'a AtomicUsize);
+
+impl<'a> WorkerSlot<'a> {
+    fn acquire(count: &'a AtomicUsize) -> Option<Self> {
+        count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_UIA_WORKERS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(count))
+    }
+}
+
+impl Drop for WorkerSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct UiaWorker {
+    queue: Arc<UiaQueue>,
+}
+
+impl UiaWorker {
+    fn spawn() -> Option<Self> {
+        let slot = WorkerSlot::acquire(&UIA_WORKERS)?;
+        let queue = Arc::new(UiaQueue::default());
+        let worker_queue = Arc::clone(&queue);
+        // Detach deliberately: the UI thread must never join a provider call.
+        thread::Builder::new()
+            .name("swiftpin-uia-mta".into())
+            .spawn(move || {
+                let _slot = slot;
+                if let Err(err) = uia_mta_worker_loop(&worker_queue) {
+                    worker_queue.invalidate(true);
+                    tracing::warn!(%err, "failed to initialize MTA IUIAutomation worker");
+                }
+            })
+            .ok()?;
+        Some(Self { queue })
     }
 }
 
 impl Drop for UiaWorker {
     fn drop(&mut self) {
-        self.shutdown();
+        self.queue.invalidate(true);
     }
 }
 
-struct UiaStaContext {
+struct UiaContext {
     uia: IUIAutomation,
-    walker: IUIAutomationTreeWalker,
-    root: IUIAutomationElement,
-    parent_cache: IUIAutomationCacheRequest,
     child_cache: IUIAutomationCacheRequest,
-    _control_cond: IUIAutomationCondition,
 }
 
-/// Process-wide guard serializing `IUIAutomation` creation and initial singleton property access
-/// (`ControlViewWalker` / `GetRootElement` / `ControlViewCondition`). `UIAutomationCore.dll` on
-/// Windows 10/11 has a known race condition when two threads initialize `CUIAutomation`
-/// simultaneously, where the second thread's `ControlViewWalker()` fails with `E_FAIL (0x80004005)`.
+// Serialize UIAutomationCore initialization across overlapping workers.
 static UIA_INIT_LOCK: Mutex<()> = Mutex::new(());
 
-impl UiaStaContext {
+impl UiaContext {
     fn init() -> windows::core::Result<Self> {
-        let mut last_err = None;
-        for attempt in 0..3 {
-            let result = {
-                let _init_guard = UIA_INIT_LOCK.lock();
-                Self::init_once()
-            };
-            match result {
-                Ok(ctx) => return Ok(ctx),
-                Err(err) => {
-                    last_err = Some(err);
-                    if attempt < 2 {
-                        thread::sleep(Duration::from_millis(15));
-                    }
-                }
+        let attempt = || {
+            let _init_guard = UIA_INIT_LOCK.lock();
+            Self::init_once()
+        };
+        let mut result = attempt();
+        for _ in 0..2 {
+            if result.is_ok() {
+                break;
             }
+            thread::sleep(Duration::from_millis(15));
+            result = attempt();
         }
-        Err(last_err.expect("UiaStaContext::init attempted at least once"))
+        result
     }
 
     fn init_once() -> windows::core::Result<Self> {
-        let uia: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
-        let walker = unsafe { uia.ControlViewWalker()? };
-        let root = unsafe { uia.GetRootElement()? };
-        let control_cond = unsafe { uia.ControlViewCondition()? };
-
-        // CacheRequest 1: Single-element property batch for fast upward ancestor walks
-        // (eliminates 2 separate cross-process IPC round-trips per ancestor hop!).
-        let parent_cache = unsafe { uia.CreateCacheRequest()? };
-        unsafe {
-            parent_cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
-            parent_cache.AddProperty(UIA_NativeWindowHandlePropertyId)?;
-            parent_cache.SetTreeScope(TreeScope_Element)?;
+        let uia: IUIAutomation = unsafe {
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))?
+        };
+        // Older clients may lack UIA2 or reject either setting independently.
+        // Keep handle-based detection available with the native defaults.
+        if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+            unsafe {
+                let _ = uia2.SetConnectionTimeout(UIA_CONNECTION_TIMEOUT_MS);
+                let _ = uia2.SetTransactionTimeout(UIA_TRANSACTION_TIMEOUT_MS);
+            }
         }
-
-        // CacheRequest 2: Element + immediate ControlView children batch for overlay-immune
-        // top-down `ElementFromHandleBuildCache` descent (~1–5 ms total!).
+        let control_cond = unsafe { uia.ControlViewCondition()? };
         let child_cache = unsafe { uia.CreateCacheRequest()? };
         unsafe {
             child_cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
             child_cache.AddProperty(UIA_NativeWindowHandlePropertyId)?;
+            child_cache.AddProperty(UIA_ProcessIdPropertyId)?;
             child_cache.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))?;
             child_cache.SetTreeFilter(&control_cond)?;
         }
-
-        Ok(Self {
-            uia,
-            walker,
-            root,
-            parent_cache,
-            child_cache,
-            _control_cond: control_cond,
-        })
+        Ok(Self { uia, child_cache })
     }
 }
 
-fn uia_sta_worker_loop(
-    pending: Arc<(Mutex<UiaPendingState>, Condvar)>,
-    latest_seq: Arc<AtomicU64>,
-    latest: Arc<Mutex<Option<Arc<UiaResult>>>>,
-    excluded: Arc<RwLock<HashSet<u64>>>,
-    notify_hwnd: Arc<AtomicIsize>,
-    notify_msg_id: Arc<AtomicU32>,
-) {
+struct ComGuard;
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn uia_mta_worker_loop(queue: &UiaQueue) -> windows::core::Result<()> {
+    if queue.state.lock().shutdown {
+        return Ok(());
+    }
     let _dpi_guard = DpiAwarenessGuard::per_monitor_v2();
-
-    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let should_uninit = com_hr.is_ok();
-
-    let uia_ctx = UiaStaContext::init();
-    let (lock, cvar) = &*pending;
-
-    match uia_ctx {
-        Ok(ctx) => {
-            loop {
-                let req = {
-                    let mut st = lock.lock();
-                    while !st.shutdown && st.pending.is_none() {
-                        cvar.wait(&mut st);
-                    }
-                    if st.shutdown {
-                        break;
-                    }
-                    st.pending.take()
-                };
-
-                let Some(req) = req else {
-                    continue;
-                };
-
-                // Skip immediately if already superseded by a newer cursor coordinate.
-                if latest_seq.load(Ordering::Acquire) > req.seq {
-                    let mut st = lock.lock();
-                    st.completed_seq = st.completed_seq.max(req.seq);
-                    cvar.notify_all();
-                    continue;
-                }
-
-                let excluded_snapshot: HashSet<u64> = excluded.read().clone();
-                let queried =
-                    query_uia_hierarchy(&ctx, &req, &excluded_snapshot, &latest_seq);
-
-                let should_notify = if let Some(res) = queried {
-                    let is_excluded = excluded_snapshot.contains(&res.resolved_hwnd)
-                        || (res.top_hwnd != 0 && excluded_snapshot.contains(&res.top_hwnd));
-                    if !is_excluded {
-                        *latest.lock() = Some(Arc::new(res));
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                // Push wakeup BEFORE waking `wait_for_seq` callers so blocking tests see the
-                // posted Win32 message immediately upon return!
-                if should_notify {
-                    let nh = notify_hwnd.load(Ordering::Acquire);
-                    let msg_id = notify_msg_id.load(Ordering::Acquire);
-                    if nh != 0 && msg_id != 0 {
-                        let target = HWND(nh as *mut c_void);
-                        if unsafe { IsWindow(Some(target)).as_bool() } {
-                            let _ = unsafe {
-                                PostMessageW(
-                                    Some(target),
-                                    msg_id,
-                                    WPARAM(req.seq as usize),
-                                    LPARAM(0),
-                                )
-                            };
-                        }
-                    }
-                }
-
-                {
-                    let mut st = lock.lock();
-                    if req.seq > st.completed_seq {
-                        st.completed_seq = req.seq;
-                    }
-                    cvar.notify_all();
-                }
-            }
-
-            // Explicitly release ALL UIA COM interfaces strictly BEFORE CoUninitialize!
-            drop(ctx);
-        }
-        Err(err) => {
-            tracing::warn!(%err, "failed to initialize STA IUIAutomation worker");
-            loop {
-                let mut st = lock.lock();
-                while !st.shutdown && st.pending.is_none() {
-                    cvar.wait(&mut st);
-                }
-                if st.shutdown {
-                    break;
-                }
-                if let Some(req) = st.pending.take() {
-                    st.completed_seq = st.completed_seq.max(req.seq);
-                    cvar.notify_all();
-                }
-            }
-        }
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    // Declared before the interfaces so they are released before CoUninitialize.
+    let _com = ComGuard;
+    let ctx = UiaContext::init()?;
+    while let Some(req) = queue.next_request() {
+        let hierarchy = query_uia_from_handle_cached(&ctx, &req, queue);
+        queue.complete(&req, hierarchy);
     }
-
-    if should_uninit {
-        unsafe {
-            CoUninitialize();
-        }
-    }
+    Ok(())
 }
 
 #[inline]
@@ -457,66 +334,36 @@ fn valid_uia_rect(r: windows::Win32::Foundation::RECT) -> Option<PhysicalRect> {
     }
 }
 
-fn query_uia_hierarchy(
-    ctx: &UiaStaContext,
-    req: &UiaRequest,
-    excluded: &HashSet<u64>,
-    latest_seq: &AtomicU64,
-) -> Option<UiaResult> {
-    // When SwiftPin's own fullscreen `WS_EX_TOPMOST` overlay HWNDs are registered in `excluded`,
-    // `ElementFromPoint` hits SwiftPin's overlay window instead of the real app underneath!
-    // Drill down directly from the Layer-1 underlying `top_hwnd` via `ElementFromHandleBuildCache`!
-    if !excluded.is_empty() && req.top_hwnd != 0 && !excluded.contains(&req.top_hwnd) {
-        if let Some(res) = query_uia_from_handle_cached(ctx, req, latest_seq) {
-            return Some(res);
-        }
-    }
-
-    // Fast cached `ElementFromPointBuildCache` + `GetParentElementBuildCache` upward walk.
-    if let Some(res) = query_uia_from_point_cached(ctx, req, excluded, latest_seq) {
-        return Some(res);
-    }
-
-    // Safety fallback: if `ElementFromPoint` hit an excluded window (or failed), try handle descent.
-    if req.top_hwnd != 0 && !excluded.contains(&req.top_hwnd) {
-        return query_uia_from_handle_cached(ctx, req, latest_seq);
-    }
-
-    None
-}
-
-/// Overlay-immune top-down cached UIA descent starting from `ElementFromHandleBuildCache(top_hwnd)`.
-/// Each level fetches all ControlView child bounding rects in ONE single IPC call (~1–5 ms total).
+// A point lookup can re-enter the overlay even when the underlying HWND
+// disappears mid-query. Never leave the selected window's cached subtree.
 fn query_uia_from_handle_cached(
-    ctx: &UiaStaContext,
+    ctx: &UiaContext,
     req: &UiaRequest,
-    latest_seq: &AtomicU64,
-) -> Option<UiaResult> {
+    queue: &UiaQueue,
+) -> Option<Hierarchy> {
     let started = Instant::now();
-    let top_hwnd = HWND(req.top_hwnd as *mut c_void);
+    if !queue.is_current(req.seq) {
+        return None;
+    }
+    let top_hwnd = req.win.current_target(&req.excluded)?;
+    if !queue.is_current(req.seq) || started.elapsed() >= UIA_DRILLDOWN_BUDGET {
+        return None;
+    }
     let mut current = unsafe {
         ctx.uia
             .ElementFromHandleBuildCache(top_hwnd, &ctx.child_cache)
     }
     .ok()?;
 
-    let mut top_down: Vec<PhysicalRect> = Vec::with_capacity(12);
-    if let Some(tb) = req.top_bounds {
-        top_down.push(tb);
-    } else if let Ok(r) = unsafe { current.CachedBoundingRectangle() } {
-        if let Some(pr) = valid_uia_rect(r) {
-            top_down.push(pr);
+    let mut top_down = Vec::with_capacity(12);
+    top_down.push(req.win.bounds);
+    let mut current_area = req.win.bounds.size().area();
+
+    for depth in 0..UIA_MAX_DESCENT_DEPTH {
+        if !queue.is_current(req.seq) || !allowed_element(&current, &req.excluded) {
+            return None;
         }
-    }
-
-    let mut current_area: u64 = top_down
-        .last()
-        .map(|r| r.size().area())
-        .unwrap_or(u64::MAX);
-
-    for _depth in 0..UIA_MAX_DESCENT_DEPTH {
-        if latest_seq.load(Ordering::Acquire) > req.seq || started.elapsed() >= UIA_DRILLDOWN_BUDGET
-        {
+        if started.elapsed() >= UIA_DRILLDOWN_BUDGET {
             break;
         }
 
@@ -524,22 +371,24 @@ fn query_uia_from_handle_cached(
             break;
         };
         let len = unsafe { children.Length() }.unwrap_or(0).min(UIA_MAX_CHILDREN_PER_LEVEL);
-        if len <= 0 {
-            break;
-        }
-
         let mut best_child: Option<(IUIAutomationElement, PhysicalRect, u64)> = None;
         for i in 0..len {
+            if !queue.is_current(req.seq) {
+                return None;
+            }
+            if started.elapsed() >= UIA_DRILLDOWN_BUDGET {
+                break;
+            }
             let Ok(child) = (unsafe { children.GetElement(i) }) else {
                 continue;
             };
             let Ok(rect) = (unsafe { child.CachedBoundingRectangle() }) else {
                 continue;
             };
-            let Some(pr) = valid_uia_rect(rect) else {
+            let Some(pr) = valid_uia_rect(rect).and_then(|r| r.intersection(req.win.bounds)) else {
                 continue;
             };
-            if !pr.contains(req.pt) {
+            if !pr.contains(req.pt) || !allowed_element(&child, &req.excluded) {
                 continue;
             }
             let area = pr.size().area();
@@ -559,114 +408,40 @@ fn query_uia_from_handle_cached(
         let made_progress = next_area < current_area || top_down.len() <= 2;
         current_area = next_area;
 
-        if !made_progress || started.elapsed() >= UIA_DRILLDOWN_BUDGET {
+        if !made_progress
+            || depth + 1 == UIA_MAX_DESCENT_DEPTH
+            || started.elapsed() >= UIA_DRILLDOWN_BUDGET
+        {
             break;
         }
-
+        if !queue.is_current(req.seq) {
+            return None;
+        }
         match unsafe { next_elem.BuildUpdatedCache(&ctx.child_cache) } {
             Ok(refreshed) => current = refreshed,
             Err(_) => break,
         }
     }
 
-    // Reverse top-down -> deepest-first (`hierarchy[0]` = deepest element, last = top-level window).
-    top_down.reverse();
-    if let Some(top_b) = req.top_bounds {
-        if top_down.last().copied() != Some(top_b) {
-            top_down.push(top_b);
-        }
+    if !queue.is_current(req.seq) || req.win.current_target(&req.excluded).is_none() {
+        return None;
     }
-    let deepest_bounds = top_down.first().copied().or(req.top_bounds)?;
-    Some(UiaResult {
-        seq: req.seq,
-        query_pt: req.pt,
-        top_hwnd: req.top_hwnd,
-        resolved_hwnd: req.top_hwnd,
-        deepest_bounds,
-        hierarchy: top_down,
-    })
+    // Wheel navigation expects deepest first and the snapshot window last.
+    top_down.reverse();
+    Some(top_down.into())
 }
 
-/// Fast cached `ElementFromPointBuildCache` + `GetParentElementBuildCache` upward walk.
-/// Aborts and returns `None` if any element belongs to an excluded HWND (triggering handle descent).
-fn query_uia_from_point_cached(
-    ctx: &UiaStaContext,
-    req: &UiaRequest,
-    excluded: &HashSet<u64>,
-    latest_seq: &AtomicU64,
-) -> Option<UiaResult> {
-    let elem = unsafe {
-        ctx.uia.ElementFromPointBuildCache(
-            POINT {
-                x: req.pt.x,
-                y: req.pt.y,
-            },
-            &ctx.parent_cache,
-        )
+fn allowed_element(element: &IUIAutomationElement, excluded: &HashSet<u64>) -> bool {
+    if unsafe { element.CachedProcessId() }.is_ok_and(|pid| pid as u32 == std::process::id()) {
+        return false;
     }
-    .ok()?;
-
-    let mut hierarchy: Vec<PhysicalRect> = Vec::with_capacity(12);
-    let mut resolved_hwnd = req.top_hwnd;
-    let mut current = elem;
-
-    for _depth in 0..32 {
-        if latest_seq.load(Ordering::Acquire) > req.seq {
-            return None;
+    // Virtual controls commonly have no native handle.
+    match unsafe { element.CachedNativeWindowHandle() } {
+        Ok(hwnd) if !hwnd.0.is_null() => {
+            !excluded.contains(&(hwnd.0 as usize as u64)) && external_window_pid(hwnd).is_some()
         }
-
-        let is_root = unsafe { ctx.uia.CompareElements(&current, &ctx.root) }
-            .map(|b| b.as_bool())
-            .unwrap_or(false);
-        if is_root {
-            break;
-        }
-
-        if let Ok(native_hwnd) = unsafe { current.CachedNativeWindowHandle() } {
-            let raw = native_hwnd.0 as usize as u64;
-            if raw != 0 {
-                if excluded.contains(&raw) {
-                    // Element belongs to an excluded SwiftPin overlay HWND -> reject!
-                    return None;
-                }
-                if resolved_hwnd == 0 {
-                    resolved_hwnd = raw;
-                }
-            }
-        }
-
-        if let Ok(r) = unsafe { current.CachedBoundingRectangle() } {
-            if let Some(pr) = valid_uia_rect(r) {
-                if hierarchy.last().copied() != Some(pr) {
-                    hierarchy.push(pr);
-                }
-            }
-        }
-
-        match unsafe {
-            ctx.walker
-                .GetParentElementBuildCache(&current, &ctx.parent_cache)
-        } {
-            Ok(parent) => current = parent,
-            Err(_) => break,
-        }
+        _ => true,
     }
-
-    if let Some(top_b) = req.top_bounds {
-        if hierarchy.last().copied() != Some(top_b) {
-            hierarchy.push(top_b);
-        }
-    }
-
-    let deepest_bounds = hierarchy.first().copied().or(req.top_bounds)?;
-    Some(UiaResult {
-        seq: req.seq,
-        query_pt: req.pt,
-        top_hwnd: req.top_hwnd,
-        resolved_hwnd,
-        deepest_bounds,
-        hierarchy,
-    })
 }
 
 // ============================================================================
@@ -760,18 +535,69 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     ok && cloaked != 0
 }
 
+fn is_external_pid(pid: u32) -> bool {
+    pid != 0 && pid != std::process::id()
+}
+
+fn external_window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (tid != 0 && is_external_pid(pid)).then_some(pid)
+}
+
+fn is_desktop_or_helper(class: &str) -> bool {
+    matches!(
+        class,
+        "" | "#32769"
+            | "WorkerW"
+            | "Progman"
+            | "EdgeUiInputTopWndClass"
+            | "DummyDwmListenerWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "ApplicationFrameInputSinkWindow"
+    )
+}
+
+impl CachedWindow {
+    // Snapshot entries can disappear or be recycled before the worker gets to
+    // them. Keep these native checks off the UI thread's per-move path.
+    fn current_target(&self, excluded: &HashSet<u64>) -> Option<HWND> {
+        let hwnd = HWND(self.hwnd as *mut c_void);
+        if self.hwnd == 0
+            || !is_external_pid(self.pid)
+            || excluded.contains(&self.hwnd)
+            || external_window_pid(hwnd) != Some(self.pid)
+            || hwnd == unsafe { GetDesktopWindow() }
+            || hwnd == unsafe { GetShellWindow() }
+            || !unsafe { IsWindowVisible(hwnd).as_bool() }
+            || unsafe { IsIconic(hwnd).as_bool() }
+            || is_window_cloaked(hwnd)
+            || get_window_dwm_bounds(hwnd) != Some(self.bounds)
+        {
+            return None;
+        }
+        Some(hwnd)
+    }
+}
+
 struct EnumCtx<'a> {
     out: &'a mut Vec<CachedWindow>,
     excluded: &'a HashSet<u64>,
+    desktop: HWND,
+    shell: HWND,
 }
 
 unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx<'_>) };
     let hwnd_u64 = hwnd.0 as usize as u64;
 
-    if hwnd_u64 == 0 || ctx.excluded.contains(&hwnd_u64) {
+    if hwnd_u64 == 0 || hwnd == ctx.desktop || hwnd == ctx.shell || ctx.excluded.contains(&hwnd_u64) {
         return BOOL(1);
     }
+    // Reject our own windows before any operation that could dispatch to them.
+    let Some(pid) = external_window_pid(hwnd) else {
+        return BOOL(1);
+    };
     if !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return BOOL(1);
     }
@@ -807,25 +633,14 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    // Fast O(1) title-length check (avoids `GetWindowTextW` & `OpenProcess` on every window!):
-    // only check class name on titleless windows to skip invisible desktop shell helpers.
-    if unsafe { GetWindowTextLengthW(hwnd) } == 0 {
-        let class_name = query_window_class(hwnd);
-        if matches!(
-            class_name.as_str(),
-            "WorkerW"
-                | "Progman"
-                | "EdgeUiInputTopWndClass"
-                | "DummyDwmListenerWindow"
-                | "Windows.UI.Core.CoreWindow"
-                | "ApplicationFrameInputSinkWindow"
-        ) {
-            return BOOL(1);
-        }
+    // Shell helpers can have titles. Classify without asking a window for text.
+    if is_desktop_or_helper(&query_window_class(hwnd)) {
+        return BOOL(1);
     }
 
     ctx.out.push(CachedWindow {
         hwnd: hwnd_u64,
+        pid,
         bounds,
     });
 
@@ -838,6 +653,8 @@ fn snapshot_top_level_windows(excluded: &HashSet<u64>) -> Arc<[CachedWindow]> {
     let mut ctx = EnumCtx {
         out: &mut out,
         excluded,
+        desktop: unsafe { GetDesktopWindow() },
+        shell: unsafe { GetShellWindow() },
     };
     let _ = unsafe {
         EnumWindows(
@@ -861,15 +678,12 @@ fn apply_padding(rect: PhysicalRect, padding: i16) -> PhysicalRect {
 // Public `UiElementDetector`
 // ============================================================================
 
-/// Smart Window & UI Element Detector (`EnumWindows` + `DwmGetWindowAttribute` `< 0.005 ms`
-/// Layer-1 rect cache + lazily spawned async STA `IUIAutomation` worker with
-/// `IUIAutomationCacheRequest`, overlay HWND exclusion, and `PostMessageW` push wakeup).
+/// Z-order window snapshot with optional asynchronous MTA UI Automation refinement.
 pub struct UiElementDetector {
     mode: UiDetectionMode,
     padding: i16,
-    excluded_hwnds: Arc<RwLock<HashSet<u64>>>,
-    notify_hwnd: Arc<AtomicIsize>,
-    notify_msg_id: Arc<AtomicU32>,
+    excluded_hwnds: Arc<HashSet<u64>>,
+    notify: Option<NotifyTarget>,
     windows: RwLock<Option<Arc<[CachedWindow]>>>,
     uia_worker: RwLock<Option<UiaWorker>>,
 }
@@ -881,9 +695,8 @@ impl UiElementDetector {
         Self {
             mode,
             padding: padding.clamp(MIN_ELEMENT_PADDING, MAX_ELEMENT_PADDING),
-            excluded_hwnds: Arc::new(RwLock::new(HashSet::new())),
-            notify_hwnd: Arc::new(AtomicIsize::new(0)),
-            notify_msg_id: Arc::new(AtomicU32::new(0)),
+            excluded_hwnds: Arc::new(HashSet::new()),
+            notify: None,
             windows: RwLock::new(None),
             uia_worker: RwLock::new(None),
         }
@@ -901,66 +714,59 @@ impl UiElementDetector {
         self.padding = padding.clamp(MIN_ELEMENT_PADDING, MAX_ELEMENT_PADDING);
     }
 
-    /// Exclude specific HWNDs (such as SwiftPin's own fullscreen capture overlay windows) from
-    /// BOTH Layer-1 `EnumWindows` and Layer-2 STA `IUIAutomation` detection so underlying
-    /// application controls remain detectable!
+    /// Exclude overlay HWNDs from both the window snapshot and UIA descent.
     pub fn set_excluded_hwnds(&mut self, hwnds: Vec<isize>) {
+        self.invalidate_uia();
         let new_set: HashSet<u64> = hwnds
             .into_iter()
             .filter(|&h| h != 0)
             .map(|h| h as usize as u64)
             .collect();
-        {
-            let mut set = self.excluded_hwnds.write();
-            *set = new_set.clone();
-        }
-        // Immediately prune any already-cached windows matching the new excluded list
-        // (using a single write lock — never nest read + write guards!).
-        {
-            let mut win_guard = self.windows.write();
-            if let Some(ref existing) = *win_guard {
-                if existing.iter().any(|w| new_set.contains(&w.hwnd)) {
-                    let filtered: Vec<CachedWindow> = existing
-                        .iter()
-                        .copied()
-                        .filter(|w| !new_set.contains(&w.hwnd))
-                        .collect();
-                    *win_guard = Some(Arc::from(filtered));
-                }
-            }
-        }
-        // Invalidate any stale UIA cache entry that hit an excluded overlay HWND.
-        if let Some(ref worker) = *self.uia_worker.read() {
-            worker.invalidate_cache_for_excluded(&new_set);
+        self.excluded_hwnds = Arc::new(new_set);
+        let Some(existing) = self.windows.get_mut() else {
+            return;
+        };
+        if existing.iter().any(|w| self.excluded_hwnds.contains(&w.hwnd)) {
+            *existing = existing
+                .iter()
+                .copied()
+                .filter(|w| !self.excluded_hwnds.contains(&w.hwnd))
+                .collect();
         }
     }
 
     /// Return the currently excluded HWND list.
     pub fn excluded_hwnds(&self) -> Vec<isize> {
         self.excluded_hwnds
-            .read()
             .iter()
             .map(|&h| h as usize as isize)
             .collect()
     }
 
-    /// Register a Win32 HWND + custom message ID (`WM_APP + ...`) to receive an immediate
-    /// `PostMessageW(hwnd, msg_id, WPARAM(seq), LPARAM(0))` push wakeup the instant the
-    /// background STA `IUIAutomation` worker computes a refined UI element hierarchy!
+    /// Register a target for `PostMessageW(hwnd, msg_id, WPARAM(seq), LPARAM(0))`.
     pub fn set_notify_hwnd(&mut self, hwnd: isize, msg_id: u32) {
-        self.notify_hwnd.store(hwnd, Ordering::Release);
-        self.notify_msg_id.store(msg_id, Ordering::Release);
+        self.invalidate_uia();
+        self.notify = (hwnd != 0 && msg_id != 0).then_some((hwnd, msg_id));
     }
 
-    /// Clear the UIA push notification target (call before destroying the overlay HWND).
+    /// Cancel outstanding refinement before destroying the overlay HWND.
     pub fn clear_notify_hwnd(&mut self) {
-        self.notify_hwnd.store(0, Ordering::Release);
-        self.notify_msg_id.store(0, Ordering::Release);
+        self.invalidate_uia();
+        self.notify = None;
     }
 
-    /// Returns `true` if the background STA `IUIAutomation` worker thread is currently active.
+    fn invalidate_uia(&self) {
+        if let Some(worker) = self.uia_worker.read().as_ref() {
+            worker.queue.invalidate(false);
+        }
+    }
+
+    /// Returns whether this detector has an active MTA worker.
     pub fn is_uia_worker_active(&self) -> bool {
-        self.uia_worker.read().is_some()
+        self.uia_worker
+            .read()
+            .as_ref()
+            .is_some_and(|worker| !worker.queue.state.lock().shutdown)
     }
 
     /// Returns the number of cached visible top-level windows currently held.
@@ -972,182 +778,294 @@ impl UiElementDetector {
             .unwrap_or(0)
     }
 
-    /// Snapshot the current visible Z-order top-level windows (`EnumWindows` + DWM bounds).
-    /// Runs in `< 0.8 ms` (skips `OpenProcess` / `GetWindowTextW` overhead).
+    /// Refresh the snapshot before creating the fullscreen overlay windows.
     pub fn refresh_window_cache(&mut self) {
-        let excluded = self.excluded_hwnds.read();
-        let list = snapshot_top_level_windows(&excluded);
-        drop(excluded);
-        *self.windows.write() = Some(list);
+        self.invalidate_uia();
+        // Retry an unavailable COM/UIA client at the next snapshot, not every move.
+        if !self.is_uia_worker_active() {
+            self.uia_worker.get_mut().take();
+        }
+        *self.windows.get_mut() = Some(snapshot_top_level_windows(&self.excluded_hwnds));
     }
 
     #[inline]
     fn ensure_window_at(&self, pt: PhysicalPoint) -> Option<CachedWindow> {
-        {
-            let guard = self.windows.read();
-            if let Some(ref list) = *guard {
-                return list.iter().find(|w| w.bounds.contains(pt)).copied();
-            }
+        let windows = self.windows.read();
+        if let Some(list) = windows.as_ref() {
+            return list.iter().find(|w| w.bounds.contains(pt)).copied();
         }
+        drop(windows);
         // Lazy populate if `refresh_window_cache` wasn't called yet.
-        let list = {
-            let excluded = self.excluded_hwnds.read();
-            snapshot_top_level_windows(&excluded)
-        };
-        let found = list.iter().find(|w| w.bounds.contains(pt)).copied();
-        *self.windows.write() = Some(list);
-        found
-    }
-
-    #[inline]
-    fn build_window_hit(&self, win: CachedWindow) -> ElementHit {
-        let padded = apply_padding(win.bounds, self.padding);
-        ElementHit {
-            hwnd: win.hwnd,
-            bounds: padded,
-            window_title: String::new(),
-            process_name: String::new(),
-            hierarchy: vec![padded],
-        }
-    }
-
-    fn build_uia_hit(&self, uia: &UiaResult, win: Option<CachedWindow>) -> ElementHit {
-        let padded_bounds = apply_padding(uia.deepest_bounds, self.padding);
-        let hierarchy: Vec<PhysicalRect> = uia
-            .hierarchy
+        let list = snapshot_top_level_windows(&self.excluded_hwnds);
+        let mut windows = self.windows.write();
+        windows
+            .get_or_insert(list)
             .iter()
-            .map(|&r| apply_padding(r, self.padding))
-            .collect();
-
-        let hwnd = win.map(|w| w.hwnd).unwrap_or(uia.resolved_hwnd);
-        ElementHit {
-            hwnd,
-            bounds: padded_bounds,
-            window_title: String::new(),
-            process_name: String::new(),
-            hierarchy: if hierarchy.is_empty() {
-                vec![padded_bounds]
-            } else {
-                hierarchy
-            },
-        }
+            .find(|w| w.bounds.contains(pt))
+            .copied()
     }
 
-    fn ensure_worker_spawned(&self) {
-        if self.uia_worker.read().is_some() {
-            return;
+    fn worker_queue(&self) -> Option<Arc<UiaQueue>> {
+        if let Some(worker) = self.uia_worker.read().as_ref() {
+            return Some(Arc::clone(&worker.queue));
         }
         let mut guard = self.uia_worker.write();
         if guard.is_none() {
-            *guard = Some(UiaWorker::spawn(
-                Arc::clone(&self.excluded_hwnds),
-                Arc::clone(&self.notify_hwnd),
-                Arc::clone(&self.notify_msg_id),
-            ));
+            *guard = UiaWorker::spawn();
         }
+        Some(Arc::clone(&guard.as_ref()?.queue))
     }
 
-    /// Strictly non-blocking `< 0.005 ms` 144–240 FPS detection at physical point `pt`.
-    ///
-    /// - `UiDetectionMode::Disabled` -> always returns `None`.
-    /// - `UiDetectionMode::WindowsOnly` -> instant Layer-1 DWM top-level window rect hit.
-    /// - `UiDetectionMode::DetectElements` -> lazily spawns STA `IUIAutomation` worker, returns
-    ///   cached UIA element + ancestor hierarchy via non-blocking `try_lock` if valid for `pt`,
-    ///   otherwise queues a latest-only async UIA query (which pushes `notify_msg_id` to
-    ///   `notify_hwnd` on completion) and immediately returns the Layer-1 DWM window hit!
+    /// Return the current element or the snapshot window without waiting for UIA.
     pub fn detect_at(&self, pt: PhysicalPoint) -> Option<ElementHit> {
-        if self.mode == UiDetectionMode::Disabled {
-            return None;
-        }
-
-        let win = self.ensure_window_at(pt);
-        if self.mode == UiDetectionMode::WindowsOnly {
-            return win.map(|w| self.build_window_hit(w));
-        }
-
-        // `UiDetectionMode::DetectElements`: lazily ensure STA UIA worker is running.
-        self.ensure_worker_spawned();
-        let worker_guard = self.uia_worker.read();
-        let worker = worker_guard.as_ref()?;
-
-        let top_hwnd = win.map(|w| w.hwnd).unwrap_or(0);
-        let top_bounds = win.map(|w| w.bounds);
-
-        if let Some(latest) = worker.try_latest_result() {
-            let same_window = latest.top_hwnd == top_hwnd || top_hwnd == 0;
-            let exact_or_close =
-                (latest.query_pt.x - pt.x).abs() <= 2 && (latest.query_pt.y - pt.y).abs() <= 2;
-            let inside_deepest = latest.deepest_bounds.contains(pt);
-
-            if same_window && (exact_or_close || inside_deepest) {
-                if !exact_or_close {
-                    // Refresh asynchronously in case cursor moved onto a smaller child inside `deepest`.
-                    let _ = worker.submit_if_changed(pt, top_hwnd, top_bounds);
-                }
-                return Some(self.build_uia_hit(&latest, win));
-            }
-        }
-
-        // Queue latest-only async UIA query and immediately return Layer-1 DWM window hit!
-        let _ = worker.submit_if_changed(pt, top_hwnd, top_bounds);
-        win.map(|w| self.build_window_hit(w))
+        self.detect(pt, None)
     }
 
-    /// Perform UI element detection at `pt`, waiting up to `timeout` for the async STA
-    /// `IUIAutomation` worker to return the refined element hierarchy when in `DetectElements` mode.
+    /// Request fresh refinement, falling back to the window on timeout or cancellation.
     pub fn detect_at_blocking(&self, pt: PhysicalPoint, timeout: Duration) -> Option<ElementHit> {
+        self.detect(pt, Some(timeout))
+    }
+
+    fn detect(&self, pt: PhysicalPoint, wait: Option<Duration>) -> Option<ElementHit> {
         if self.mode == UiDetectionMode::Disabled {
             return None;
         }
-        let win = self.ensure_window_at(pt);
-        if self.mode == UiDetectionMode::WindowsOnly {
-            return win.map(|w| self.build_window_hit(w));
-        }
-
-        let top_hwnd = win.map(|w| w.hwnd).unwrap_or(0);
-        let top_bounds = win.map(|w| w.bounds);
-
-        self.ensure_worker_spawned();
-        let (seq, res) = {
-            let worker_guard = self.uia_worker.read();
-            let worker = worker_guard.as_ref()?;
-            let seq = worker.submit_forced(pt, top_hwnd, top_bounds);
-            (seq, worker.wait_for_seq(seq, timeout))
+        let Some(win) = self.ensure_window_at(pt) else {
+            // A desktop miss also supersedes any in-flight window request.
+            self.invalidate_uia();
+            return None;
         };
 
-        if let Some(ref uia) = res {
-            if uia.seq >= seq || uia.query_pt == pt {
-                return Some(self.build_uia_hit(uia, win));
-            }
-        }
-        win.map(|w| self.build_window_hit(w))
+        let refinement = if self.mode == UiDetectionMode::DetectElements {
+            self.worker_queue().and_then(|queue| {
+                queue.submit(pt, win, &self.excluded_hwnds, self.notify, wait)
+            })
+        } else {
+            None
+        };
+        let hierarchy: Vec<_> = refinement
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&win.bounds))
+            .iter()
+            .map(|&r| apply_padding(r, self.padding))
+            .collect();
+        Some(ElementHit {
+            hwnd: win.hwnd,
+            bounds: hierarchy[0],
+            window_title: String::new(),
+            process_name: String::new(),
+            hierarchy,
+        })
     }
 
-    /// Switch detection mode (`DetectElements` / `WindowsOnly` / `Disabled`).
-    /// Leaving `DetectElements` immediately tears down the STA UIA worker to free memory.
+    /// Leaving element mode cancels pending work and signals the worker to exit.
     pub fn set_mode(&mut self, mode: UiDetectionMode) {
         self.mode = mode;
         if mode != UiDetectionMode::DetectElements {
-            let worker = self.uia_worker.write().take();
-            if let Some(mut w) = worker {
-                w.shutdown();
-            }
+            self.uia_worker.get_mut().take();
         }
     }
 
-    /// Tear down the background STA `IUIAutomation` worker thread and release cached windows.
+    /// Release the snapshot and signal shutdown without waiting for COM teardown.
     pub fn shutdown(&mut self) {
-        self.clear_notify_hwnd();
-        let worker = self.uia_worker.write().take();
-        if let Some(mut w) = worker {
-            w.shutdown();
-        }
-        *self.windows.write() = None;
+        self.uia_worker.get_mut().take();
+        self.notify = None;
+        *self.windows.get_mut() = None;
     }
 }
 
 impl Drop for UiElementDetector {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: CachedWindow = CachedWindow {
+        hwnd: 42,
+        pid: u32::MAX,
+        bounds: PhysicalRect::new(-200, 0, 200, 100),
+    };
+    const POINT: PhysicalPoint = PhysicalPoint::new(-50, 20);
+    const CHILD: PhysicalRect = PhysicalRect::new(-60, 10, 11, 20);
+
+    // Drive the worker queue by hand. No live windows, UIA providers or hooks.
+    fn detector_with_queue() -> (UiElementDetector, Arc<UiaQueue>) {
+        let mut detector = UiElementDetector::new(UiDetectionMode::DetectElements, 0);
+        *detector.windows.get_mut() = Some(Arc::from([WINDOW]));
+        let queue = Arc::new(UiaQueue::default());
+        *detector.uia_worker.get_mut() = Some(UiaWorker {
+            queue: Arc::clone(&queue),
+        });
+        (detector, queue)
+    }
+
+    fn take_request(queue: &UiaQueue) -> UiaRequest {
+        queue.state.lock().pending.take().expect("pending hover")
+    }
+
+    #[test]
+    fn desktop_and_excluded_windows_do_not_start_uia() {
+        let mut detector = UiElementDetector::new(UiDetectionMode::DetectElements, 0);
+        *detector.windows.get_mut() = Some(Arc::from([WINDOW]));
+        assert!(detector.detect_at(PhysicalPoint::new(0, 20)).is_none());
+        detector.set_excluded_hwnds(vec![0, WINDOW.hwnd as isize]);
+        assert!(detector.detect_at(POINT).is_none());
+        assert!(detector.detect_at_blocking(POINT, Duration::ZERO).is_none());
+        assert!(!detector.is_uia_worker_active());
+        assert_eq!(detector.cached_window_count(), 0);
+    }
+
+    #[test]
+    fn snapshot_rejects_shell_helpers_and_own_process() {
+        for class in ["", "#32769", "Progman", "WorkerW", "DummyDwmListenerWindow"] {
+            assert!(is_desktop_or_helper(class));
+        }
+        assert!(!is_desktop_or_helper("ApplicationFrameWindow"));
+        assert!(!is_external_pid(0));
+        assert!(!is_external_pid(std::process::id()));
+        assert!(is_external_pid(WINDOW.pid));
+        assert!(WINDOW.current_target(&HashSet::from([WINDOW.hwnd])).is_none());
+        let invalid = CachedWindow { hwnd: 0, ..WINDOW };
+        assert!(invalid.current_target(&HashSet::new()).is_none());
+    }
+
+    #[test]
+    fn hover_deduplicates_exact_hits_and_preserves_padded_hierarchy() {
+        let (mut detector, queue) = detector_with_queue();
+        assert_eq!(detector.detect_at(POINT).unwrap().bounds, WINDOW.bounds);
+        let req = take_request(&queue);
+        detector.detect_at(POINT);
+        assert!(queue.state.lock().pending.is_none());
+        queue.complete(&req, Some(Arc::from([CHILD, WINDOW.bounds])));
+        detector.set_padding(3);
+        let hit = detector.detect_at(POINT).unwrap();
+        assert_eq!(hit.hwnd, WINDOW.hwnd);
+        assert_eq!(hit.bounds, CHILD.inflate(3));
+        assert_eq!(hit.hierarchy, [CHILD.inflate(3), WINDOW.bounds.inflate(3)]);
+        // Moving even one pixel can cross a control boundary.
+        let next = detector.detect_at(POINT.offset(1, 0)).unwrap();
+        assert_eq!(next.hierarchy, [WINDOW.bounds.inflate(3)]);
+    }
+
+    #[test]
+    fn only_latest_request_can_publish_even_after_returning_to_same_point() {
+        let (detector, queue) = detector_with_queue();
+        detector.detect_at(POINT);
+        let old = take_request(&queue);
+        detector.detect_at(POINT.offset(10, 0));
+        detector.detect_at(POINT);
+        let current = take_request(&queue);
+        assert_eq!(current.pt, POINT);
+        assert_ne!(old.seq, current.seq);
+        queue.complete(&current, Some(Arc::from([CHILD, WINDOW.bounds])));
+        queue.complete(&old, Some(Arc::from([WINDOW.bounds])));
+        assert_eq!(detector.detect_at(POINT).unwrap().bounds, CHILD);
+    }
+
+    #[test]
+    fn blocking_timeout_retires_the_request_and_allows_same_point_retry() {
+        let (detector, queue) = detector_with_queue();
+        detector.detect_at(POINT);
+        let cached = take_request(&queue);
+        queue.complete(&cached, Some(Arc::from([CHILD, WINDOW.bounds])));
+        let hit = detector.detect_at_blocking(POINT, Duration::ZERO).unwrap();
+        assert_eq!(hit.bounds, WINDOW.bounds);
+        assert!(queue.state.lock().pending.is_none());
+        assert_eq!(detector.detect_at(POINT).unwrap().bounds, WINDOW.bounds);
+        let failed = take_request(&queue);
+        queue.complete(&failed, None);
+        assert_eq!(detector.detect_at(POINT).unwrap().bounds, WINDOW.bounds);
+    }
+
+    #[test]
+    fn blocking_wait_accepts_its_own_refinement() {
+        let (detector, queue) = detector_with_queue();
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                detector.detect_at_blocking(POINT, Duration::from_secs(2))
+            });
+            let req = queue.next_request().unwrap();
+            queue.complete(&req, Some(Arc::from([CHILD, WINDOW.bounds])));
+            assert_eq!(waiter.join().unwrap().unwrap().bounds, CHILD);
+        });
+    }
+
+    #[test]
+    fn desktop_miss_and_overlay_changes_cancel_in_flight_work() {
+        let (mut detector, queue) = detector_with_queue();
+        detector.detect_at(POINT);
+        let before_miss = take_request(&queue);
+        assert!(detector.detect_at(PhysicalPoint::new(0, 0)).is_none());
+        queue.complete(&before_miss, Some(Arc::from([CHILD, WINDOW.bounds])));
+        assert_eq!(detector.detect_at(POINT).unwrap().bounds, WINDOW.bounds);
+
+        let before_change = take_request(&queue);
+        detector.set_excluded_hwnds(vec![123]);
+        queue.complete(&before_change, Some(Arc::from([CHILD, WINDOW.bounds])));
+        assert_eq!(detector.detect_at(POINT).unwrap().bounds, WINDOW.bounds);
+        let next = take_request(&queue);
+        assert!(next.excluded.contains(&123));
+        detector.clear_notify_hwnd();
+        assert!(!queue.is_current(next.seq));
+        assert!(queue.state.lock().latest.is_none());
+    }
+
+    #[test]
+    fn superseded_blocking_request_never_consumes_another_points_result() {
+        let (detector, queue) = detector_with_queue();
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                detector.detect_at_blocking(POINT.offset(20, 0), Duration::from_secs(2))
+            });
+            let first = queue.next_request().unwrap();
+            detector.detect_at(POINT);
+            let second = take_request(&queue);
+            queue.complete(&second, Some(Arc::from([CHILD, WINDOW.bounds])));
+            assert!(!queue.is_current(first.seq));
+            assert_eq!(waiter.join().unwrap().unwrap().bounds, WINDOW.bounds);
+            assert_eq!(detector.detect_at(POINT).unwrap().bounds, CHILD);
+        });
+    }
+
+    #[test]
+    fn mode_change_shutdown_and_drop_retire_in_flight_requests() {
+        for action in 0..3 {
+            let (mut detector, queue) = detector_with_queue();
+            detector.detect_at(POINT);
+            let req = take_request(&queue);
+            match action {
+                0 => {
+                    detector.set_mode(UiDetectionMode::WindowsOnly);
+                    assert!(!detector.is_uia_worker_active());
+                    assert_eq!(detector.detect_at(POINT).unwrap().bounds, WINDOW.bounds);
+                }
+                1 => {
+                    detector.shutdown();
+                    assert!(!detector.is_uia_worker_active());
+                    assert_eq!(detector.cached_window_count(), 0);
+                }
+                _ => drop(detector),
+            }
+            queue.complete(&req, Some(Arc::from([CHILD, WINDOW.bounds])));
+            let state = queue.state.lock();
+            assert!(state.shutdown);
+            assert!(state.pending.is_none() && state.latest.is_none());
+        }
+    }
+
+    #[test]
+    fn worker_slots_are_bounded_until_background_teardown_finishes() {
+        let count = AtomicUsize::new(0);
+        let draining = WorkerSlot::acquire(&count).unwrap();
+        let active = WorkerSlot::acquire(&count).unwrap();
+        assert!(WorkerSlot::acquire(&count).is_none());
+        drop(draining);
+        assert!(WorkerSlot::acquire(&count).is_some());
+        drop(active);
+        assert_eq!(count.load(Ordering::Acquire), 0);
     }
 }

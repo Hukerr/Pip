@@ -12,6 +12,9 @@
 //! - 严格零空闲内存占用原则：所有 Direct3D11 / DXGI / Direct2D / DirectWrite / DComp / WIC COM 对象
 //!   仅在 `open_settings_window_modal` 或 `render_settings_preview_png` 期间按需创建，并在退出前彻底释放。
 
+mod shortcut_editor;
+pub use shortcut_editor::{ShortcutChange, ShortcutSave};
+
 use crate::ui_contract::{SettingsHost, SettingsTabId, SettingsTabInfo, SettingsUiError};
 use core_types::annotation::{LineCapStyle, LineJoinStyle, PencilSnapAngle, SizeTier, TextWrapMode};
 use core_types::command::{ExportFormat, ShotAction};
@@ -130,10 +133,9 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LCONTROL,
-    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW,
@@ -739,6 +741,11 @@ pub fn translation_lang_label_zh(code: &str) -> &'static str {
 }
 
 fn localize_action_display_name<'a>(action: &'a ActionShortcutEntry) -> &'a str {
+    if action.builtin && action.id == "capture_prtsc" && action.name == "快速截图 (PrtSc)"
+        && action.hotkey.as_deref() != Some("PrtSc")
+    {
+        return "快速截图";
+    }
     if !action.builtin || (!action.name.is_empty() && !action.name.is_ascii()) {
         return &action.name;
     }
@@ -799,13 +806,13 @@ pub fn find_action_hotkey_conflict(
     active_idx: usize,
     candidate: &str,
 ) -> Option<String> {
-    let target = BuiltInShortcutsConfig::parse_chord(candidate)?;
+    let target = crate::hotkeys::parse_hotkey(candidate)?;
     for (idx, action) in actions.iter().enumerate() {
         if idx == active_idx {
             continue;
         }
         if let Some(ref existing) = action.hotkey
-            && BuiltInShortcutsConfig::parse_chord(existing) == Some(target)
+            && crate::hotkeys::parse_hotkey(existing) == Some(target)
         {
             return Some(localize_action_display_name(action).to_string());
         }
@@ -1767,7 +1774,7 @@ fn tab_visual_meta(id: SettingsTabId) -> TabVisualMeta {
             icon: TabIconKind::ShortcutsActions,
             grad_top: GlassColor::rgb(0x81, 0x8C, 0xF8),
             grad_bot: GlassColor::rgb(0x43, 0x38, 0xCA),
-            subtitle: "Win11 PrintScreen 键接管、全局快捷键录制与自定义 JavaScript 自动化动作",
+            subtitle: "点击功能名称或右侧按键即可修改，支持搜索功能",
         },
         SettingsTabId::BuiltInShortcuts => TabVisualMeta {
             icon: TabIconKind::BuiltInShortcuts,
@@ -1916,11 +1923,6 @@ impl Rect {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HotkeyRecordTarget {
-    ActionHotkey,
-    BuiltInShortcut,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColorPickerTarget {
@@ -1955,6 +1957,7 @@ enum SpecialAction {
     SyncNow,
     ProbeHwEncoders,
     RefreshMemoryTelemetry,
+    CopyOverlayDiagnostics,
     CheckForUpdates,
 }
 
@@ -2006,7 +2009,7 @@ enum InputId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListId {
     ShortcutActions,
-    BuiltInShortcuts,
+    BuiltInShortcuts(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2055,8 +2058,8 @@ enum HitTarget {
     PathOpen(FolderTarget),
     ColorSwatch(ColorPickerTarget),
     ColorResetFollowAccent,
-    HotkeyRecord(HotkeyRecordTarget),
-    HotkeyClear(HotkeyRecordTarget),
+    ClearShortcut(ListId, usize),
+    ResetShortcut(ListId, usize),
     ActionBtn(SpecialAction),
     ListRow(ListId, usize),
     ToggleChip(usize, usize),
@@ -2112,6 +2115,8 @@ struct ToggleChipSpec {
 
 #[derive(Clone)]
 struct ListRowItem {
+    index: usize,
+    can_reset: bool,
     title: String,
     badge: String,
     is_custom: bool,
@@ -2175,12 +2180,7 @@ enum WidgetKind {
         allow_reset_accent: bool,
         is_following_accent: bool,
     },
-    HotkeyRecorder {
-        target: HotkeyRecordTarget,
-        hotkey: String,
-        recording: bool,
-        conflict: Option<String>,
-    },
+
     ButtonRow {
         buttons: Vec<(String, BtnVariant, SpecialAction, f32)>,
     },
@@ -2192,7 +2192,6 @@ enum WidgetKind {
     SelectableList {
         list_id: ListId,
         items: Vec<ListRowItem>,
-        selected: usize,
         row_h: f32,
     },
     CodeBox {
@@ -2326,18 +2325,18 @@ struct SettingsUiState {
 
     // Search & live tab-specific view state
     search_query: String,
-    recording_hotkey: Option<HotkeyRecordTarget>,
+    recording_hotkey: Option<(ListId, usize)>,
+    shortcut_error: Option<String>,
+    shortcut_result: Option<((ListId, usize), ShortcutSave)>,
     selected_action_idx: usize,
     builtin_subtab_idx: usize,
-    selected_builtin_key: Option<String>,
     prtsc_win_enabled: bool,
     prtsc_status_msg: String,
     translation_status_msg: String,
     translation_status_tone: StatusTone,
     script_status_msg: String,
     script_status_tone: StatusTone,
-    builtin_status_msg: String,
-    builtin_status_tone: StatusTone,
+
     sync_status_msg: String,
     sync_status_tone: StatusTone,
     update_status_msg: Option<String>,
@@ -2364,7 +2363,7 @@ impl SettingsUiState {
             Some(ms) => format!("上次云端同步时间戳：{ms} ms"),
             None => "尚未执行云同步。便携导出仅包含非默认可迁移项，自动跳过本机路径、代理与 API 密钥。".into(),
         };
-        let selected_builtin_key = config.builtin_shortcuts.shared.keys().next().cloned();
+
         let default_config_json = serde_json::to_value(AppConfig::default()).ok();
         let mut modified_keys = HashSet::new();
         if let (Some(def), Ok(cur)) = (&default_config_json, serde_json::to_value(&config)) {
@@ -2399,15 +2398,14 @@ impl SettingsUiState {
             recording_hotkey: None,
             selected_action_idx: 0,
             builtin_subtab_idx: 0,
-            selected_builtin_key,
+            shortcut_error: None,
+            shortcut_result: None,
             prtsc_win_enabled,
             prtsc_status_msg,
             translation_status_msg: "支持内置免费翻译、OpenAI / DeepSeek / 本地 Ollama、有道智云及百度翻译。".into(),
             translation_status_tone: StatusTone::Neutral,
-            script_status_msg: "点击「录制快捷键」按下组合键（含 PrtSc / Win+Shift+S / F1-F12），Esc 取消。".into(),
+            script_status_msg: "可编辑选中功能的脚本和托盘入口，点击应用后生效。".into(),
             script_status_tone: StatusTone::Neutral,
-            builtin_status_msg: "在列表中选择任意操作后，点击「录制快捷键」即可即时改键并检测同组冲突。".into(),
-            builtin_status_tone: StatusTone::Neutral,
             sync_status_msg,
             sync_status_tone: StatusTone::Neutral,
             update_status_msg: None,
@@ -2744,8 +2742,11 @@ impl SettingsUiState {
         };
         match id {
             InputId::SearchQuery => {
-                self.search_query = val.to_string();
-                self.set_scroll_immediate(0.0);
+                // Blurring the search box when clicking a result must not scroll it out of view.
+                if self.search_query != val {
+                    self.search_query = val.to_string();
+                    self.set_scroll_immediate(0.0);
+                }
             }
             InputId::FloatingIgnoreApps => {
                 self.config.system.floating_bar_ignore_apps = parse_csv(val);
@@ -3577,47 +3578,7 @@ impl<'a> CanvasBuilder<'a> {
         self.y += row_h;
     }
 
-    fn add_hotkey_recorder(
-        &mut self,
-        label: &str,
-        desc: &str,
-        key: &'static str,
-        target: HotkeyRecordTarget,
-        hotkey: String,
-        recording: bool,
-        conflict: Option<String>,
-    ) {
-        if !self.matches_search(label, desc) {
-            return;
-        }
-        self.push_row_divider_if_needed();
-        let row_h = if desc.is_empty() { 54.0 } else { 62.0 };
-        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
-        let ctrl_w = 340.0f32.min(self.w * 0.62);
-        let ctrl_h = 32.0;
-        let ctrl_rect = Rect::new(
-            row_rect.right() - CARD_PAD_X - ctrl_w,
-            self.y + (row_h - ctrl_h) * 0.5,
-            ctrl_w,
-            ctrl_h,
-        );
-        self.widgets.push(LayoutWidget {
-            row_rect,
-            ctrl_rect,
-            label: label.to_string(),
-            desc: desc.to_string(),
-            config_key: key,
-            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
-            pill_tag: None,
-            kind: WidgetKind::HotkeyRecorder {
-                target,
-                hotkey,
-                recording,
-                conflict,
-            },
-        });
-        self.y += row_h;
-    }
+
 
     fn add_button_row(&mut self, buttons: Vec<(String, BtnVariant, SpecialAction, f32)>) {
         if !self.search_lower.is_empty() && self.card_row_count == 0 {
@@ -3694,7 +3655,6 @@ impl<'a> CanvasBuilder<'a> {
         &mut self,
         list_id: ListId,
         items: Vec<ListRowItem>,
-        selected: usize,
         row_h: f32,
     ) {
         self.push_row_divider_if_needed();
@@ -3715,12 +3675,7 @@ impl<'a> CanvasBuilder<'a> {
             config_key: "",
             is_dirty: false,
             pill_tag: None,
-            kind: WidgetKind::SelectableList {
-                list_id,
-                items,
-                selected,
-                row_h,
-            },
+            kind: WidgetKind::SelectableList { list_id, items, row_h },
         });
         self.y += row_h_total;
     }
@@ -3972,14 +3927,20 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
     let start_y = hero.rect.bottom() + 18.0;
     let mut b = CanvasBuilder::new(col_x, col_w, start_y, &dirty_keys, bold_dirty, &state.search_query);
 
-    if state.search_query.trim().is_empty() {
-        populate_tab_cards(state, state.active_tab, &mut b);
-    } else {
-        // First filter active tab; if empty, search across ALL 13 tabs!
-        populate_tab_cards(state, state.active_tab, &mut b);
+    populate_tab_cards(state, state.active_tab, &mut b);
+    if !state.search_query.trim().is_empty() {
+        // A function may have both a global binding and a shortcut inside a tool.
+        let related = match state.active_tab {
+            SettingsTabId::ShortcutsActions => Some(SettingsTabId::BuiltInShortcuts),
+            SettingsTabId::BuiltInShortcuts => Some(SettingsTabId::ShortcutsActions),
+            _ => None,
+        };
+        if let Some(tab) = related {
+            populate_tab_cards(state, tab, &mut b);
+        }
         if b.cards.is_empty() {
             for tab in &SETTINGS_TABS {
-                if tab.id != state.active_tab {
+                if tab.id != state.active_tab && Some(tab.id) != related {
                     populate_tab_cards(state, tab.id, &mut b);
                 }
             }
@@ -6280,6 +6241,7 @@ fn build_tab_global_mouse(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
 
 // ---------- Tab 9: 快捷键 / 动作 ----------
 fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
+    shortcut_editor::build_global_list(state, b);
     let sc = &state.config.shortcuts;
 
     b.begin_card("PrintScreen (PrtSc) 一键接管", "支持 Win11 自动释放系统截图工具占用并无缝接管 PrtSc", None);
@@ -6316,43 +6278,9 @@ fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_
     let sel_idx = state
         .selected_action_idx
         .min(sc.actions.len().saturating_sub(1));
-    let items: Vec<ListRowItem> = sc
-        .actions
-        .iter()
-        .enumerate()
-        .map(|(idx, a)| {
-            let hk = a.hotkey.as_deref().unwrap_or("未绑定");
-            let conflict = a
-                .hotkey
-                .as_deref()
-                .and_then(|k| find_action_hotkey_conflict(&sc.actions, idx, k))
-                .is_some();
-            ListRowItem {
-                title: localize_action_display_name(a).to_string(),
-                badge: hk.to_string(),
-                is_custom: !a.builtin,
-                is_conflict: conflict,
-            }
-        })
-        .collect();
-
-    b.begin_card("全局动作列表 (内置 + 自定义 JS 脚本)", "点击任意动作可在下方录制快捷键或编辑自动化脚本", None);
-    b.add_selectable_list(ListId::ShortcutActions, items, sel_idx, 36.0);
-    b.add_button_row(vec![
-        ("新建自定义动作".into(), BtnVariant::AccentSoft, SpecialAction::AddCustomScript, 128.0),
-        ("删除自定义动作".into(), BtnVariant::Secondary, SpecialAction::DeleteCustomScript, 128.0),
-        ("清除全部热键".into(), BtnVariant::DangerSoft, SpecialAction::ClearAllActionHotkeys, 118.0),
-    ]);
-    b.end_card();
-
     if let Some(cur) = sc.actions.get(sel_idx) {
-        let cur_hk = cur.hotkey.clone().unwrap_or_default();
-        let conflict = cur
-            .hotkey
-            .as_deref()
-            .and_then(|k| find_action_hotkey_conflict(&sc.actions, sel_idx, k));
         let title_str = format!("动作编辑器 — {}", localize_action_display_name(cur));
-        b.begin_card(title_str, "修改热键、托盘入口及对应 pixpin.* JavaScript 执行脚本", None);
+        b.begin_card(title_str, "在上方点选功能，编辑托盘入口及对应脚本", None);
         b.add_text_input(
             "动作显示名称",
             "",
@@ -6364,15 +6292,7 @@ fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_
             false,
             240.0,
         );
-        b.add_hotkey_recorder(
-            "全局快捷键绑定",
-            "点击右侧按钮后直接按下键盘组合键（支持 PrtSc / Win+Shift+S / F1–F12）",
-            "shortcuts.actions",
-            HotkeyRecordTarget::ActionHotkey,
-            cur_hk,
-            state.recording_hotkey == Some(HotkeyRecordTarget::ActionHotkey),
-            conflict,
-        );
+
         b.add_toggle(
             "显示在右键托盘菜单中",
             "",
@@ -6432,68 +6352,7 @@ fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_
 
 // ---------- Tab 10: 内置快捷键 ----------
 fn build_tab_builtin_shortcuts(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
-    let pages = builtin_shortcut_pages(&state.config.builtin_shortcuts);
-    let labels: Vec<&str> = pages.iter().map(|(n, _)| *n).collect();
-    let group_idx = state.builtin_subtab_idx.min(pages.len().saturating_sub(1));
-
-    b.begin_card("场景分组与小键盘设置", "覆盖 8 个软件内场景快捷键，全部支持实时按键录制", None);
-    b.add_dropdown(
-        "当前快捷键场景分组",
-        "",
-        "",
-        &labels,
-        group_idx,
-        248.0,
-        DropdownSetter::BuiltInGroup,
-    );
-    b.add_toggle(
-        "混用小键盘和主键盘",
-        "数字小键盘与主键盘数字/运算键等效触发",
-        "builtin_shortcuts.merge_numpad_with_main",
-        state.config.builtin_shortcuts.merge_numpad_with_main,
-        true,
-        |c, v| c.builtin_shortcuts.merge_numpad_with_main = v,
-    );
-    b.end_card();
-
-    if let Some((group_name, map)) = pages.get(group_idx) {
-        let mut items = Vec::with_capacity(map.len());
-        let mut sel_row = 0usize;
-        let mut cur_val = String::new();
-        let mut cur_conflict = None;
-        for (idx, (k, v)) in map.iter().enumerate() {
-            let conflict = find_builtin_shortcut_conflict(map, k, v);
-            if state.selected_builtin_key.as_deref() == Some(k.as_str()) {
-                sel_row = idx;
-                cur_val = v.clone();
-                cur_conflict = conflict.clone();
-            }
-            items.push(ListRowItem {
-                title: builtin_shortcut_label_zh(k).to_string(),
-                badge: if v.is_empty() { "未设置".into() } else { v.clone() },
-                is_custom: false,
-                is_conflict: conflict.is_some(),
-            });
-        }
-
-        b.begin_card(format!("分组键位列表 — {group_name}"), "单击任意行选中后，使用下方录制器一键改键", None);
-        b.add_selectable_list(ListId::BuiltInShortcuts, items, sel_row, 34.0);
-        b.add_hotkey_recorder(
-            "所选操作快捷键",
-            state
-                .selected_builtin_key
-                .as_deref()
-                .map(builtin_shortcut_label_zh)
-                .unwrap_or("请先点击上方列表选中一项"),
-            "builtin_shortcuts",
-            HotkeyRecordTarget::BuiltInShortcut,
-            cur_val,
-            state.recording_hotkey == Some(HotkeyRecordTarget::BuiltInShortcut),
-            cur_conflict,
-        );
-        b.add_status_banner(state.builtin_status_msg.clone(), state.builtin_status_tone, None);
-        b.end_card();
-    }
+    shortcut_editor::build_builtin_list(state, b);
 }
 
 // ---------- Tab 11: 脚本 ----------
@@ -6671,6 +6530,12 @@ fn build_tab_performance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
         };
         b.add_status_banner(msg, if encs.is_empty() { StatusTone::Neutral } else { StatusTone::Ok }, None);
     }
+    b.end_card();
+
+    b.begin_card("截图性能诊断", "先截图并拖动选区，按 Esc 退出也可记录。仅保留本次运行中最近一次的数据。", None);
+    b.add_button_row(vec![
+        ("复制性能诊断".into(), BtnVariant::AccentSoft, SpecialAction::CopyOverlayDiagnostics, 144.0),
+    ]);
     b.end_card();
 
     b.begin_card("内存驻留策略", "在极致省内存 (< 5 MB) 与毫秒级热唤醒之间自由平衡", None);
@@ -8213,14 +8078,19 @@ fn paint_settings_frame(
         // Brand Header (`224 × 48 DIP`)
         let logo_r = Rect::new(layout.brand_rect.x + 14.0, layout.brand_rect.y + 11.0, 26.0, 26.0);
         draw_brand_badge(rt, cache, logo_r, &theme, scale);
-        let brand_txt_r = Rect::new(logo_r.right() + 9.0, layout.brand_rect.y, 108.0, TOPBAR_H);
+        // Leave room for the prerelease suffix in local test builds.
+        let (version_w, version_font) = if APP_VERSION_TAG.len() > 7 {
+            (76.0, &fonts.pill)
+        } else {
+            (48.0, &fonts.mono_center)
+        };
+        let ver_r = Rect::new(layout.brand_rect.right() - 10.0 - version_w, layout.brand_rect.y + 14.0, version_w, 20.0);
+        let title_x = logo_r.right() + 9.0;
+        let brand_txt_r = Rect::new(title_x, layout.brand_rect.y, ver_r.x - title_x - 4.0, TOPBAR_H);
         cache.draw_text(rt, "瞬贴 SwiftPin", &fonts.brand_title, brand_txt_r, theme.text_ink);
-
-        // Monospace version chip (synced automatically with Cargo.toml)
-        let ver_r = Rect::new(layout.brand_rect.right() - 58.0, layout.brand_rect.y + 14.0, 48.0, 20.0);
         rt.FillRoundedRectangle(&ver_r.to_rounded(6.0), cache.brush(theme.panel_alt));
         rt.DrawRoundedRectangle(&ver_r.inset(0.5, 0.5).to_rounded(5.5), cache.brush(theme.card_border), 0.85, None);
-        cache.draw_text(rt, APP_VERSION_TAG, &fonts.mono_center, ver_r, theme.text_subtle);
+        cache.draw_text(rt, APP_VERSION_TAG, version_font, ver_r, theme.text_subtle);
 
         // Brand bottom hairline
         let brand_div_y = snap(layout.brand_rect.bottom(), scale);
@@ -8909,51 +8779,7 @@ fn paint_settings_frame(
                     };
                     cache.draw_text(rt, &hex_lbl, &fonts.mono_med, Rect::new(chip.right() + 9.0, pill_r.y, pill_r.w - 38.0, pill_r.h), theme.text_ink);
                 }
-                WidgetKind::HotkeyRecorder { target, hotkey, recording, conflict } => {
-                    let clr_w = 54.0;
-                    let rec_w = if *recording { 164.0 } else { 96.0 };
-                    let gap = 8.0;
-                    let clr_r = Rect::new(cr.right() - clr_w, cr.y, clr_w, cr.h);
-                    let rec_r = Rect::new(clr_r.x - gap - rec_w, cr.y, rec_w, cr.h);
-                    let kbd_area = Rect::new(cr.x, cr.y, (rec_r.x - cr.x - gap).max(60.0), cr.h);
 
-                    if *recording {
-                        let pulse_r = Rect::new(cr.x, cr.y, clr_r.x - cr.x - gap, cr.h);
-                        let halo = cache.brush(theme.accent_soft);
-                        rt.FillRoundedRectangle(&pulse_r.inset(-3.0, -3.0).to_rounded(11.0), halo);
-                        rt.FillRoundedRectangle(&pulse_r.to_rounded(8.0), halo);
-                        rt.DrawRoundedRectangle(&pulse_r.inset(0.5, 0.5).to_rounded(7.5), cache.brush(theme.accent), 1.5, None);
-                        cache.draw_text(rt, "请按下快捷键… (Esc 取消)", &fonts.small_center, pulse_r, theme.accent);
-                    } else {
-                        draw_kbd_chord(rt, cache, fonts, &theme, kbd_area, hotkey, true, conflict.is_some(), scale);
-                        draw_button(
-                            rt,
-                            cache,
-                            fonts,
-                            &theme,
-                            rec_r,
-                            "录制快捷键",
-                            BtnVariant::AccentSoft,
-                            state.hover == Some(HitTarget::HotkeyRecord(*target)),
-                            state.pressed == Some(HitTarget::HotkeyRecord(*target)),
-                            false,
-                            scale,
-                        );
-                    }
-                    draw_button(
-                        rt,
-                        cache,
-                        fonts,
-                        &theme,
-                        clr_r,
-                        "清除",
-                        BtnVariant::Secondary,
-                        state.hover == Some(HitTarget::HotkeyClear(*target)),
-                        state.pressed == Some(HitTarget::HotkeyClear(*target)),
-                        false,
-                        scale,
-                    );
-                }
                 WidgetKind::ButtonRow { buttons } => {
                     let mut bx = cr.x;
                     for (lbl, var, act, bw) in buttons {
@@ -9008,7 +8834,7 @@ fn paint_settings_frame(
                     let fg_col = if *tone == StatusTone::Neutral { theme.text_muted } else { theme.text_ink };
                     cache.draw_text(rt, text, &fonts.small_med, txt_r, fg_col);
                 }
-                WidgetKind::SelectableList { list_id, items, selected, row_h } => {
+                WidgetKind::SelectableList { list_id, items, row_h } => {
                     rt.FillRoundedRectangle(&cr.to_rounded(10.0), cache.brush(theme.sub_tile));
                     rt.DrawRoundedRectangle(&cr.inset(0.5, 0.5).to_rounded(9.5), cache.brush(theme.card_border), 0.9, None);
                     for (ri, item) in items.iter().enumerate() {
@@ -9016,29 +8842,51 @@ fn paint_settings_frame(
                         if ir.bottom() < vp.y - 4.0 || ir.y > vp.bottom() + 4.0 {
                             continue;
                         }
-                        let is_sel = ri == *selected;
-                        let is_hov = state.hover == Some(HitTarget::ListRow(*list_id, ri));
-                        if is_sel {
-                            rt.FillRoundedRectangle(&ir.to_rounded(7.0), cache.brush(theme.accent_soft));
-                            rt.DrawRoundedRectangle(&ir.inset(0.5, 0.5).to_rounded(6.5), cache.brush(theme.accent.with_alpha(0.45)), 0.9, None);
-                        } else if is_hov {
+                        let row = (*list_id, item.index);
+                        let recording = state.recording_hotkey == Some(row);
+                        let hovered = state.hover == Some(HitTarget::ListRow(row.0, row.1));
+                        let error = state.shortcut_error.as_deref().filter(|_| recording);
+                        let accent = if error.is_some() { theme.status_danger } else { theme.accent };
+                        if recording {
+                            rt.FillRoundedRectangle(&ir.to_rounded(7.0), cache.brush(accent.with_alpha(0.10)));
+                            rt.DrawRoundedRectangle(&ir.inset(0.7, 0.7).to_rounded(6.3), cache.brush(accent), 1.3, None);
+                        } else if hovered {
                             rt.FillRoundedRectangle(&ir.to_rounded(7.0), cache.brush(theme.sidebar_hover_bg));
                         }
-                        let title_r = Rect::new(ir.x + 12.0, ir.y, ir.w - 170.0, ir.h);
-                        cache.draw_text(
-                            rt,
-                            &item.title,
-                            if is_sel { &fonts.row_title_bold } else { &fonts.body_med },
-                            title_r,
-                            if is_sel { theme.text_ink } else { theme.text_muted },
-                        );
-                        if item.is_custom {
-                            let tag_r = Rect::new(ir.right() - 216.0, ir.y + (ir.h - 18.0) * 0.5, 44.0, 18.0);
-                            rt.FillRoundedRectangle(&tag_r.to_rounded(9.0), cache.brush(theme.accent_soft));
-                            cache.draw_text(rt, "JS", &fonts.pill, tag_r, theme.accent);
+                        let title_w = (ir.w * 0.42).min(240.0);
+                        let title_r = Rect::new(ir.x + 12.0, ir.y, title_w - 12.0, ir.h);
+                        cache.draw_text(rt, &item.title, if recording { &fonts.row_title_bold } else { &fonts.body_med },
+                            title_r, if recording || hovered { accent } else { theme.text_ink });
+                        let (reset, clear) = shortcut_editor::row_controls(ir);
+                        let info_x = title_r.right() + 4.0;
+                        if recording {
+                            let prompt = Rect::new(info_x, ir.y, ir.right() - info_x - 12.0, ir.h);
+                            cache.draw_text(rt, error.unwrap_or("请按下新快捷键    ·    Esc 取消"), &fonts.small_center, prompt, accent);
+                            continue;
                         }
-                        let kbd_r = Rect::new(ir.right() - 164.0, ir.y, 154.0, ir.h);
-                        draw_kbd_chord(rt, cache, fonts, &theme, kbd_r, &item.badge, true, item.is_conflict, scale);
+                        let key_r = Rect::new(info_x, ir.y, reset.x - info_x - 6.0, ir.h);
+                        draw_kbd_chord(rt, cache, fonts, &theme, key_r, &item.badge, true, item.is_conflict, scale);
+                        let result = state.shortcut_result.filter(|(target, _)| *target == row);
+                        let indicator = match result {
+                            Some((_, ShortcutSave::Saved)) => Some(("已保存", theme.status_ok)),
+                            Some((_, ShortcutSave::PendingAction)) => Some(("待应用", theme.accent)),
+                            None if item.is_custom => Some(("JS", theme.text_subtle)),
+                            _ => None,
+                        };
+                        if let Some((text, color)) = indicator {
+                            let badge = Rect::new(title_r.right() - 40.0, ir.y, 46.0, ir.h);
+                            if (item.title.chars().count() as f32 * 14.0) < title_r.w - 42.0 {
+                                cache.draw_text(rt, text, &fonts.small_center, badge, color);
+                            }
+                        }
+                        if item.can_reset {
+                            let active = state.hover == Some(HitTarget::ResetShortcut(row.0, row.1));
+                            cache.draw_text(rt, "恢复", &fonts.small_center, reset, if active { theme.accent } else { theme.text_muted });
+                        }
+                        if !item.badge.is_empty() {
+                            let active = state.hover == Some(HitTarget::ClearShortcut(row.0, row.1));
+                            cache.draw_text(rt, "清除", &fonts.small_center, clear, if active { theme.status_danger } else { theme.text_subtle });
+                        }
                     }
                 }
                 WidgetKind::CodeBox { id, text, read_only } => {
@@ -9807,16 +9655,7 @@ fn hit_test_layout(state: &SettingsUiState, layout: &PageLayout, px: f32, py: f3
                     return Some(HitTarget::ColorSwatch(*target));
                 }
             }
-            WidgetKind::HotkeyRecorder { target, .. } => {
-                let clr_w = 54.0;
-                let clr_r = Rect::new(cr.right() - clr_w, cr.y, clr_w, cr.h);
-                if clr_r.contains(px, py) {
-                    return Some(HitTarget::HotkeyClear(*target));
-                }
-                if cr.contains(px, py) {
-                    return Some(HitTarget::HotkeyRecord(*target));
-                }
-            }
+
             WidgetKind::ButtonRow { buttons } => {
                 let mut bx = cr.x;
                 for (_, _, act, bw) in buttons {
@@ -9841,8 +9680,19 @@ fn hit_test_layout(state: &SettingsUiState, layout: &PageLayout, px: f32, py: f3
                     let rel_y = py - (cr.y + 4.0);
                     if rel_y >= 0.0 {
                         let ri = (rel_y / *row_h) as usize;
-                        if ri < items.len() {
-                            return Some(HitTarget::ListRow(*list_id, ri));
+                        if let Some(item) = items.get(ri) {
+                            let row = (*list_id, item.index);
+                            if state.recording_hotkey != Some(row) {
+                                let ir = Rect::new(cr.x + 4.0, cr.y + 4.0 + ri as f32 * *row_h, cr.w - 8.0, *row_h - 2.0);
+                                let (reset, clear) = shortcut_editor::row_controls(ir);
+                                if item.can_reset && reset.contains(px, py) {
+                                    return Some(HitTarget::ResetShortcut(row.0, row.1));
+                                }
+                                if !item.badge.is_empty() && clear.contains(px, py) {
+                                    return Some(HitTarget::ClearShortcut(row.0, row.1));
+                                }
+                            }
+                            return Some(HitTarget::ListRow(row.0, row.1));
                         }
                     }
                 }
@@ -10342,6 +10192,7 @@ enum DeferredAction {
     ToggleMaximizeWindow,
     SyncDwmPolarity,
     SetHotkeyRecordingHost(bool),
+    SaveShortcut(ShortcutChange),
     RefreshTabHostData(SettingsTabId),
     ApplyConfig,
     PickColor(ColorPickerTarget),
@@ -10423,7 +10274,8 @@ impl LiveSettingsWindow {
         }
     }
 
-    fn set_recording_hotkey(&mut self, next: Option<HotkeyRecordTarget>) {
+    fn set_recording_hotkey(&mut self, next: Option<(ListId, usize)>) {
+        self.state.shortcut_error = None;
         let was = self.state.recording_hotkey.is_some();
         let now = next.is_some();
         self.state.recording_hotkey = next;
@@ -10478,6 +10330,10 @@ impl LiveSettingsWindow {
     fn handle_click(&mut self, hwnd: HWND, px: f32, py: f32) -> bool {
         let hit = hit_test_layout(&self.state, &self.layout, px, py);
         let mut needs_capture = false;
+        if !matches!(hit, Some(HitTarget::ListRow(..) | HitTarget::ClearShortcut(..) | HitTarget::ResetShortcut(..))) {
+            self.set_recording_hotkey(None);
+            self.state.shortcut_result = None;
+        }
 
         // Clicking outside open dropdown dismisses it cleanly
         if self.state.open_dropdown.is_some()
@@ -10703,10 +10559,7 @@ impl LiveSettingsWindow {
                         }
                         DropdownSetter::BuiltInGroup => {
                             self.state.builtin_subtab_idx = opt_idx.min(7);
-                            let pages = builtin_shortcut_pages(&self.state.config.builtin_shortcuts);
-                            self.state.selected_builtin_key = pages
-                                .get(self.state.builtin_subtab_idx)
-                                .and_then(|(_, m)| m.keys().next().cloned());
+                            self.state.shortcut_result = None;
                         }
                     }
                     self.rebuild_layout();
@@ -10734,54 +10587,11 @@ impl LiveSettingsWindow {
                 self.state.mark_config_dirty();
                 self.rebuild_layout();
             }
-            HitTarget::HotkeyRecord(rec_target) => {
-                if self.state.recording_hotkey == Some(rec_target) {
-                    self.set_recording_hotkey(None);
-                } else if rec_target == HotkeyRecordTarget::BuiltInShortcut
-                    && self.state.selected_builtin_key.is_none()
-                {
-                    self.state.builtin_status_msg = "请先在列表中点击选择一项内置操作，再开始录制。".into();
-                    self.state.builtin_status_tone = StatusTone::Warn;
-                } else {
-                    self.set_recording_hotkey(Some(rec_target));
-                }
-                self.rebuild_layout();
+            HitTarget::ClearShortcut(list, index) => {
+                self.start_shortcut((list, index));
+                self.queue_shortcut(None);
             }
-            HitTarget::HotkeyClear(rec_target) => {
-                self.set_recording_hotkey(None);
-                match rec_target {
-                    HotkeyRecordTarget::ActionHotkey => {
-                        if let Some(entry) = self
-                            .state
-                            .config
-                            .shortcuts
-                            .actions
-                            .get_mut(self.state.selected_action_idx)
-                        {
-                            entry.hotkey = None;
-                            if entry.id == "toggle_record" {
-                                self.state.config.shortcuts.stop_record_hotkey = None;
-                            }
-                        }
-                        self.state.script_status_msg = "已清除当前动作的全局快捷键。".into();
-                        self.state.script_status_tone = StatusTone::Neutral;
-                    }
-                    HotkeyRecordTarget::BuiltInShortcut => {
-                        if let Some(ref key) = self.state.selected_builtin_key
-                            && let Some(map) = builtin_map_mut(
-                                &mut self.state.config.builtin_shortcuts,
-                                self.state.builtin_subtab_idx,
-                            )
-                        {
-                            map.insert(key.clone(), String::new());
-                        }
-                        self.state.builtin_status_msg = "已清除所选内置快捷键。".into();
-                        self.state.builtin_status_tone = StatusTone::Neutral;
-                    }
-                }
-                self.state.mark_config_dirty();
-                self.rebuild_layout();
-            }
+            HitTarget::ResetShortcut(list, index) => self.reset_shortcut((list, index)),
             HitTarget::ActionBtn(act) => {
                 if act == SpecialAction::CheckForUpdates {
                     self.pending_actions.push_back(DeferredAction::CheckForUpdates);
@@ -10789,23 +10599,7 @@ impl LiveSettingsWindow {
                     self.pending_actions.push_back(DeferredAction::Special(act));
                 }
             }
-            HitTarget::ListRow(list_id, ri) => match list_id {
-                ListId::ShortcutActions => {
-                    self.set_recording_hotkey(None);
-                    self.state.selected_action_idx = ri;
-                    self.rebuild_layout();
-                }
-                ListId::BuiltInShortcuts => {
-                    self.set_recording_hotkey(None);
-                    let pages = builtin_shortcut_pages(&self.state.config.builtin_shortcuts);
-                    if let Some((_, map)) = pages.get(self.state.builtin_subtab_idx)
-                        && let Some((k, _)) = map.iter().nth(ri)
-                    {
-                        self.state.selected_builtin_key = Some(k.clone());
-                        self.rebuild_layout();
-                    }
-                }
-            },
+            HitTarget::ListRow(list, index) => self.start_shortcut((list, index)),
             HitTarget::ToggleChip(widx, ci) => {
                 if let Some(w) = self.layout.widgets.get(widx)
                     && let WidgetKind::ToggleChips { chips } = &w.kind
@@ -10847,141 +10641,12 @@ impl LiveSettingsWindow {
         needs_capture
     }
 
-    fn handle_recorded_key(&mut self, hwnd: HWND, vk: u16, is_ext: bool) -> bool {
-        let Some(target) = self.state.recording_hotkey else {
-            return false;
-        };
-        if matches!(
-            vk,
-            x if x == VK_SHIFT.0
-                || x == VK_CONTROL.0
-                || x == VK_MENU.0
-                || x == VK_LWIN.0
-                || x == VK_RWIN.0
-                || x == VK_LSHIFT.0
-                || x == VK_RSHIFT.0
-                || x == VK_LCONTROL.0
-                || x == VK_RCONTROL.0
-                || x == VK_LMENU.0
-                || x == VK_RMENU.0
-        ) {
-            return true;
-        }
-
-        let down = |k: u16| unsafe { (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0 };
-        let ctrl = down(VK_CONTROL.0);
-        let shift = down(VK_SHIFT.0);
-        let alt = down(VK_MENU.0);
-        let win = down(VK_LWIN.0) || down(VK_RWIN.0);
-
-        if vk == VK_ESCAPE.0 && !ctrl && !shift && !alt && !win {
-            self.set_recording_hotkey(None);
-            self.rebuild_layout();
-            self.invalidate(hwnd);
-            return true;
-        }
-
-        if (vk == VK_BACK.0 || vk == VK_DELETE.0) && !ctrl && !shift && !alt && !win {
-            self.set_recording_hotkey(None);
-            match target {
-                HotkeyRecordTarget::ActionHotkey => {
-                    if let Some(entry) = self
-                        .state
-                        .config
-                        .shortcuts
-                        .actions
-                        .get_mut(self.state.selected_action_idx)
-                    {
-                        entry.hotkey = None;
-                        if entry.id == "toggle_record" {
-                            self.state.config.shortcuts.stop_record_hotkey = None;
-                        }
-                    }
-                    self.state.script_status_msg = "已清除当前动作的全局快捷键。".into();
-                    self.state.script_status_tone = StatusTone::Neutral;
-                }
-                HotkeyRecordTarget::BuiltInShortcut => {
-                    if let Some(ref k) = self.state.selected_builtin_key
-                        && let Some(map) = builtin_map_mut(
-                            &mut self.state.config.builtin_shortcuts,
-                            self.state.builtin_subtab_idx,
-                        )
-                    {
-                        map.insert(k.clone(), String::new());
-                    }
-                    self.state.builtin_status_msg = "已清除所选内置快捷键。".into();
-                    self.state.builtin_status_tone = StatusTone::Neutral;
-                }
-            }
-            self.state.mark_config_dirty();
-            self.rebuild_layout();
-            self.invalidate(hwnd);
-            return true;
-        }
-
-        let is_numpad = matches!(vk, 0x60..=0x6F) || (vk == VK_RETURN.0 && is_ext);
-        let Some(formatted) = format_recorded_hotkey(vk, ctrl, shift, alt, win, is_numpad) else {
-            return true;
-        };
-
-        self.set_recording_hotkey(None);
-        match target {
-            HotkeyRecordTarget::ActionHotkey => {
-                let conflict = find_action_hotkey_conflict(
-                    &self.state.config.shortcuts.actions,
-                    self.state.selected_action_idx,
-                    &formatted,
-                );
-                if let Some(entry) = self
-                    .state
-                    .config
-                    .shortcuts
-                    .actions
-                    .get_mut(self.state.selected_action_idx)
-                {
-                    entry.hotkey = Some(formatted.clone());
-                    if entry.id == "toggle_record" {
-                        self.state.config.shortcuts.stop_record_hotkey = entry.hotkey.clone();
-                    }
-                }
-                match conflict {
-                    Some(other) => {
-                        self.state.script_status_msg = format!("已录制「{formatted}」⚠ 与动作「{other}」冲突！");
-                        self.state.script_status_tone = StatusTone::Warn;
-                    }
-                    None => {
-                        self.state.script_status_msg = format!("已录制快捷键：{formatted} ✓（点击「应用」或「确定」生效）");
-                        self.state.script_status_tone = StatusTone::Ok;
-                    }
-                }
-            }
-            HotkeyRecordTarget::BuiltInShortcut => {
-                let mut conflict = None;
-                if let Some(ref k) = self.state.selected_builtin_key
-                    && let Some(map) = builtin_map_mut(
-                        &mut self.state.config.builtin_shortcuts,
-                        self.state.builtin_subtab_idx,
-                    )
-                {
-                    conflict = find_builtin_shortcut_conflict(map, k, &formatted);
-                    map.insert(k.clone(), formatted.clone());
-                }
-                match conflict {
-                    Some(other) => {
-                        self.state.builtin_status_msg = format!("已录制「{formatted}」⚠ 与同组内「{other}」冲突！");
-                        self.state.builtin_status_tone = StatusTone::Warn;
-                    }
-                    None => {
-                        self.state.builtin_status_msg = format!("已录制内置快捷键：{formatted} ✓");
-                        self.state.builtin_status_tone = StatusTone::Ok;
-                    }
-                }
-            }
-        }
-        self.state.mark_config_dirty();
-        self.rebuild_layout();
+    fn handle_recorded_key(&mut self, hwnd: HWND, vk: u16, is_ext: bool) {
+        // Read modifiers at the time of this message, even if the key has since been released.
+        let down = |k: u16| unsafe { GetKeyState(k as i32) < 0 };
+        self.record_key(vk, down(VK_CONTROL.0), down(VK_SHIFT.0), down(VK_MENU.0),
+            down(VK_LWIN.0) || down(VK_RWIN.0), is_ext);
         self.invalidate(hwnd);
-        true
     }
 
     fn handle_char(&mut self, hwnd: HWND, code_unit: u16) {
@@ -11119,6 +10784,12 @@ fn drain_deferred_actions(
                     (win.state.is_dark(), win.state.backdrop_active)
                 };
                 apply_win11_dwm_chrome(hwnd, is_dark, backdrop_active);
+            }
+            DeferredAction::SaveShortcut(change) => {
+                let result = host.on_save_shortcut(&change);
+                let mut win = cell.borrow_mut();
+                win.finish_shortcut(&change, result);
+                win.invalidate(hwnd);
             }
             DeferredAction::SetHotkeyRecordingHost(now) => {
                 let should_notify = {
@@ -11440,9 +11111,13 @@ fn drain_deferred_actions(
                     open_uri_or_folder_win32(hwnd, "ms-settings:easeofaccess-keyboard");
                 }
                 SpecialAction::CopyScriptReference => {
-                    write_win32_clipboard_text(hwnd, script_api_reference_text());
+                    let copied = write_win32_clipboard_text(hwnd, script_api_reference_text());
                     let mut win = cell.borrow_mut();
-                    win.trigger_toast(hwnd, "已复制完整 JS API 速查文档到剪贴板 ✓", StatusTone::Ok);
+                    if copied {
+                        win.trigger_toast(hwnd, "已复制完整 JS API 速查文档到剪贴板 ✓", StatusTone::Ok);
+                    } else {
+                        win.trigger_toast(hwnd, "无法写入剪贴板，请重试", StatusTone::Warn);
+                    }
                     win.invalidate(hwnd);
                 }
                 SpecialAction::TestTranslation => {
@@ -11605,6 +11280,17 @@ fn drain_deferred_actions(
                     win.state.hw_encoders = Some(encs);
                     win.rebuild_layout();
                     win.trigger_toast(hwnd, "已完成本机硬件 H.264 编码器检测", StatusTone::Ok);
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::CopyOverlayDiagnostics => {
+                    let (message, tone) = match host.last_overlay_diagnostics() {
+                        None => ("请先截图并拖动选区，按 Esc 退出后再复制", StatusTone::Warn),
+                        Some(report) if write_win32_clipboard_text(hwnd, &report.replace('\n', "\r\n")) =>
+                            ("已复制最近一次截图的性能诊断，不含截图内容", StatusTone::Ok),
+                        Some(_) => ("无法写入剪贴板，请重试", StatusTone::Warn),
+                    };
+                    let mut win = cell.borrow_mut();
+                    win.trigger_toast(hwnd, message, tone);
                     win.invalidate(hwnd);
                 }
                 SpecialAction::RefreshMemoryTelemetry => {
@@ -11904,22 +11590,17 @@ unsafe fn run_settings_window_inner(
             }
             // Intercept physical hotkeys while Hotkey Recorder is active
             let is_recording = live_cell.borrow().state.recording_hotkey.is_some();
-            if is_recording
+            if is_recording && msg.hwnd == hwnd
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
             {
                 let vk = (msg.wParam.0 & 0xFFFF) as u16;
                 let is_up = matches!(msg.message, WM_KEYUP | WM_SYSKEYUP);
-                let should_capture = if vk == VK_SNAPSHOT.0 { true } else { !is_up };
-                if should_capture {
+                if (!is_up && msg.lParam.0 & (1 << 30) == 0) || (is_up && vk == VK_SNAPSHOT.0) {
                     let is_ext = ((msg.lParam.0 as usize) & (1 << 24)) != 0;
-                    let handled = live_cell.borrow_mut().handle_recorded_key(hwnd, vk, is_ext);
+                    live_cell.borrow_mut().handle_recorded_key(hwnd, vk, is_ext);
                     drain_deferred_actions(hwnd, live_cell, host);
-                    if handled {
-                        continue;
-                    }
-                } else {
-                    continue;
                 }
+                continue;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -12283,6 +11964,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         LRESULT(0)
                     }
                     WM_ACTIVATE => {
+                        if wparam.0 & 0xffff == 0 {
+                            win.set_recording_hotkey(None);
+                        }
                         win.invalidate(hwnd);
                         LRESULT(0)
                     }
@@ -12506,26 +12190,33 @@ fn read_win32_clipboard_text(owner: HWND) -> Option<String> {
     }
 }
 
-fn write_win32_clipboard_text(owner: HWND, text: &str) {
+fn write_win32_clipboard_text(owner: HWND, text: &str) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = wide.len() * 2;
     unsafe {
-        if OpenClipboard(Some(owner)).is_err() {
-            return;
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) else {
+            return false;
+        };
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            return false;
         }
-        let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            let dst = GlobalLock(hmem) as *mut u16;
-            if !dst.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(
-                    CF_UNICODETEXT_ID,
-                    Some(windows::Win32::Foundation::HANDLE(hmem.0)),
-                );
-            }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let copied = if OpenClipboard(Some(owner)).is_ok() {
+            let ok = EmptyClipboard().is_ok()
+                && SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0))).is_ok();
+            let _ = CloseClipboard();
+            ok
+        } else {
+            false
+        };
+        // Ownership transfers to the system only when SetClipboardData succeeds.
+        if !copied {
+            let _ = GlobalFree(Some(hmem));
         }
-        let _ = CloseClipboard();
+        copied
     }
 }
 
@@ -12966,33 +12657,18 @@ mod tests {
         assert_eq!(state.get_input_value(InputId::ActionName), "极速截屏");
         assert_eq!(state.config.shortcuts.actions[0].name, "极速截屏");
 
-        // 5. Clicking the <kbd> area of HotkeyRecorder triggers HotkeyRecord (and Clear triggers HotkeyClear)
-        let layout0 = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
-        let hk_y = layout0
-            .widgets
-            .iter()
-            .find(|w| matches!(w.kind, WidgetKind::HotkeyRecorder { .. }))
-            .expect("HotkeyRecorder widget exists on ShortcutsActions tab")
-            .ctrl_rect
-            .y;
-        state.scroll_y = (hk_y - 120.0).max(0.0);
+        // The action name and chord are both direct entry points without scrolling.
+        state.set_scroll_immediate(0.0);
         let layout = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
-        let hk_widget = layout
-            .widgets
-            .iter()
-            .find(|w| matches!(w.kind, WidgetKind::HotkeyRecorder { .. }))
-            .expect("HotkeyRecorder widget exists");
-        let click_x = hk_widget.ctrl_rect.x + 12.0;
-        let click_y = hk_widget.ctrl_rect.y + layout.content_viewport.y - state.scroll_y + 12.0;
-        assert_eq!(
-            hit_test_layout(&state, &layout, click_x, click_y),
-            Some(HitTarget::HotkeyRecord(HotkeyRecordTarget::ActionHotkey))
-        );
-        let clear_x = hk_widget.ctrl_rect.right() - 12.0;
-        assert_eq!(
-            hit_test_layout(&state, &layout, clear_x, click_y),
-            Some(HitTarget::HotkeyClear(HotkeyRecordTarget::ActionHotkey))
-        );
+        let list = layout.widgets.iter().find(|w| matches!(w.kind, WidgetKind::SelectableList {
+            list_id: ListId::ShortcutActions, ..
+        })).expect("global shortcut list").ctrl_rect;
+        let y = list.y + layout.content_viewport.y + 20.0;
+        for x in [list.x + 16.0, list.right() - 120.0] {
+            assert_eq!(hit_test_layout(&state, &layout, x, y), Some(HitTarget::ListRow(ListId::ShortcutActions, 0)));
+        }
+        assert_eq!(hit_test_layout(&state, &layout, list.right() - 20.0, y),
+            Some(HitTarget::ClearShortcut(ListId::ShortcutActions, 0)));
     }
 
     #[test]

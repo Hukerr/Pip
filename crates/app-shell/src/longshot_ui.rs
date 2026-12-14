@@ -1,15 +1,14 @@
 //! Real Interactive Long Screenshot Session (`P0-09`):
 //! - Topmost click-through capture frame border (`WDA_EXCLUDEFROMCAPTURE`) with Scanner-Drag support
 //! - Floating live Side Preview Window showing stitched panorama + green viewport match box + dimensions
-//! - Floating Chinese Control Toolbar (`开始/暂停 L`, `自动滚动 A`, `纵向/横向`, `裁顶/左 J`, `裁底/右 K`,
-//!   `反向自动裁剪 [Pro]`, `编辑 E`, `贴图`, `复制`, `保存`, `取消 Esc`)
-//! - Non-blocking 60ms Win32 timer loop supporting manual scroll, `A` auto-scroll (only while cursor
-//!   is inside capture rect), `[PRO]` reverse-scroll auto-trim, `J`/`K` manual trim, and super-long mode.
+//! - Floating Chinese control toolbar with configurable shortcuts for capture, auto-scroll, trim and edit.
+//! - Non-blocking 60ms Win32 timer loop supporting manual scroll, auto-scroll (only while cursor
+//!   is inside capture rect), `[PRO]` reverse-scroll auto-trim, manual trim, and super-long mode.
 
 use capture_engine::LongShotStitcher;
 use core_types::{
-    AppConfig, BgraFrame, LongShotConfig, LongShotStartAction, LongShotTrimOp, PhysicalPoint,
-    PhysicalRect, ScrollDirection, ShotAction,
+    AppConfig, BgraFrame, BuiltInShortcutsConfig, KeyChord, LongShotConfig, LongShotStartAction,
+    LongShotTrimOp, PhysicalPoint, PhysicalRect, PhysicalSize, ScrollDirection, ShotAction,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -28,18 +27,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, KillTimer, PostQuitMessage,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsChild, KillTimer, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HTCLIENT, HTTRANSPARENT, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
     ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_COMMAND, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETFONT,
-    WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
+    WM_SETFONT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
@@ -48,6 +49,7 @@ const CAPTURE_TICK_MS: u32 = 60;
 const AUTO_SCROLL_INTERVAL_TICKS: u32 = 3; // ~180ms per smooth wheel step
 const AUTO_SCROLL_STALL_LIMIT: u32 = 14; // stop auto-scroll after ~2.5s without growth
 const BORDER_PAD: i32 = 5;
+const TOOLBAR_SIZE: PhysicalSize = PhysicalSize::new(780, 74);
 
 // Toolbar button control IDs
 const ID_BTN_START_STOP: u16 = 6101;
@@ -62,6 +64,8 @@ const ID_BTN_PIN: u16 = 6109;
 const ID_BTN_COPY: u16 = 6110;
 const ID_BTN_SAVE: u16 = 6111;
 const ID_BTN_CANCEL: u16 = 6112;
+const ID_QUICK_SAVE: u16 = 6113;
+const ID_COPY_OCR: u16 = 6114;
 
 static LONG_SHOT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLASSES_INIT: OnceLock<Result<(), String>> = OnceLock::new();
@@ -86,6 +90,14 @@ pub fn compute_longshot_window_rects(
     capture_rect: PhysicalRect,
     work_area: PhysicalRect,
 ) -> (PhysicalRect, PhysicalRect, PhysicalRect) {
+    longshot_window_rects(capture_rect, work_area, TOOLBAR_SIZE)
+}
+
+fn longshot_window_rects(
+    capture_rect: PhysicalRect,
+    work_area: PhysicalRect,
+    toolbar_size: PhysicalSize,
+) -> (PhysicalRect, PhysicalRect, PhysicalRect) {
     let border_rect = capture_rect.inflate(BORDER_PAD);
 
     let preview_w = 248u32;
@@ -103,8 +115,8 @@ pub fn compute_longshot_window_rects(
         .clamp(work_area.top(), (work_area.bottom() - preview_h as i32).max(work_area.top()));
     let preview_rect = PhysicalRect::new(preview_x, preview_y, preview_w, preview_h);
 
-    let toolbar_w = 780u32.min(work_area.width.saturating_sub(16).max(320));
-    let toolbar_h = 74u32;
+    let toolbar_w = toolbar_size.width.min(work_area.width.saturating_sub(16).max(320));
+    let toolbar_h = toolbar_size.height;
     let toolbar_x = border_rect
         .left()
         .clamp(work_area.left() + 4, (work_area.right() - toolbar_w as i32 - 4).max(work_area.left()));
@@ -190,9 +202,176 @@ impl Drop for CachedBorderDib {
     }
 }
 
+fn async_key_down(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+
+fn key_chord(vk: u16, extended: bool, down: impl Fn(u16) -> bool) -> KeyChord {
+    KeyChord {
+        vk,
+        ctrl: down(VK_CONTROL.0),
+        shift: down(VK_SHIFT.0),
+        alt: down(VK_MENU.0),
+        win: down(VK_LWIN.0) || down(VK_RWIN.0),
+        is_numpad: matches!(vk, 0x60..=0x6F) || (vk == VK_RETURN.0 && extended),
+    }
+}
+
+struct LongShotShortcuts<'a> {
+    config: &'a BuiltInShortcutsConfig,
+    bindings: Vec<(u16, String)>,
+    // One latch per physical VK, shared by the timer and the focused message loop.
+    keys: Vec<(u16, bool)>,
+}
+
+impl<'a> LongShotShortcuts<'a> {
+    fn new(config: &'a BuiltInShortcutsConfig, down: impl Fn(u16) -> bool) -> Self {
+        let long = |name: &str| config.long_shot.get(name).map(String::as_str);
+        let shared = |name: &str| config.shared.get(name).map(String::as_str);
+        let mut bindings = Vec::new();
+        let mut keys = Vec::new();
+        // A deliberate longshot binding wins over a shared shortcut or a fixed control.
+        for (id, spec) in [
+            (ID_BTN_START_STOP, long("start_stop")),
+            (ID_BTN_AUTO_SCROLL, long("toggle_auto_scroll")),
+            (ID_BTN_TRIM_BEFORE, long("trim_before")),
+            (ID_BTN_TRIM_AFTER, long("trim_after")),
+            (ID_BTN_EDIT, long("edit")),
+            (ID_BTN_CANCEL, shared("close")),
+            (ID_BTN_COPY, shared("copy")),
+            (ID_COPY_OCR, shared("ocr")),
+            (ID_QUICK_SAVE, shared("quick_save")),
+            (ID_BTN_SAVE, shared("save")),
+            (ID_BTN_RESET, Some("Shift+L")),
+            (ID_BTN_PIN, Some("Ctrl+T")),
+        ] {
+            let Some(spec) = spec else { continue };
+            let Some(chord) = BuiltInShortcutsConfig::parse_chord(spec) else { continue };
+            bindings.push((id, BuiltInShortcutsConfig::format_chord(chord)));
+            keys.push(chord.vk);
+        }
+        if keys.contains(&VK_LWIN.0) {
+            keys.push(VK_RWIN.0);
+        }
+        // Poll both sides of the equivalences recognized by core-types::matches_chord.
+        if config.merge_numpad_with_main {
+            for (main, pad) in (0x30..=0x39).zip(0x60..=0x69).chain([
+                (0xBB, 0x6B), (0xBD, 0x6D), (0xBE, 0x6E), (0xBF, 0x6F),
+            ]) {
+                if keys.contains(&main) || keys.contains(&pad) {
+                    keys.extend([main, pad]);
+                }
+            }
+        }
+        keys.push(VK_RETURN.0); // Focused Enter pins the result.
+        keys.sort_unstable();
+        keys.dedup();
+        // Ignore keys already held when the session opens, including its launch key.
+        let keys = keys.into_iter().map(|vk| (vk, down(vk))).collect();
+        Self { config, bindings, keys }
+    }
+
+    fn binding(&self, id: u16) -> Option<&str> {
+        self.bindings
+            .iter()
+            .find(|(cmd, _)| *cmd == id)
+            .map(|(_, spec)| spec.as_str())
+    }
+
+    fn label(&self, id: u16, title: &str) -> String {
+        match self.binding(id) {
+            Some(spec) => format!("{title} ({spec})"),
+            None => title.to_owned(),
+        }
+    }
+
+    // Keep the original single-key widths. Wrap whole buttons when extra chord text
+    // would otherwise push the remaining controls beyond the monitor's work area.
+    fn toolbar_layout(&self, work_width: u32) -> (PhysicalSize, [(u16, &'static str, PhysicalRect); 11]) {
+        let max_width = work_width.saturating_sub(16).max(320);
+        let mut size = PhysicalSize::new(TOOLBAR_SIZE.width.min(max_width), TOOLBAR_SIZE.height);
+        let (mut x, mut y) = (8, 8);
+        let extra = |id| self.binding(id).unwrap_or_default().len().saturating_sub(1) as u32 * 8;
+        let buttons = [
+            (ID_BTN_START_STOP, "开始", 74 + extra(ID_BTN_START_STOP)),
+            (ID_BTN_AUTO_SCROLL, "自动滚动", 92 + extra(ID_BTN_AUTO_SCROLL)),
+            (ID_BTN_DIRECTION, "纵向", 48),
+            (ID_BTN_TRIM_BEFORE, "裁顶", 66 + extra(ID_BTN_TRIM_BEFORE)),
+            (ID_BTN_TRIM_AFTER, "裁底", 66 + extra(ID_BTN_TRIM_AFTER)),
+            (ID_BTN_RESET, "重截", 48),
+            (ID_BTN_EDIT, "编辑", 68 + extra(ID_BTN_EDIT)),
+            (ID_BTN_PIN, "贴图", 52),
+            (ID_BTN_COPY, "复制", 52),
+            (ID_BTN_SAVE, "保存", 52),
+            (ID_BTN_CANCEL, "取消", 52),
+        ].map(|(id, title, width)| {
+            if x + width + 8 > max_width {
+                x = 8;
+                y += 32;
+                size.height += 32;
+            }
+            let rect = PhysicalRect::new(x as i32, y, width, 28);
+            size.width = size.width.max(x + width + 8);
+            x += width + if id == ID_BTN_RESET { 6 } else { 4 };
+            (id, title, rect)
+        });
+        (size, buttons)
+    }
+
+    fn command(&self, key: KeyChord, focused: bool) -> Option<u16> {
+        let matches = |spec: &str| {
+            self.config.matches_chord(
+                spec, key.vk, key.ctrl, key.shift, key.alt, key.win, key.is_numpad,
+            )
+        };
+        self.bindings
+            .iter()
+            .find_map(|(id, spec)| matches(spec).then_some(*id))
+            .or_else(|| (focused && matches("Enter")).then_some(ID_BTN_PIN))
+    }
+
+    fn poll(&mut self, focused: bool, enabled: bool, down: impl Fn(u16) -> bool) -> Option<u16> {
+        let mut command = None;
+        for i in 0..self.keys.len() {
+            let (vk, held) = self.keys[i];
+            // A focused Print Screen may only send key-up. Leave it to the message loop.
+            if focused && vk == VK_SNAPSHOT.0 {
+                continue;
+            }
+            let pressed = down(vk);
+            // Async state has no extended bit. Track releases but let focused messages
+            // distinguish Enter from NumEnter when the two are bound separately.
+            if pressed && vk == VK_RETURN.0 && !self.config.merge_numpad_with_main {
+                continue;
+            }
+            self.keys[i].1 = pressed;
+            if pressed && !held && command.is_none() {
+                command = self.command(key_chord(vk, false, &down), focused)
+                    .filter(|&id| focused || enabled || id == ID_BTN_CANCEL);
+            }
+        }
+        command
+    }
+
+    // Consume bound repeats without executing them or activating a focused child button.
+    fn message(&mut self, key: KeyChord, up: bool, repeat: bool) -> (bool, Option<u16>) {
+        let Some((_, held)) = self.keys.iter_mut().find(|(vk, _)| *vk == key.vk) else {
+            return (false, None);
+        };
+        let was_down = std::mem::replace(held, !up);
+        // Print Screen can arrive as a key-up alone.
+        if up && key.vk != VK_SNAPSHOT.0 {
+            return (false, None);
+        }
+        let command = self.command(key, true);
+        (command.is_some(), command.filter(|_| !was_down && (up || !repeat)))
+    }
+}
+
 struct SessionState<'a> {
     capture_rect: PhysicalRect,
     work_area: PhysicalRect,
+    toolbar_size: PhysicalSize,
     stitcher: LongShotStitcher,
     config: LongShotConfig,
     respond_to_shortcuts: bool,
@@ -235,8 +414,7 @@ struct SessionState<'a> {
     drag_start_cursor: POINT,
     drag_start_rect: PhysicalRect,
 
-    // Edge-triggered key state for global shortcuts while scrolling another app
-    prev_keys: [bool; 12],
+    shortcuts: LongShotShortcuts<'a>,
 
     // Exit state
     finished: bool,
@@ -303,7 +481,7 @@ impl<'a> SessionState<'a> {
             }
             Err(_) => {
                 self.visual_state = MatchVisualState::LowConfidence;
-                self.status_note = "画面尺寸变化，请按重截(Shift+L)".into();
+                self.status_note = "画面尺寸变化，请点击“重截”".into();
             }
         }
     }
@@ -313,7 +491,11 @@ impl<'a> SessionState<'a> {
         if !self.capturing {
             self.auto_scroll = false;
             self.visual_state = MatchVisualState::Paused;
-            self.status_note = "已暂停拼接（按 L 继续，E 编辑）".into();
+            self.status_note = format!(
+                "已暂停拼接（{}，{}）",
+                self.shortcuts.label(ID_BTN_START_STOP, "继续"),
+                self.shortcuts.label(ID_BTN_EDIT, "编辑"),
+            );
         } else {
             self.visual_state = MatchVisualState::Matching;
             self.status_note = "继续滚动拼接中...".into();
@@ -376,7 +558,7 @@ impl<'a> SessionState<'a> {
         };
         if self.stitcher.apply_trim(LongShotTrimOp::TrimBefore(trim_pos)) {
             self.last_total_len = self.stitcher.total_length();
-            self.status_note = "已裁掉当前画面之前内容 (J)".into();
+            self.status_note = self.shortcuts.label(ID_BTN_TRIM_BEFORE, "已裁掉当前画面之前内容");
             self.refresh_preview_cache();
             self.sync_ui();
         }
@@ -396,7 +578,7 @@ impl<'a> SessionState<'a> {
         };
         if self.stitcher.apply_trim(LongShotTrimOp::TrimAfter(trim_pos)) {
             self.last_total_len = self.stitcher.total_length();
-            self.status_note = "已裁掉当前画面之后内容 (K)".into();
+            self.status_note = self.shortcuts.label(ID_BTN_TRIM_AFTER, "已裁掉当前画面之后内容");
             self.refresh_preview_cache();
             self.sync_ui();
         }
@@ -419,25 +601,21 @@ impl<'a> SessionState<'a> {
             );
             if self.last_controls_key != Some(controls_key) {
                 self.last_controls_key = Some(controls_key);
-                let start_label = if self.capturing {
-                    "暂停 (L)"
-                } else {
-                    "开始 (L)"
+                let start = if self.capturing { "暂停" } else { "开始" };
+                let auto = if self.auto_scroll { "停止滚屏" } else { "自动滚动" };
+                let (dir, before, after) = match self.config.direction {
+                    ScrollDirection::Vertical => ("纵向", "裁顶", "裁底"),
+                    ScrollDirection::Horizontal => ("横向", "裁左", "裁右"),
                 };
-                set_ctrl_text(self.btn_start_stop, start_label);
-                let auto_label = if self.auto_scroll {
-                    "停止滚屏 (A)"
-                } else {
-                    "自动滚动 (A)"
-                };
-                set_ctrl_text(self.btn_auto_scroll, auto_label);
-                let (dir_lbl, before_lbl, after_lbl) = match self.config.direction {
-                    ScrollDirection::Vertical => ("纵向", "裁顶 (J)", "裁底 (K)"),
-                    ScrollDirection::Horizontal => ("横向", "裁左 (J)", "裁右 (K)"),
-                };
-                set_ctrl_text(self.btn_direction, dir_lbl);
-                set_ctrl_text(self.btn_trim_before, before_lbl);
-                set_ctrl_text(self.btn_trim_after, after_lbl);
+                set_ctrl_text(self.btn_direction, dir);
+                for (button, id, title) in [
+                    (self.btn_start_stop, ID_BTN_START_STOP, start),
+                    (self.btn_auto_scroll, ID_BTN_AUTO_SCROLL, auto),
+                    (self.btn_trim_before, ID_BTN_TRIM_BEFORE, before),
+                    (self.btn_trim_after, ID_BTN_TRIM_AFTER, after),
+                ] {
+                    set_ctrl_text(button, &self.shortcuts.label(id, title));
+                }
                 let _ = SendMessageW(
                     self.chk_rev_trim,
                     BM_SETCHECK,
@@ -475,75 +653,42 @@ impl<'a> SessionState<'a> {
         }
     }
 
-    fn poll_shortcuts_and_tick(&mut self) {
-        // 1. Poll global / focused keyboard shortcuts cleanly with edge detection
-        let fg = unsafe { GetForegroundWindow() };
-        let our_focused = fg == self.toolbar_hwnd || fg == self.preview_hwnd || fg == self.border_hwnd;
-        let allow_keys = self.respond_to_shortcuts || our_focused;
-
-        let is_down = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
-        let ctrl = is_down(VK_CONTROL.0 as i32);
-        let shift = is_down(VK_SHIFT.0 as i32);
-        let alt = is_down(VK_MENU.0 as i32);
-
-        let keys_now = [
-            is_down(VK_ESCAPE.0 as i32), // 0: Esc
-            is_down(b'L' as i32),        // 1: L
-            is_down(b'A' as i32),        // 2: A
-            is_down(b'J' as i32),        // 3: J
-            is_down(b'K' as i32),        // 4: K
-            is_down(b'E' as i32),        // 5: E
-            is_down(b'T' as i32),        // 6: Ctrl+T
-            is_down(b'C' as i32),        // 7: Ctrl+C / Shift+C
-            is_down(b'S' as i32),        // 8: Ctrl+S / Ctrl+Shift+S
-            is_down(0x0D),               // 9: Enter
-            false,
-            false,
-        ];
-        let edge = |idx: usize, prev: &[bool; 12]| keys_now[idx] && !prev[idx];
-        let prev = self.prev_keys;
-        self.prev_keys = keys_now;
-
-        if edge(0, &prev) {
-            self.finish_with(None);
-            return;
+    fn handle_command(&mut self, id: u16) {
+        match id {
+            ID_BTN_START_STOP => self.toggle_capturing(),
+            ID_BTN_AUTO_SCROLL => self.toggle_auto_scroll(),
+            ID_BTN_DIRECTION => self.toggle_direction(),
+            ID_BTN_TRIM_BEFORE => self.trim_before(),
+            ID_BTN_TRIM_AFTER => self.trim_after(),
+            ID_BTN_RESET => self.reset_stitcher(),
+            ID_CHK_REV_TRIM => {
+                let next = !self.config.auto_trim_on_reverse;
+                self.config.auto_trim_on_reverse = next;
+                self.stitcher.set_auto_trim_on_reverse(next);
+                self.status_note = if next {
+                    "已开启 [Pro] 反向滚动自动裁剪".into()
+                } else {
+                    "已关闭反向滚动自动裁剪".into()
+                };
+                self.sync_ui();
+            }
+            ID_BTN_EDIT => self.finish_with(Some(ShotAction::Edit)),
+            ID_BTN_PIN => self.finish_with(Some(ShotAction::Pin)),
+            ID_BTN_COPY => self.finish_with(Some(ShotAction::Copy)),
+            ID_BTN_SAVE => self.finish_with(Some(ShotAction::Save)),
+            ID_QUICK_SAVE => self.finish_with(Some(ShotAction::QuickSave)),
+            ID_COPY_OCR => self.finish_with(Some(ShotAction::CopyOcrText)),
+            ID_BTN_CANCEL => self.finish_with(None),
+            _ => {}
         }
-        if allow_keys && !alt {
-            if ctrl && !shift && edge(6, &prev) {
-                self.finish_with(Some(ShotAction::Pin));
-                return;
-            }
-            if ctrl && !shift && edge(7, &prev) {
-                self.finish_with(Some(ShotAction::Copy));
-                return;
-            }
-            if !ctrl && shift && edge(7, &prev) {
-                self.finish_with(Some(ShotAction::CopyOcrText));
-                return;
-            }
-            if ctrl && shift && edge(8, &prev) {
-                self.finish_with(Some(ShotAction::QuickSave));
-                return;
-            }
-            if ctrl && !shift && edge(8, &prev) {
-                self.finish_with(Some(ShotAction::Save));
-                return;
-            }
-            if !ctrl && !shift && edge(1, &prev) {
-                self.toggle_capturing();
-            } else if !ctrl && shift && edge(1, &prev) {
-                self.reset_stitcher();
-            } else if !ctrl && !shift && edge(2, &prev) {
-                self.toggle_auto_scroll();
-            } else if !ctrl && !shift && edge(3, &prev) {
-                self.trim_before();
-            } else if !ctrl && !shift && edge(4, &prev) {
-                self.trim_after();
-            } else if !ctrl && !shift && edge(5, &prev) {
-                self.finish_with(Some(ShotAction::Edit));
-                return;
-            } else if our_focused && !ctrl && !shift && edge(9, &prev) {
-                self.finish_with(Some(ShotAction::Pin));
+    }
+
+    fn poll_shortcuts_and_tick(&mut self) {
+        let fg = unsafe { GetForegroundWindow() };
+        let focused = fg == self.toolbar_hwnd || fg == self.preview_hwnd || fg == self.border_hwnd;
+        if let Some(id) = self.shortcuts.poll(focused, self.respond_to_shortcuts, async_key_down) {
+            self.handle_command(id);
+            if self.finished {
                 return;
             }
         }
@@ -601,8 +746,10 @@ where
     }
 
     let work_area = monitor_work_area_for(initial_rect.center());
+    let shortcuts = LongShotShortcuts::new(&config.builtin_shortcuts, async_key_down);
+    let (toolbar_size, buttons) = shortcuts.toolbar_layout(work_area.width);
     let (border_rect, preview_rect, toolbar_rect) =
-        compute_longshot_window_rects(initial_rect, work_area);
+        longshot_window_rects(initial_rect, work_area, toolbar_size);
 
     let mut ls_cfg = config.screenshot.long_shot.clone();
     let start_immediately = match ls_cfg.default_start {
@@ -625,6 +772,7 @@ where
     let mut state = SessionState {
         capture_rect: initial_rect,
         work_area,
+        toolbar_size,
         stitcher,
         config: ls_cfg,
         respond_to_shortcuts: respond_shortcuts,
@@ -639,11 +787,7 @@ where
         } else {
             MatchVisualState::Paused
         },
-        status_note: if start_immediately {
-            "请滚动目标页面，自动拼接中".into()
-        } else {
-            "点击“开始 (L)”或“自动滚动 (A)”开始拼接".into()
-        },
+        status_note: "请滚动目标页面，自动拼接中".into(),
         preview_cache: None,
         preview_cache_len: 0,
         preview_cache_frames: 0,
@@ -666,7 +810,7 @@ where
         dragging_border: false,
         drag_start_cursor: POINT::default(),
         drag_start_rect: initial_rect,
-        prev_keys: [true; 12], // ignore keys already held down when entering session (e.g. 'L')
+        shortcuts,
         finished: false,
         chosen_action: None,
     };
@@ -777,18 +921,18 @@ where
         SetWindowLongPtrW(preview_hwnd, GWLP_USERDATA, state_ptr);
         SetWindowLongPtrW(toolbar_hwnd, GWLP_USERDATA, state_ptr);
 
-        // Populate crisp Chinese toolbar buttons (Row 1: controls, Row 2: status)
-        let mk_btn = |id: u16, label: &str, x: i32, y: i32, w: i32, h: i32| -> HWND {
-            let wide = to_wide(label);
+        let edit_label = state.shortcuts.label(ID_BTN_EDIT, "编辑");
+        for (id, title, rect) in buttons {
+            let wide = to_wide(if id == ID_BTN_EDIT { &edit_label } else { title });
             let btn = CreateWindowExW(
                 Default::default(),
                 w!("BUTTON"),
                 PCWSTR(wide.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                x,
-                y,
-                w,
-                h,
+                rect.x,
+                rect.y,
+                rect.width as i32,
+                rect.height as i32,
                 Some(toolbar_hwnd),
                 Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as usize as *mut _)),
                 Some(hinst.into()),
@@ -796,32 +940,17 @@ where
             )
             .unwrap_or_default();
             let _ = SendMessageW(btn, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
-            btn
-        };
+            match id {
+                ID_BTN_START_STOP => state.btn_start_stop = btn,
+                ID_BTN_AUTO_SCROLL => state.btn_auto_scroll = btn,
+                ID_BTN_DIRECTION => state.btn_direction = btn,
+                ID_BTN_TRIM_BEFORE => state.btn_trim_before = btn,
+                ID_BTN_TRIM_AFTER => state.btn_trim_after = btn,
+                _ => {}
+            }
+        }
 
-        let mut x = 8;
-        state.btn_start_stop = mk_btn(ID_BTN_START_STOP, "暂停 (L)", x, 8, 74, 28);
-        x += 78;
-        state.btn_auto_scroll = mk_btn(ID_BTN_AUTO_SCROLL, "自动滚动 (A)", x, 8, 92, 28);
-        x += 96;
-        state.btn_direction = mk_btn(ID_BTN_DIRECTION, "纵向", x, 8, 48, 28);
-        x += 52;
-        state.btn_trim_before = mk_btn(ID_BTN_TRIM_BEFORE, "裁顶 (J)", x, 8, 66, 28);
-        x += 70;
-        state.btn_trim_after = mk_btn(ID_BTN_TRIM_AFTER, "裁底 (K)", x, 8, 66, 28);
-        x += 70;
-        let _ = mk_btn(ID_BTN_RESET, "重截", x, 8, 48, 28);
-        x += 54;
-        let _ = mk_btn(ID_BTN_EDIT, "编辑 (E)", x, 8, 68, 28);
-        x += 72;
-        let _ = mk_btn(ID_BTN_PIN, "贴图", x, 8, 52, 28);
-        x += 56;
-        let _ = mk_btn(ID_BTN_COPY, "复制", x, 8, 52, 28);
-        x += 56;
-        let _ = mk_btn(ID_BTN_SAVE, "保存", x, 8, 52, 28);
-        x += 56;
-        let _ = mk_btn(ID_BTN_CANCEL, "取消", x, 8, 52, 28);
-
+        let status_y = toolbar_size.height as i32 - 32;
         let rev_w = to_wide("反向自动裁剪 [Pro]");
         state.chk_rev_trim = CreateWindowExW(
             Default::default(),
@@ -829,7 +958,7 @@ where
             PCWSTR(rev_w.as_ptr()),
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
             8,
-            42,
+            status_y,
             152,
             24,
             Some(toolbar_hwnd),
@@ -854,7 +983,7 @@ where
             PCWSTR(st_w.as_ptr()),
             WS_CHILD | WS_VISIBLE,
             168,
-            45,
+            status_y + 3,
             (toolbar_rect.width as i32 - 176).max(120),
             22,
             Some(toolbar_hwnd),
@@ -877,6 +1006,13 @@ where
 
     // Seed initial frame immediately
     state.capture_one_step();
+    if !start_immediately && state.visual_state != MatchVisualState::LowConfidence {
+        state.status_note = format!(
+            "点击“{}”或“{}”开始拼接",
+            state.shortcuts.label(ID_BTN_START_STOP, "开始"),
+            state.shortcuts.label(ID_BTN_AUTO_SCROLL, "自动滚动"),
+        );
+    }
     state.sync_ui();
 
     unsafe {
@@ -895,6 +1031,24 @@ where
                 PostQuitMessage(msg.wParam.0 as i32);
             }
             break;
+        }
+        // Child buttons can own focus. Route only this session's keys before translation.
+        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
+            && (msg.hwnd == toolbar_hwnd || msg.hwnd == preview_hwnd || msg.hwnd == border_hwnd
+                || unsafe { IsChild(toolbar_hwnd, msg.hwnd).as_bool() })
+        {
+            let key = key_chord(msg.wParam.0 as u16, msg.lParam.0 & (1 << 24) != 0, |vk| {
+                unsafe { GetKeyState(vk as i32) < 0 }
+            });
+            let up = matches!(msg.message, WM_KEYUP | WM_SYSKEYUP);
+            let repeat = msg.lParam.0 & (1 << 30) != 0;
+            let (handled, command) = state.shortcuts.message(key, up, repeat);
+            if let Some(id) = command {
+                state.handle_command(id);
+            }
+            if handled {
+                continue;
+            }
         }
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -1047,7 +1201,7 @@ unsafe extern "system" fn border_wnd_proc(
                     st.capture_one_step();
                     st.sync_ui();
                 }
-                let (_, pv, tb) = compute_longshot_window_rects(st.capture_rect, st.work_area);
+                let (_, pv, tb) = longshot_window_rects(st.capture_rect, st.work_area, st.toolbar_size);
                 unsafe {
                     let _ = SetWindowPos(
                         st.preview_hwnd,
@@ -1093,10 +1247,6 @@ unsafe extern "system" fn preview_wnd_proc(
             unsafe { paint_preview_window(hwnd, st) };
             LRESULT(0)
         }
-        WM_KEYDOWN => {
-            handle_focused_keydown(st, wparam.0 as u32);
-            LRESULT(0)
-        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -1119,36 +1269,7 @@ unsafe extern "system" fn toolbar_wnd_proc(
             LRESULT(0)
         }
         WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as u16;
-            match id {
-                ID_BTN_START_STOP => st.toggle_capturing(),
-                ID_BTN_AUTO_SCROLL => st.toggle_auto_scroll(),
-                ID_BTN_DIRECTION => st.toggle_direction(),
-                ID_BTN_TRIM_BEFORE => st.trim_before(),
-                ID_BTN_TRIM_AFTER => st.trim_after(),
-                ID_BTN_RESET => st.reset_stitcher(),
-                ID_CHK_REV_TRIM => {
-                    let next = !st.config.auto_trim_on_reverse;
-                    st.config.auto_trim_on_reverse = next;
-                    st.stitcher.set_auto_trim_on_reverse(next);
-                    st.status_note = if next {
-                        "已开启 [Pro] 反向滚动自动裁剪".into()
-                    } else {
-                        "已关闭反向滚动自动裁剪".into()
-                    };
-                    st.sync_ui();
-                }
-                ID_BTN_EDIT => st.finish_with(Some(ShotAction::Edit)),
-                ID_BTN_PIN => st.finish_with(Some(ShotAction::Pin)),
-                ID_BTN_COPY => st.finish_with(Some(ShotAction::Copy)),
-                ID_BTN_SAVE => st.finish_with(Some(ShotAction::Save)),
-                ID_BTN_CANCEL => st.finish_with(None),
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            handle_focused_keydown(st, wparam.0 as u32);
+            st.handle_command((wparam.0 & 0xFFFF) as u16);
             LRESULT(0)
         }
         WM_PAINT => {
@@ -1163,18 +1284,6 @@ unsafe extern "system" fn toolbar_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-fn handle_focused_keydown(st: &mut SessionState<'_>, vk: u32) {
-    match vk {
-        0x1B => st.finish_with(None),
-        0x4C => st.toggle_capturing(),
-        0x41 => st.toggle_auto_scroll(),
-        0x4A => st.trim_before(),
-        0x4B => st.trim_after(),
-        0x45 => st.finish_with(Some(ShotAction::Edit)),
-        _ => {}
     }
 }
 
@@ -1525,6 +1634,126 @@ fn to_wide(s: &str) -> Vec<u16> {
 mod tests {
     use super::*;
     use core_types::RgbaColor;
+
+    fn assert_shortcut(config: &BuiltInShortcutsConfig, spec: &str, expected: Option<u16>) {
+        let key = BuiltInShortcutsConfig::parse_chord(spec).unwrap();
+        let down = |vk| {
+            vk == key.vk || (vk == VK_CONTROL.0 && key.ctrl) || (vk == VK_SHIFT.0 && key.shift)
+                || (vk == VK_MENU.0 && key.alt) || (vk == VK_RWIN.0 && key.win)
+        };
+        let mut shortcuts = LongShotShortcuts::new(config, |_| false);
+        assert_eq!(shortcuts.poll(false, true, down), expected, "poll {spec}");
+        shortcuts.poll(false, true, |_| false);
+        let event = key_chord(key.vk, false, down);
+        assert_eq!(shortcuts.message(event, false, false).1, expected, "message {spec}");
+    }
+
+    #[test]
+    fn longshot_remap_and_clear_remove_the_old_binding_and_hint() {
+        let mut config = BuiltInShortcutsConfig::default();
+        for (name, id, original, remap) in [
+            ("start_stop", ID_BTN_START_STOP, "L", "Ctrl+Shift+F7"),
+            ("toggle_auto_scroll", ID_BTN_AUTO_SCROLL, "A", "Alt+A"),
+            ("trim_before", ID_BTN_TRIM_BEFORE, "J", "Win+Num3"),
+            ("trim_after", ID_BTN_TRIM_AFTER, "K", "Ctrl+Alt+/"),
+            ("edit", ID_BTN_EDIT, "E", "Shift+E"),
+        ] {
+            assert_shortcut(&config, original, Some(id));
+            config.long_shot.insert(name.into(), remap.into());
+            assert_shortcut(&config, original, None);
+            assert_shortcut(&config, remap, Some(id));
+            let shortcuts = LongShotShortcuts::new(&config, |_| false);
+            assert_eq!(shortcuts.label(id, "动作"), format!("动作 ({remap})"));
+            config.long_shot.get_mut(name).unwrap().clear();
+            assert_shortcut(&config, remap, None);
+            assert_shortcut(&config, original, None);
+            assert_eq!(LongShotShortcuts::new(&config, |_| false).label(id, "动作"), "动作");
+        }
+    }
+
+    #[test]
+    fn longshot_shared_bindings_and_fixed_controls_respect_chord_priority() {
+        let mut config = BuiltInShortcutsConfig::default();
+        for (name, original, remap, id) in [
+            ("close", "Esc", "Alt+X", ID_BTN_CANCEL),
+            ("copy", "Ctrl+C", "F2", ID_BTN_COPY),
+            ("ocr", "Shift+C", "F3", ID_COPY_OCR),
+            ("save", "Ctrl+S", "F4", ID_BTN_SAVE),
+            ("quick_save", "Ctrl+Shift+S", "F5", ID_QUICK_SAVE),
+        ] {
+            assert_shortcut(&config, original, Some(id));
+            config.shared.insert(name.into(), remap.into());
+            assert_shortcut(&config, original, None);
+            assert_shortcut(&config, remap, Some(id));
+        }
+        assert_shortcut(&config, "Ctrl+T", Some(ID_BTN_PIN));
+        assert_shortcut(&config, "Shift+L", Some(ID_BTN_RESET));
+        assert_shortcut(&config, "Ctrl+L", None);
+        config.long_shot.insert("edit".into(), "Shift+L".into());
+        config.long_shot.insert("trim_after".into(), "F2".into());
+        assert_shortcut(&config, "Shift+L", Some(ID_BTN_EDIT));
+        assert_shortcut(&config, "F2", Some(ID_BTN_TRIM_AFTER));
+    }
+
+    #[test]
+    fn longshot_press_is_consumed_once_in_either_order_and_rearms_on_release() {
+        let config = BuiltInShortcutsConfig::default();
+        let key = BuiltInShortcutsConfig::parse_chord("J").unwrap();
+        let down = |vk| vk == key.vk;
+        let mut shortcuts = LongShotShortcuts::new(&config, down);
+        assert_eq!(shortcuts.poll(false, true, down), None); // held at launch
+        assert_eq!(shortcuts.message(key, false, true), (true, None));
+        shortcuts.poll(false, true, |_| false);
+        assert_eq!(shortcuts.poll(true, false, down), Some(ID_BTN_TRIM_BEFORE));
+        assert_eq!(shortcuts.message(key, false, false), (true, None));
+        assert_eq!(shortcuts.message(key, false, true), (true, None));
+        shortcuts.message(key, true, true);
+        assert_eq!(shortcuts.message(key, false, false), (true, Some(ID_BTN_TRIM_BEFORE)));
+        assert_eq!(shortcuts.poll(true, true, down), None);
+        shortcuts.message(key, true, true);
+        assert_eq!(shortcuts.poll(false, false, down), None); // background disabled
+        assert_eq!(shortcuts.poll(true, false, down), None); // focus changed while held
+        assert_eq!(shortcuts.poll(false, false, |vk| vk == 0x1B), Some(ID_BTN_CANCEL));
+    }
+
+    #[test]
+    fn longshot_numpad_aliases_and_extended_enter_follow_merge_setting() {
+        let mut config = BuiltInShortcutsConfig::default();
+        config.long_shot.insert("start_stop".into(), "Num1".into());
+        config.long_shot.insert("trim_after".into(), "Ctrl+=".into());
+        config.long_shot.insert("edit".into(), "NumEnter".into());
+        assert_shortcut(&config, "1", Some(ID_BTN_START_STOP));
+        assert_shortcut(&config, "Ctrl+Num+", Some(ID_BTN_TRIM_AFTER));
+        assert_shortcut(&config, "Enter", Some(ID_BTN_EDIT));
+        config.merge_numpad_with_main = false;
+        assert_shortcut(&config, "1", None);
+        assert_shortcut(&config, "Num1", Some(ID_BTN_START_STOP));
+        assert_shortcut(&config, "Ctrl+Num+", None);
+        let mut shortcuts = LongShotShortcuts::new(&config, |_| false);
+        let main = key_chord(VK_RETURN.0, false, |_| false);
+        let pad = key_chord(VK_RETURN.0, true, |_| false);
+        assert_eq!(shortcuts.command(main, false), None);
+        assert_eq!(shortcuts.command(main, true), Some(ID_BTN_PIN));
+        assert_eq!(shortcuts.poll(true, true, |vk| vk == VK_RETURN.0), None);
+        assert_eq!(shortcuts.message(pad, false, false).1, Some(ID_BTN_EDIT));
+    }
+
+    #[test]
+    fn longshot_long_chords_keep_toolbar_buttons_visible() {
+        let mut config = BuiltInShortcutsConfig::default();
+        let shortcuts = LongShotShortcuts::new(&config, |_| false);
+        assert_eq!(shortcuts.toolbar_layout(1920).0, TOOLBAR_SIZE);
+        for (index, spec) in config.long_shot.values_mut().enumerate() {
+            *spec = format!("Ctrl+Shift+Alt+Win+F{}", index + 1);
+        }
+        let shortcuts = LongShotShortcuts::new(&config, |_| false);
+        let (size, buttons) = shortcuts.toolbar_layout(800);
+        assert!(size.width <= 800 - 16 && size.height > TOOLBAR_SIZE.height);
+        for (_, _, rect) in buttons {
+            assert!(rect.right() <= size.width as i32 - 8);
+            assert!(rect.bottom() < size.height as i32 - 32);
+        }
+    }
 
     #[test]
     fn longshot_window_layout_clamps_inside_work_area() {

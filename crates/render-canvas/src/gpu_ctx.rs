@@ -7,8 +7,10 @@
 //!   creation order so idle RAM drops back below 5 MB.
 
 use crate::error::RenderError;
-use windows::core::Interface;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, RPC_E_CHANGED_MODE, WAIT_OBJECT_0};
+use core_types::{BgraFrame, MonitorInfo, PhysicalRect};
+use std::collections::BTreeMap;
+use windows::core::{HRESULT, Interface};
+use windows::Win32::Foundation::{CloseHandle, E_POINTER, HANDLE, HMODULE, HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
@@ -19,7 +21,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_MULTI_THREADED,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+    D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
     D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
@@ -37,17 +40,116 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIDevice3, IDXGIFactory1,
+    IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE,
+    IDXGISwapChain2, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT_DO_NOT_WAIT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
+
+// capture-engine uses EnumAdapters1/EnumOutputs ordinals, not MonitorInfo::id.
+// Either missing ordinal means the monitor cannot nominate a render adapter.
+const NO_DXGI_INDEX: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdapterSelection {
+    Default,
+    NoPhysicalOutput,
+    Display(u32),
+    DisplayFailed(u32, HRESULT),
+}
+
+#[derive(Default)]
+struct AdapterScore {
+    selected: u64,
+    pixels: u64,
+    primary: bool,
+}
+
+/// One DComp device serves the entire overlay. Favor a preselection, otherwise
+/// minimize cross-adapter pixels. Never chase the cursor or the frame order.
+fn preferred_adapter<'a>(
+    monitors: impl Iterator<Item = &'a MonitorInfo>,
+    region: PhysicalRect,
+    mut physical: impl FnMut(&MonitorInfo) -> bool,
+) -> Option<u32> {
+    let mut scores = BTreeMap::<u32, AdapterScore>::new();
+    for m in monitors {
+        if m.adapter_index == NO_DXGI_INDEX
+            || m.output_index == NO_DXGI_INDEX
+            || m.bounds.is_empty()
+            || !physical(m)
+        {
+            continue;
+        }
+        let score = scores.entry(m.adapter_index).or_default();
+        if let Some(overlap) = m.bounds.intersection(region) {
+            score.selected = score.selected.saturating_add(overlap.size().area());
+        }
+        score.pixels = score.pixels.saturating_add(m.bounds.size().area());
+        score.primary |= m.is_primary;
+    }
+    scores
+        .into_iter()
+        .max_by_key(|&(index, ref s)| (s.selected, s.pixels, s.primary, std::cmp::Reverse(index)))
+        .map(|(index, _)| index)
+}
+
+fn wide_name(value: &[u16]) -> String {
+    let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
+    String::from_utf16_lossy(&value[..end])
+}
+
+fn physical_adapter(flags: u32, description: &str) -> bool {
+    // IDD and composition-only drivers don't always advertise SOFTWARE or REMOTE.
+    let name = description.to_ascii_lowercase();
+    flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 == 0
+        && !name.trim().is_empty()
+        && !["virtual", "indirect", "idd", "remote", "composit", "basic render", "basic display"]
+            .iter().any(|word| name.contains(word))
+}
+
+// Only probe outputs referenced by captured frames. Keep the validated mappings
+// for this DXGI factory's lifetime, including negative results for virtual outputs.
+struct DisplayLookup {
+    factory: IDXGIFactory1,
+    outputs: BTreeMap<(u32, u32), Option<String>>,
+}
+
+impl DisplayLookup {
+    fn new() -> Option<Self> {
+        let factory = unsafe { CreateDXGIFactory1() }.ok()?;
+        Some(Self { factory, outputs: BTreeMap::new() })
+    }
+
+    fn preferred(&mut self, frames: &[(MonitorInfo, BgraFrame)], region: PhysicalRect) -> Option<u32> {
+        preferred_adapter(frames.iter().map(|(m, _)| m), region, |m| self.matches(m))
+    }
+
+    fn matches(&mut self, m: &MonitorInfo) -> bool {
+        let (a, o) = (m.adapter_index, m.output_index);
+        let name = self.outputs.entry((a, o))
+            .or_insert_with(|| Self::physical_output(&self.factory, a, o));
+        // Adapter ordinals can be recycled on hotplug. Never bind a stale mapping.
+        name.as_ref().is_some_and(|n| !n.is_empty() && n.eq_ignore_ascii_case(&m.device_name))
+    }
+
+    fn physical_output(factory: &IDXGIFactory1, adapter: u32, output: u32) -> Option<String> {
+        let adapter = unsafe { factory.EnumAdapters1(adapter) }.ok()?;
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        if !physical_adapter(desc.Flags, &wide_name(&desc.Description)) {
+            return None;
+        }
+        let output = unsafe { adapter.EnumOutputs(output).and_then(|o| o.GetDesc()) }.ok()?;
+        output.AttachedToDesktop.as_bool().then(|| wide_name(&output.DeviceName))
+    }
+}
 
 /// Active COM/GPU handle bundle created on demand by [`GpuContext::ensure_initialized`].
 ///
@@ -63,7 +165,81 @@ struct GpuHandles {
     dxgi_device: IDXGIDevice,
     d3d11_context: ID3D11DeviceContext,
     d3d11_device: ID3D11Device,
+    displays: Option<DisplayLookup>,
+    selection: AdapterSelection,
+    hardware_failure: Option<HRESULT>,
     com_owned: bool,
+}
+
+impl AdapterSelection {
+    // A fallback is a valid warm result for the same request. Retry only for
+    // another target, a changed DXGI factory, device loss or after idle teardown.
+    fn serves(self, preferred: Option<u32>) -> bool {
+        match self {
+            Self::Display(index) | Self::DisplayFailed(index, _) => preferred == Some(index),
+            Self::Default | Self::NoPhysicalOutput => preferred.is_none(),
+        }
+    }
+}
+
+impl GpuHandles {
+    fn can_reuse(&mut self, frames: &[(MonitorInfo, BgraFrame)], region: PhysicalRect) -> bool {
+        if unsafe { self.d3d11_device.GetDeviceRemovedReason() }.is_err()
+            || self.displays.as_ref().is_some_and(|d| !unsafe { d.factory.IsCurrent() }.as_bool())
+        {
+            return false;
+        }
+        // A pin/image editor or offscreen caller may have warmed the default GPU.
+        if self.selection == AdapterSelection::Default {
+            self.displays = DisplayLookup::new();
+        }
+        let preferred = self.displays.as_mut().and_then(|d| d.preferred(frames, region));
+        if self.selection.serves(preferred) {
+            if preferred.is_none() {
+                self.selection = AdapterSelection::NoPhysicalOutput;
+            }
+            return true;
+        }
+        if let (Some(index), Some(displays)) = (preferred, &self.displays) {
+            // Compare locally only. Never put the LUID in diagnostics.
+            let current = unsafe { self.dxgi_device.GetAdapter().and_then(|a| a.GetDesc()) };
+            let target = unsafe { displays.factory.EnumAdapters1(index).and_then(|a| a.GetDesc1()) };
+            if let (Ok(current), Ok(target)) = (current, target) {
+                if current.AdapterLuid == target.AdapterLuid {
+                    self.selection = AdapterSelection::Display(index);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+// A successful D3D11 device alone is insufficient: D2D and DirectComposition
+// must work on it too. Each attempt owns and drops its own partial resources.
+fn create_with_fallback<T>(
+    preferred: Option<u32>,
+    mut create: impl FnMut(Option<u32>, D3D_DRIVER_TYPE) -> Result<T, (HRESULT, RenderError)>,
+) -> Result<(T, AdapterSelection, Option<HRESULT>), RenderError> {
+    let selection = if let Some(index) = preferred {
+        match create(Some(index), D3D_DRIVER_TYPE_UNKNOWN) {
+            Ok(device) => return Ok((device, AdapterSelection::Display(index), None)),
+            Err((code, _)) => {
+                tracing::warn!(index, ?code, "Display adapter unavailable, trying default hardware");
+                AdapterSelection::DisplayFailed(index, code)
+            }
+        }
+    } else {
+        AdapterSelection::NoPhysicalOutput
+    };
+    match create(None, D3D_DRIVER_TYPE_HARDWARE) {
+        Ok(device) => Ok((device, selection, None)),
+        Err((code, _)) => {
+            tracing::warn!(?code, "Default hardware unavailable, falling back to WARP");
+            let device = create(None, D3D_DRIVER_TYPE_WARP).map_err(|(_, err)| err)?;
+            Ok((device, selection, Some(code)))
+        }
+    }
 }
 
 impl Drop for GpuHandles {
@@ -88,33 +264,50 @@ pub struct MonitorSwapChain {
     pub latency_handle: Option<HANDLE>,
     pub width: u32,
     pub height: u32,
-    /// `true` when created with `DXGI_ALPHA_MODE_IGNORE` (unlocks Windows DWM DirectFlip /
-    /// Hardware Independent Flip, eliminating 1–2 VBlank alpha-blend compositor latency).
     pub alpha_mode_opaque: bool,
 }
 
 impl MonitorSwapChain {
-    /// Non-blocking drain of the DXGI waitable latency handle (`timeout = 0 ms`).
-    /// Never stalls the UI thread or delays cursor sampling.
-    #[inline]
+    /// Check and consume the readiness signal before drawing a single frame.
+    /// Do not poll again after the wait has succeeded.
     pub fn drain_frame_latency_nonblocking(&self) -> bool {
-        if let Some(h) = self.latency_handle {
-            if !h.is_invalid() {
-                return unsafe { WaitForSingleObjectEx(h, 0, false) } == WAIT_OBJECT_0;
-            }
-        }
-        true
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObjectEx;
+        self.latency_handle.is_none_or(|h| unsafe {
+            WaitForSingleObjectEx(h, 0, false) == WAIT_OBJECT_0
+        })
     }
 
-    /// Non-blocking flip-model Present (`SyncInterval = 0`) so multi-monitor overlays NEVER
-    /// serialize `N × 16.67 ms` VBlank stalls on the UI thread! DWM DirectComposition still
-    /// composites each monitor strictly at its native refresh rate without tearing.
+    /// Query actual settings once when producing the session report.
+    pub(crate) fn presentation_info(&self) -> (&'static str, Option<u32>) {
+        let Ok(desc) = (unsafe { self.swapchain.GetDesc1() }) else {
+            return ("未知", None);
+        };
+        let effect = match desc.SwapEffect {
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL => "FLIP_SEQUENTIAL",
+            DXGI_SWAP_EFFECT_FLIP_DISCARD => "FLIP_DISCARD",
+            _ => "未知",
+        };
+        let limit = if desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32 != 0 {
+            self.swapchain.cast::<IDXGISwapChain2>()
+                .and_then(|chain| unsafe { chain.GetMaximumFrameLatency() })
+        } else {
+            unsafe { self.swapchain.GetDevice::<IDXGIDevice1>() }
+                .and_then(|device| unsafe { device.GetMaximumFrameLatency() })
+        };
+        (effect, limit.ok())
+    }
+
+    /// The caller must acquire the latency signal *before drawing*. A busy queue did
+    /// not accept the frame, so retain the acquired slot and retry the dirty monitor.
     #[inline]
-    pub fn present_nonblocking(&self) {
-        let _ = self.drain_frame_latency_nonblocking();
-        unsafe {
-            let _ = self.swapchain.Present(0, DXGI_PRESENT(0));
+    pub fn present_nonblocking(&self) -> Result<bool, RenderError> {
+        let hr = unsafe { self.swapchain.Present(0, DXGI_PRESENT_DO_NOT_WAIT) };
+        if hr == DXGI_ERROR_WAS_STILL_DRAWING {
+            return Ok(false);
         }
+        hr.ok().map_err(|_| RenderError::DComp(format!("DXGI Present failed: {hr:?}")))?;
+        Ok(true)
     }
 }
 
@@ -135,6 +328,7 @@ impl Drop for MonitorSwapChain {
 /// Lazy-initialized D3D11 + Direct2D 1.1 + DirectWrite + DirectComposition + WIC GPU context.
 pub struct GpuContext {
     handles: Option<GpuHandles>,
+    pub(crate) last_overlay_report: Option<String>,
 }
 
 impl Default for GpuContext {
@@ -146,7 +340,12 @@ impl Default for GpuContext {
 impl GpuContext {
     /// Create an empty lazy context. Touches ZERO GPU or COM DLLs.
     pub fn new_lazy() -> Self {
-        Self { handles: None }
+        Self { handles: None, last_overlay_report: None }
+    }
+
+    /// Last completed or cancelled overlay, retained across idle GPU teardown.
+    pub fn last_overlay_diagnostics(&self) -> Option<&str> {
+        self.last_overlay_report.as_deref()
     }
 
     /// Returns `true` if GPU/COM resources are currently live.
@@ -156,8 +355,21 @@ impl GpuContext {
 
     /// Lazily create D3D11 (`BGRA_SUPPORT`), Direct2D 1.1, DirectWrite, DirectComposition, and WIC.
     pub fn ensure_initialized(&mut self) -> Result<(), RenderError> {
-        if self.handles.is_some() {
-            return Ok(());
+        self.ensure_for_overlay(&[], PhysicalRect::default())
+    }
+
+    /// Only the session boundary can change adapters, before factories are cloned
+    /// and before any HWND or swapchain is created. Empty targets pin a live device.
+    pub(crate) fn ensure_for_overlay(
+        &mut self,
+        frames: &[(MonitorInfo, BgraFrame)],
+        region: PhysicalRect,
+    ) -> Result<(), RenderError> {
+        if let Some(h) = self.handles.as_mut() {
+            if frames.is_empty() || h.can_reuse(frames, region) {
+                return Ok(());
+            }
+            self.release_resources();
         }
 
         // 1. Initialize COM on this thread if not already initialized.
@@ -175,7 +387,7 @@ impl GpuContext {
             )));
         };
 
-        let init_result = Self::create_handles(com_owned);
+        let init_result = Self::create_handles(com_owned, frames, region);
         match init_result {
             Ok(h) => {
                 self.handles = Some(h);
@@ -192,8 +404,36 @@ impl GpuContext {
         }
     }
 
-    fn create_handles(com_owned: bool) -> Result<GpuHandles, RenderError> {
-        // 2. Create D3D11 device with BGRA support (Hardware primary, WARP fallback).
+    fn create_handles(
+        com_owned: bool,
+        frames: &[(MonitorInfo, BgraFrame)],
+        region: PhysicalRect,
+    ) -> Result<GpuHandles, RenderError> {
+        let mut displays = if frames.is_empty() { None } else { DisplayLookup::new() };
+        let preferred = displays.as_mut().and_then(|d| d.preferred(frames, region));
+        let (mut handles, selection, hardware_failure) = create_with_fallback(preferred, |index, driver| {
+            let adapter = match (index, &displays) {
+                (Some(i), Some(d)) => Some(unsafe { d.factory.EnumAdapters1(i) }
+                    .and_then(|a| a.cast::<IDXGIAdapter>())
+                    .map_err(|e| (e.code(), RenderError::D3D11(format!("EnumAdapters1 failed: {e}"))))?),
+                _ => None,
+            };
+            Self::try_create_handles(com_owned, adapter.as_ref(), driver)
+        })?;
+        handles.displays = displays;
+        if !frames.is_empty() {
+            handles.selection = selection;
+        }
+        handles.hardware_failure = hardware_failure;
+        Ok(handles)
+    }
+
+    fn try_create_handles(
+        com_owned: bool,
+        adapter: Option<&IDXGIAdapter>,
+        driver: D3D_DRIVER_TYPE,
+    ) -> Result<GpuHandles, (HRESULT, RenderError)> {
+        // 2. An explicit adapter requires UNKNOWN. HARDWARE and WARP require null.
         let feature_levels: [D3D_FEATURE_LEVEL; 4] = [
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
@@ -204,10 +444,10 @@ impl GpuContext {
         let mut d3d11_context: Option<ID3D11DeviceContext> = None;
         let mut chosen_level = D3D_FEATURE_LEVEL_11_0;
 
-        let mut hr = unsafe {
+        unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter,
+                driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&feature_levels),
@@ -216,32 +456,19 @@ impl GpuContext {
                 Some(&mut chosen_level),
                 Some(&mut d3d11_context),
             )
-        };
-        if hr.is_err() {
-            hr = unsafe {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut d3d11_device),
-                    Some(&mut chosen_level),
-                    Some(&mut d3d11_context),
-                )
-            };
         }
-        hr.map_err(|e| RenderError::D3D11(format!("D3D11CreateDevice failed: {e}")))?;
+        .map_err(|e| (e.code(), RenderError::D3D11(format!("D3D11CreateDevice failed: {e}"))))?;
 
-        let d3d11_device = d3d11_device
-            .ok_or_else(|| RenderError::D3D11("D3D11CreateDevice returned null device".into()))?;
-        let d3d11_context = d3d11_context
-            .ok_or_else(|| RenderError::D3D11("D3D11CreateDevice returned null context".into()))?;
+        let d3d11_device = d3d11_device.ok_or_else(|| {
+            (E_POINTER, RenderError::D3D11("D3D11CreateDevice returned null device".into()))
+        })?;
+        let d3d11_context = d3d11_context.ok_or_else(|| {
+            (E_POINTER, RenderError::D3D11("D3D11CreateDevice returned null context".into()))
+        })?;
 
         let dxgi_device: IDXGIDevice = d3d11_device
             .cast()
-            .map_err(|e| RenderError::D3D11(format!("QueryInterface IDXGIDevice failed: {e}")))?;
+            .map_err(|e| (e.code(), RenderError::D3D11(format!("QueryInterface IDXGIDevice failed: {e}"))))?;
 
         // 3. Direct2D 1.1 Factory + Device + DeviceContext
         let factory_opts = D2D1_FACTORY_OPTIONS {
@@ -250,28 +477,28 @@ impl GpuContext {
         let d2d1_factory: ID2D1Factory1 = unsafe {
             D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, Some(&factory_opts))
         }
-        .map_err(|e| RenderError::D2D1(format!("D2D1CreateFactory failed: {e}")))?;
+        .map_err(|e| (e.code(), RenderError::D2D1(format!("D2D1CreateFactory failed: {e}"))))?;
 
         let d2d1_device = unsafe { d2d1_factory.CreateDevice(&dxgi_device) }
-            .map_err(|e| RenderError::D2D1(format!("ID2D1Factory1::CreateDevice failed: {e}")))?;
+            .map_err(|e| (e.code(), RenderError::D2D1(format!("ID2D1Factory1::CreateDevice failed: {e}"))))?;
 
         let d2d1_context = unsafe { d2d1_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
             .map_err(|e| {
-                RenderError::D2D1(format!("ID2D1Device::CreateDeviceContext failed: {e}"))
+                (e.code(), RenderError::D2D1(format!("ID2D1Device::CreateDeviceContext failed: {e}")))
             })?;
 
         // 4. DirectWrite Factory
         let dwrite_factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
-            .map_err(|e| RenderError::DWrite(format!("DWriteCreateFactory failed: {e}")))?;
+            .map_err(|e| (e.code(), RenderError::DWrite(format!("DWriteCreateFactory failed: {e}"))))?;
 
         // 5. DirectComposition Device
         let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
-            .map_err(|e| RenderError::DComp(format!("DCompositionCreateDevice failed: {e}")))?;
+            .map_err(|e| (e.code(), RenderError::DComp(format!("DCompositionCreateDevice failed: {e}"))))?;
 
         // 6. WIC Imaging Factory
         let wic_factory: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| RenderError::Wic(format!("CoCreateInstance(WIC) failed: {e}")))?;
+                .map_err(|e| (e.code(), RenderError::Wic(format!("CoCreateInstance(WIC) failed: {e}"))))?;
 
         tracing::debug!(
             feature_level = ?chosen_level,
@@ -288,6 +515,9 @@ impl GpuContext {
             dxgi_device,
             d3d11_context,
             d3d11_device,
+            displays: None,
+            selection: AdapterSelection::Default,
+            hardware_failure: None,
             com_owned,
         })
     }
@@ -326,6 +556,17 @@ impl GpuContext {
         self.handles.as_ref().map(|h| &h.dxgi_device)
     }
 
+    /// Actual D3D11 adapter, selection path and hardware failure if WARP was needed.
+    pub(crate) fn renderer_info(&self) -> (String, AdapterSelection, Option<HRESULT>) {
+        let Some(h) = self.handles.as_ref() else {
+            return (String::new(), AdapterSelection::Default, None);
+        };
+        let name = unsafe { h.dxgi_device.GetAdapter().and_then(|adapter| adapter.GetDesc()) }
+            .map(|desc| wide_name(&desc.Description))
+            .unwrap_or_else(|_| "未知".to_string());
+        (name, h.selection, h.hardware_failure)
+    }
+
     pub fn d2d1_factory(&self) -> Option<&ID2D1Factory1> {
         self.handles.as_ref().map(|h| &h.d2d1_factory)
     }
@@ -362,9 +603,7 @@ impl GpuContext {
         Ok(())
     }
 
-    /// Create a compact per-monitor DirectComposition + DXGI `FLIP_DISCARD` (`DXGI_ALPHA_MODE_IGNORE`
-    /// for DWM DirectFlip / Hardware Independent Flip!) swapchain + D2D1.1 context bound to `hwnd`
-    /// (`WS_EX_NOREDIRECTIONBITMAP`) and commit immediately.
+    /// Create a DirectComposition swapchain for an overlay HWND and commit immediately.
     pub fn create_monitor_swapchain(
         &mut self,
         hwnd: HWND,
@@ -376,6 +615,18 @@ impl GpuContext {
         let sc = self.create_monitor_swapchain_deferred(hwnd, width, height, dpi_x, dpi_y)?;
         self.commit_dcomp()?;
         Ok(sc)
+    }
+
+    // Non-waitable chains share the device queue. A single slot for the whole
+    // desktop would make simultaneous updates compete for the same slot.
+    pub(crate) fn configure_fallback_latency(&self, outputs: usize) {
+        let Some(h) = self.handles.as_ref().filter(|_| outputs > 0) else { return };
+        let limit = outputs.min(16) as u32; // DXGI accepts 1..=16.
+        if let Err(err) = h.dxgi_device.cast::<IDXGIDevice1>()
+            .and_then(|device| unsafe { device.SetMaximumFrameLatency(limit) })
+        {
+            tracing::warn!(?err, "Cannot set device frame latency");
+        }
     }
 
     /// Same as [`Self::create_monitor_swapchain`], but defers `IDCompositionDevice::Commit()` so
@@ -399,8 +650,7 @@ impl GpuContext {
         let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent() }
             .map_err(|e| RenderError::D3D11(format!("IDXGIAdapter::GetParent(IDXGIFactory2) failed: {e}")))?;
 
-        // Opaque full-screen capture overlay: DXGI_ALPHA_MODE_IGNORE + FLIP_DISCARD unlocks Windows
-        // DWM Hardware Independent Flip / DirectFlip (eliminates 1-2 VBlank DWM alpha-blend lag!).
+        // Prefer an opaque flip chain. Actual presentation mode is decided by DWM.
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: w,
             Height: h_px,
@@ -418,59 +668,37 @@ impl GpuContext {
             Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
         };
 
-        let (swapchain, waitable_enabled, alpha_mode_opaque) = match unsafe {
-            dxgi_factory.CreateSwapChainForComposition(&h.d3d11_device, &desc, None)
-        } {
-            Ok(sc) => (sc, true, true),
-            Err(_) => {
-                // Fallback 1: FLIP_DISCARD + IGNORE without waitable flag (older drivers/WARP)
-                let no_wait_desc = DXGI_SWAP_CHAIN_DESC1 { Flags: 0, ..desc };
+        // Some composition drivers only accept FLIP_SEQUENTIAL. Try its waitable
+        // variants before giving up per-chain pacing, including for alpha visuals.
+        let mut selected = None;
+        let mut last_error = None;
+        'chain: for flags in [desc.Flags, 0] {
+            for (effect, alpha) in [
+                (DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE),
+                (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_ALPHA_MODE_IGNORE),
+                (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_ALPHA_MODE_PREMULTIPLIED),
+            ] {
+                let candidate = DXGI_SWAP_CHAIN_DESC1 {
+                    Flags: flags,
+                    SwapEffect: effect,
+                    AlphaMode: alpha,
+                    ..desc
+                };
                 match unsafe {
-                    dxgi_factory.CreateSwapChainForComposition(&h.d3d11_device, &no_wait_desc, None)
+                    dxgi_factory.CreateSwapChainForComposition(&h.d3d11_device, &candidate, None)
                 } {
-                    Ok(sc) => (sc, false, true),
-                    Err(_) => {
-                        // Fallback 2: FLIP_SEQUENTIAL + PREMULTIPLIED
-                        let fallback_desc = DXGI_SWAP_CHAIN_DESC1 {
-                            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                            Flags: 0,
-                            ..desc
-                        };
-                        let sc = unsafe {
-                            dxgi_factory.CreateSwapChainForComposition(
-                                &h.d3d11_device,
-                                &fallback_desc,
-                                None,
-                            )
-                        }
-                        .map_err(|e| {
-                            RenderError::DComp(format!("CreateSwapChainForComposition failed: {e}"))
-                        })?;
-                        (sc, false, false)
+                    Ok(sc) => {
+                        selected = Some((sc, candidate));
+                        break 'chain;
                     }
+                    Err(err) => last_error = Some(err),
                 }
             }
-        };
-
-        let latency_handle = if waitable_enabled {
-            if let Ok(sc2) = swapchain.cast::<IDXGISwapChain2>() {
-                unsafe {
-                    let _ = sc2.SetMaximumFrameLatency(1);
-                    let handle = sc2.GetFrameLatencyWaitableObject();
-                    if handle.is_invalid() {
-                        None
-                    } else {
-                        Some(handle)
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
+        }
+        let (swapchain, actual) = selected.ok_or_else(|| {
+            RenderError::DComp(format!("CreateSwapChainForComposition failed: {last_error:?}"))
+        })?;
+        let alpha_mode_opaque = actual.AlphaMode == DXGI_ALPHA_MODE_IGNORE;
         let back_buffer: IDXGISurface = unsafe { swapchain.GetBuffer(0) }
             .map_err(|e| RenderError::D2D1(format!("SwapChain::GetBuffer(0) failed: {e}")))?;
 
@@ -538,6 +766,20 @@ impl GpuContext {
                 .map_err(|e| RenderError::DComp(format!("SetRoot failed: {e}")))?;
         }
 
+        // Acquire the owned handle only after all fallible setup, so early returns
+        // cannot leak it. Non-waitable chains use the device-wide DXGI 1.1 limit.
+        let latency_handle = if actual.Flags != 0 {
+            swapchain.cast::<IDXGISwapChain2>().ok().and_then(|sc| unsafe {
+                if let Err(err) = sc.SetMaximumFrameLatency(1) {
+                    tracing::warn!(?err, "Cannot set swapchain frame latency");
+                }
+                let handle = sc.GetFrameLatencyWaitableObject();
+                (!handle.is_invalid()).then_some(handle)
+            })
+        } else {
+            None
+        };
+
         Ok(MonitorSwapChain {
             d2d_context,
             target_bitmap,
@@ -555,5 +797,136 @@ impl GpuContext {
 impl Drop for GpuContext {
     fn drop(&mut self) {
         self.release_resources();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+
+    fn monitor(adapter: u32, output: u32, bounds: PhysicalRect) -> MonitorInfo {
+        MonitorInfo {
+            id: 42, // Not a DXGI ordinal.
+            device_name: String::new(),
+            adapter_index: adapter,
+            output_index: output,
+            bounds,
+            work_area: bounds,
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: false,
+            is_hdr: false,
+            refresh_hz: 60,
+        }
+    }
+
+    #[test]
+    fn rank_captured_area_per_adapter_unless_a_region_targets_another_gpu() {
+        let mut screens = [
+            monitor(1, 0, PhysicalRect::new(-1600, 0, 1600, 900)),
+            monitor(0, 2, PhysicalRect::new(0, 0, 1920, 1080)),
+            monitor(1, 1, PhysicalRect::new(1920, 0, 1600, 900)),
+        ];
+        screens[1].is_primary = true;
+        let all = PhysicalRect::default();
+        assert_eq!(preferred_adapter(screens.iter(), all, |_| true), Some(1));
+        assert_eq!(preferred_adapter(screens.iter().rev(), all, |_| true), Some(1));
+        let across = PhysicalRect::new(-100, 10, 500, 100);
+        assert_eq!(preferred_adapter(screens.iter(), across, |_| true), Some(0));
+        assert_eq!(preferred_adapter(screens[1..2].iter(), all, |_| true), Some(0));
+    }
+
+    #[test]
+    fn ties_favor_primary_then_lower_ordinal_independent_of_order() {
+        let mut screens = [
+            monitor(3, 0, PhysicalRect::new(-800, 0, 800, 600)),
+            monitor(1, 0, PhysicalRect::new(0, 0, 800, 600)),
+        ];
+        let all = PhysicalRect::default();
+        assert_eq!(preferred_adapter(screens.iter(), all, |_| true), Some(1));
+        assert_eq!(preferred_adapter(screens.iter().rev(), all, |_| true), Some(1));
+        screens[0].is_primary = true;
+        assert_eq!(preferred_adapter(screens.iter(), all, |_| true), Some(3));
+    }
+
+    #[test]
+    fn missing_ordinals_are_never_probed_and_unverified_outputs_cannot_win() {
+        let large = PhysicalRect::new(0, 0, 3840, 2160);
+        let screens = [
+            monitor(NO_DXGI_INDEX, 1, large),
+            monitor(1, NO_DXGI_INDEX, large),
+            monitor(0, 0, PhysicalRect::default()),
+            monitor(3, 1, large),
+            monitor(2, 0, PhysicalRect::new(-800, 0, 800, 600)),
+        ];
+        let valid = |m: &MonitorInfo| {
+            assert!(matches!(m.adapter_index, 2 | 3));
+            m.adapter_index == 2
+        };
+        assert_eq!(preferred_adapter(screens.iter(), large, valid), Some(2));
+        assert_eq!(preferred_adapter(screens[..4].iter(), large, valid), None);
+    }
+
+    #[test]
+    fn screen_out_software_remote_and_unflagged_virtual_adapters() {
+        assert!(physical_adapter(0, "Intel(R) Graphics"));
+        assert!(physical_adapter(0, "NVIDIA GeForce"));
+        assert!(!physical_adapter(DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, "GPU"));
+        assert!(!physical_adapter(DXGI_ADAPTER_FLAG_REMOTE.0 as u32, "GPU"));
+        for name in ["OrayIddDriver Device", "Virtual Display Adapter", "Composition Adapter",
+                     "Microsoft Basic Render Driver", "Indirect Display", ""] {
+            assert!(!physical_adapter(0, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn preferred_then_default_then_warp_stop_at_first_working_device() {
+        let attempts = [
+            (Some(2), D3D_DRIVER_TYPE_UNKNOWN),
+            (None, D3D_DRIVER_TYPE_HARDWARE),
+            (None, D3D_DRIVER_TYPE_WARP),
+        ];
+        for success in 0..attempts.len() {
+            let mut calls = Vec::new();
+            let (_, selection, hardware_failure) = create_with_fallback(Some(2), |index, driver| {
+                calls.push((index, driver));
+                if calls.len() == success + 1 {
+                    Ok(())
+                } else if index.is_some() {
+                    Err((E_INVALIDARG, RenderError::DComp("composition rejected".into())))
+                } else {
+                    Err((E_FAIL, RenderError::D3D11("hardware failed".into())))
+                }
+            }).unwrap();
+            assert_eq!(calls, attempts[..=success]);
+            assert_eq!(selection, if success == 0 {
+                AdapterSelection::Display(2)
+            } else {
+                AdapterSelection::DisplayFailed(2, E_INVALIDARG)
+            });
+            assert_eq!(hardware_failure, (success == 2).then_some(E_FAIL));
+            assert!(selection.serves(Some(2)));
+            assert!(!selection.serves(Some(1)));
+        }
+    }
+
+    #[test]
+    fn no_preference_uses_default_hardware_and_propagates_final_failure() {
+        let (_, selection, failure) = create_with_fallback(None, |index, driver| {
+            assert_eq!((index, driver), (None, D3D_DRIVER_TYPE_HARDWARE));
+            Ok(())
+        }).unwrap();
+        assert!(selection.serves(None));
+        assert!(!selection.serves(Some(0)));
+        assert_eq!(failure, None);
+
+        let mut calls = Vec::new();
+        let err = create_with_fallback::<()>(None, |index, driver| {
+            calls.push((index, driver));
+            Err((E_FAIL, RenderError::D3D11(format!("{driver:?}"))))
+        }).unwrap_err();
+        assert_eq!(calls, [(None, D3D_DRIVER_TYPE_HARDWARE), (None, D3D_DRIVER_TYPE_WARP)]);
+        assert!(matches!(err, RenderError::D3D11(msg) if msg == format!("{D3D_DRIVER_TYPE_WARP:?}")));
     }
 }

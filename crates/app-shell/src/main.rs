@@ -1317,7 +1317,7 @@ struct AppController {
     periodic_update_timer_armed: bool,
     pending_update_restart: bool,
 
-    reaper_timer_armed: bool,
+    reaper_deadline: Option<Instant>,
     pin_timer_armed: bool,
     housekeeping_timer_armed: bool,
     tray_click_timer_armed: bool,
@@ -1435,7 +1435,7 @@ impl AppController {
             startup_update_check_done: false,
             periodic_update_timer_armed: false,
             pending_update_restart: false,
-            reaper_timer_armed: false,
+            reaper_deadline: None,
             pin_timer_armed: false,
             housekeeping_timer_armed: false,
             tray_click_timer_armed: false,
@@ -1516,6 +1516,9 @@ impl AppController {
     fn drain_shell_events(&mut self) {
         while let Some(ev) = self.bridge.pop_next() {
             self.handle_shell_event(ev);
+        }
+        if self.pin_manager.missed_input_wakeup() {
+            self.handle_shell_event(ShellEvent::PinEventReady);
         }
     }
 
@@ -1694,17 +1697,18 @@ impl AppController {
     }
 
     fn sync_timers(&mut self) {
-        let want_reaper = matches!(self.reaper.state(), ResidencyState::WarmGraceTtl { .. });
-        if want_reaper && !self.reaper_timer_armed {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_REAPER_ID, 5000, None);
+        let deadline = self.reaper.deadline();
+        if self.reaper_deadline != deadline {
+            if self.reaper_deadline.take().is_some() {
+                unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_REAPER_ID); }
             }
-            self.reaper_timer_armed = true;
-        } else if !want_reaper && self.reaper_timer_armed {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_REAPER_ID);
+            if let Some(when) = deadline {
+                let delay_ms = when.saturating_duration_since(Instant::now())
+                    .as_millis().clamp(10, i32::MAX as u128) as u32;
+                if unsafe { SetTimer(Some(self.hwnd), TIMER_REAPER_ID, delay_ms, None) } != 0 {
+                    self.reaper_deadline = Some(when);
+                }
             }
-            self.reaper_timer_armed = false;
         }
 
         // Gate 33ms pin timer strictly on pins that need periodic ticks (playing GIF/APNG/WebP,
@@ -1803,7 +1807,8 @@ impl AppController {
                     self.pin_ocr_cache.shrink_to_fit();
                     self.pin_manager.release_resources();
                 }
-                if self.reaper.should_trim_working_set() {
+                let hooks_active = self.global_mouse.is_some() || self.hotkeys.is_ll_fallback_active();
+                if self.reaper.can_trim_on_idle(hooks_active) {
                     let _ = trim_working_set();
                 }
             }
@@ -4863,6 +4868,9 @@ impl AppController {
     fn on_timer(&mut self, timer_id: usize) {
         match timer_id {
             TIMER_REAPER_ID => {
+                // SetTimer repeats. Re-arm from the remaining TTL only if it fired early.
+                unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_REAPER_ID); }
+                self.reaper_deadline = None;
                 let act = self.reaper.tick(Instant::now());
                 self.execute_reaper_action(act);
             }
@@ -5004,6 +5012,10 @@ impl SettingsHost for AppController {
         query_process_memory_kb()
     }
 
+    fn last_overlay_diagnostics(&self) -> Option<&str> {
+        self.gpu_ctx.last_overlay_diagnostics()
+    }
+
     fn on_check_prtsc_status(&mut self) -> (bool, String) {
         describe_prtsc_status(
             self.config.shortcuts.intercept_print_screen,
@@ -5043,12 +5055,53 @@ impl SettingsHost for AppController {
             .map_err(|e| format!("翻译测试失败：{e}"))
     }
 
+    fn on_save_shortcut(
+        &mut self,
+        change: &app_shell::settings_ui::ShortcutChange,
+    ) -> Result<app_shell::settings_ui::ShortcutSave, String> {
+        use app_shell::settings_ui::{ShortcutChange, ShortcutSave};
+        let mut next = self.config.clone();
+        if change.apply_to(&mut next)? == ShortcutSave::PendingAction {
+            return Ok(ShortcutSave::PendingAction);
+        }
+        // Settings suspends global registrations during capture. Test the new binding
+        // while we can roll back, and keep the working registration on success.
+        let global = matches!(change, ShortcutChange::Global { .. });
+        if let ShortcutChange::Global { id, .. } = change {
+            let report = self.hotkeys.reload(&next.shortcuts);
+            if report.conflicts.iter().any(|(action, _)| action == id) {
+                self.hotkeys.unregister_all();
+                return Err("系统或其他程序已占用，请换键".into());
+            }
+        }
+        if let Err(err) = self.paths.save_config(&next) {
+            if global {
+                self.hotkeys.unregister_all();
+            }
+            eprintln!("failed to save shortcut: {err}");
+            return Err("保存失败，请检查配置目录权限".into());
+        }
+        self.config = next;
+        self.config_revision = self.config_revision.wrapping_add(1);
+        if global {
+            self.hotkeys_suspended_for_recorder = false;
+            sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
+        } else {
+            self.pin_manager.update_input_configs(
+                self.config.pin.clone(),
+                self.config.pin_mouse.clone(),
+                self.config.builtin_shortcuts.clone(),
+            );
+        }
+        Ok(ShortcutSave::Saved)
+    }
+
     fn on_hotkey_recording_changed(&mut self, recording: bool) {
         if recording {
             self.hotkeys_suspended_for_recorder = true;
             self.hotkeys.unregister_all();
             sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
-        } else {
+        } else if self.hotkeys_suspended_for_recorder {
             self.hotkeys_suspended_for_recorder = false;
             let _ = self.hotkeys.reload(&self.config.shortcuts);
             sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
@@ -5307,9 +5360,9 @@ unsafe extern "system" fn shell_wnd_proc(
             LRESULT(0)
         }
         WM_APP_PIN_EVENT => {
-            if !bridge.in_modal.load(Ordering::Acquire) {
-                bridge.push(hwnd, ShellEvent::PinEventReady);
-            }
+            // Keep the wakeup even during a modal loop. Static pins have no
+            // timer and coalesce further input until pump_native_messages runs.
+            bridge.push(hwnd, ShellEvent::PinEventReady);
             LRESULT(0)
         }
         WM_APP_SYNC_DONE => {
@@ -6504,6 +6557,8 @@ fn main() {
     if let Some(cmd) = initial_cmd {
         ctrl.dispatch(cmd);
     }
+    // Startup dialogs can consume WM_DRAIN_SHELL_QUEUE before the outer loop begins.
+    ctrl.drain_shell_events();
 
     // Pure blocking 0%-CPU Win32 message loop — drains ShellEvent queue strictly outside WndProc!
     let mut msg = MSG::default();
@@ -6618,6 +6673,23 @@ mod tests {
         assert!(svg_text.contains("<svg") && svg_text.contains("<rect"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn static_pin_input_survives_nested_modal_loops_without_a_timer() {
+        let bridge = Arc::new(ShellWindowBridge::new());
+        {
+            let _modal = ModalGuard::enter(&bridge);
+            {
+                let _nested = ModalGuard::enter(&bridge);
+                bridge.push(HWND::default(), ShellEvent::PinEventReady);
+            }
+            assert!(bridge.in_modal.load(Ordering::Acquire));
+            bridge.push(HWND::default(), ShellEvent::PinEventReady);
+        }
+        assert!(!bridge.in_modal.load(Ordering::Acquire));
+        assert_eq!(bridge.pop_next(), Some(ShellEvent::PinEventReady));
+        assert_eq!(bridge.pop_next(), None);
     }
 
     #[test]

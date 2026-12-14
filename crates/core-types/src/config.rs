@@ -2117,8 +2117,25 @@ pub struct ShortcutsAndActionsSettings {
     #[serde(default = "default_true")]
     pub intercept_print_screen: bool,
     /// Default global hotkey to start/stop an active screen recording (`P0-10`).
-    #[serde(default = "default_stop_record_hotkey")]
+    // An absent field in an older config needs the default. TOML omits None,
+    // so encode an explicit clear as an empty string to distinguish the two.
+    #[serde(
+        default = "default_stop_record_hotkey",
+        serialize_with = "serialize_stop_key",
+        deserialize_with = "deserialize_stop_key"
+    )]
     pub stop_record_hotkey: Option<String>,
+}
+
+fn serialize_stop_key<S: serde::Serializer>(
+    key: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(key.as_deref().unwrap_or_default())
+}
+
+fn deserialize_stop_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.filter(|key| !key.is_empty()))
 }
 
 impl Default for ShortcutsAndActionsSettings {
@@ -2200,10 +2217,7 @@ impl ShortcutsAndActionsSettings {
     pub fn ensure_default_record_actions(&mut self) -> bool {
         let mut changed = false;
         if !self.actions.iter().any(|a| a.id == "toggle_record") {
-            let hk = self
-                .stop_record_hotkey
-                .clone()
-                .or_else(default_stop_record_hotkey);
+            let hk = self.stop_record_hotkey.clone();
             self.actions.push(ActionShortcutEntry {
                 id: "toggle_record".into(),
                 name: "开始/停止录屏".into(),

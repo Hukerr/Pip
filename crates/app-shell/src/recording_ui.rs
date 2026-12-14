@@ -46,11 +46,11 @@ use windows::Win32::System::Threading::{
     TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, ReleaseCapture, SetCapture,
+    EnableWindow, GetKeyState, ReleaseCapture, SetCapture,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    GetWindowLongPtrW, IsChild, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TranslateMessage, UpdateLayeredWindow, UpdateLayeredWindowIndirect, BM_GETCHECK,
     BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
@@ -58,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA,
     UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
     WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
-    WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_SETFONT, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
@@ -1545,6 +1545,25 @@ pub fn run_interactive_recording_hud(
                 PostQuitMessage(msg.wParam.0 as i32);
             }
             break;
+        }
+        // Only the HUD and its child controls own this local shortcut. Global
+        // pause/stop gestures are dispatched separately by the shell.
+        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && (msg.hwnd == hud_hwnd || unsafe { IsChild(hud_hwnd, msg.hwnd).as_bool() })
+        {
+            let vk = msg.wParam.0 as u16;
+            let down = |key| unsafe { GetKeyState(key) < 0 };
+            let shortcuts = &state.config.builtin_shortcuts;
+            if shortcuts.matches_in(
+                &shortcuts.screenshot, "pause_record", vk, down(0x11), down(0x10),
+                down(0x12), down(0x5B) || down(0x5C),
+                matches!(vk, 0x60..=0x6F) || (vk == 0x0D && msg.lParam.0 & (1 << 24) != 0),
+            ) {
+                if msg.lParam.0 & (1 << 30) == 0 {
+                    state.begin_or_toggle_pause();
+                }
+                continue;
+            }
         }
         unsafe {
             let _ = TranslateMessage(&msg);

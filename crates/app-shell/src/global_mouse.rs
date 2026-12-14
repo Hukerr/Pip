@@ -1,11 +1,8 @@
 //! `[PRO/PAID]` Global Mouse Gestures (`settings/global-mouse` — 10 drag-to-capture gestures).
 //!
-//! Ship-grade zero-lag architecture:
-//! - Zero idle overhead: installs `WH_MOUSE_LL` ONLY when at least one valid gesture is enabled
-//!   AND global shortcuts are active.
-//! - Lock-free `< 0.01 ms` `WH_MOUSE_LL` callback: hot `WM_MOUSEMOVE` events perform ONLY pure
-//!   atomic coordinate updates + coalesced `PostMessageW` wakeup — NEVER acquiring a mutex,
-//!   NEVER allocating DIBs, and NEVER calling GDI/`UpdateLayeredWindow` on the hook thread!
+//! - Installs `WH_MOUSE_LL` only when a gesture is enabled and global shortcuts are active.
+//! - The hook thread owns its bindings and drag state. Idle moves skip key queries and
+//!   active moves publish coordinates and coalesced wakeups without acquiring a mutex.
 //! - Dedicated `swiftpin-marquee-ui` worker thread renders the selection preview using:
 //!   * 4 tiny 2px solid-color edge windows (`BeginDeferWindowPos` batch, 0 DIBs)
 //!   * 4 hardware-composited `LWA_ALPHA` dim-mask strip windows when `show_dim_mask` is enabled (0 DIBs!)
@@ -13,14 +10,16 @@
 //!     released immediately when drag ends — 0 idle RAM, eliminating 138 MiB/move virtual-screen DIBs!)
 //! - Race-free startup & teardown via `PeekMessageW(..., PM_NOREMOVE)` + ordered thread joins.
 
-use crate::hotkeys::{is_fullscreen_game_active, is_process_ignored, query_window_process};
+use crate::hotkeys::{
+    MessageThread, is_fullscreen_game_active, is_process_ignored, query_window_process,
+};
 use core_types::config::{GlobalMouseSettings, ModifierKeys, MouseChord, MouseTrigger};
 use core_types::{PhysicalPoint, PhysicalRect, ShotAction};
-use crossbeam_channel::{bounded, Receiver, Sender};
-use parking_lot::Mutex;
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use std::cell::{OnceCell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -40,20 +39,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CallNextHookEx, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, DispatchMessageW, EndDeferWindowPos, GetAncestor, GetMessageW, GetSystemMetrics,
-    PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassExW, SetLayeredWindowAttributes,
+    PostMessageW, RegisterClassExW, SetLayeredWindowAttributes,
     SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, UpdateLayeredWindow, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, GA_ROOT,
-    HHOOK, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    HHOOK, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_HIDEWINDOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA,
     WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub const WM_GLOBAL_MOUSE_GESTURE: u32 = WM_APP + 21;
 const WM_MARQUEE_SYNC: u32 = WM_APP + 29;
+const WM_MOUSE_SETTINGS: u32 = WM_APP + 30;
 const DRAG_THRESHOLD_PX: i32 = 6;
 const EDGE_THICKNESS_PX: i32 = 2;
 const BADGE_HEIGHT_PX: i32 = 24;
@@ -84,7 +84,13 @@ pub fn match_global_gesture(
         modifiers: mods,
         trigger,
     };
-    let table: [(MouseChord, ShotAction); 10] = [
+    gesture_bindings(settings)
+        .into_iter()
+        .find_map(|(bound, action)| (bound == chord).then_some(action))
+}
+
+fn gesture_bindings(settings: &GlobalMouseSettings) -> [(MouseChord, ShotAction); 10] {
+    [
         (settings.capture_and_pin, ShotAction::Pin),
         (settings.capture_and_copy, ShotAction::Copy),
         (settings.capture_and_copy_text, ShotAction::CopyOcrText),
@@ -95,13 +101,7 @@ pub fn match_global_gesture(
         (settings.capture_long_shot, ShotAction::LongShot),
         (settings.capture_gif, ShotAction::GifShot),
         (settings.capture_formula, ShotAction::LatexRecognition),
-    ];
-    for (bound, action) in table {
-        if bound == chord {
-            return Some(action);
-        }
-    }
-    None
+    ]
 }
 
 /// Official Simplified Chinese display name for each global mouse gesture action.
@@ -131,21 +131,9 @@ pub fn global_gesture_action_label(action: ShotAction) -> &'static str {
 
 /// Returns `true` if at least one of the 10 gestures has a valid modifier + drag trigger.
 pub fn has_any_enabled_gesture(settings: &GlobalMouseSettings) -> bool {
-    let chords = [
-        settings.capture_and_pin,
-        settings.capture_and_copy,
-        settings.capture_and_copy_text,
-        settings.capture_and_quick_save,
-        settings.capture_and_translate,
-        settings.capture_and_edit,
-        settings.capture_and_save,
-        settings.capture_long_shot,
-        settings.capture_gif,
-        settings.capture_formula,
-    ];
-    chords
+    gesture_bindings(settings)
         .iter()
-        .any(|c| c.trigger != MouseTrigger::None && has_any_modifier(c.modifiers))
+        .any(|(c, _)| c.trigger != MouseTrigger::None && has_any_modifier(c.modifiers))
 }
 
 fn has_any_modifier(m: ModifierKeys) -> bool {
@@ -318,13 +306,9 @@ struct AtomicDragMailbox {
     /// Lock-free fast-path flag: `false` when no drag is active so idle 1000-8000 Hz mouse moves
     /// never touch any mutex or extra atomics.
     active: AtomicBool,
-    /// Set by `update_settings` / teardown to force-hide the overlay without blocking the hook.
-    force_hide: AtomicBool,
     /// Coalescing flag so 1000-8000 Hz `WM_MOUSEMOVE` events post at most ONE pending
     /// `WM_MARQUEE_SYNC` message until the overlay thread drains the latest coordinates.
     sync_pending: AtomicBool,
-    /// Monotonic generation bumped on every state change (checked after render to catch races).
-    generation: AtomicU32,
     /// Seqlock counter (odd while hook writes multi-field start/meta state, even when consistent).
     seqlock: AtomicU32,
     /// Packed `(start.x, start.y)`.
@@ -339,11 +323,9 @@ struct AtomicDragMailbox {
     show_dim_mask: AtomicBool,
     /// Whether the drag started with `Win` held.
     used_win_key: AtomicBool,
-    /// Whether Start Menu suppression has already fired for this drag.
-    win_suppressed: AtomicBool,
     /// Whether drag exceeded `DRAG_THRESHOLD_PX`.
     exceeded_threshold: AtomicBool,
-    /// Whether drag was cancelled via `Esc`.
+    /// Whether the drag was cancelled via `Esc` or a settings change.
     cancelled: AtomicBool,
     /// Whether the marquee overlay should currently be visible.
     marquee_visible: AtomicBool,
@@ -355,9 +337,7 @@ impl AtomicDragMailbox {
     const fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
-            force_hide: AtomicBool::new(false),
             sync_pending: AtomicBool::new(false),
-            generation: AtomicU32::new(0),
             seqlock: AtomicU32::new(0),
             start_xy: AtomicU64::new(0),
             cur_xy: AtomicU64::new(0),
@@ -365,7 +345,6 @@ impl AtomicDragMailbox {
             action: AtomicU8::new(0),
             show_dim_mask: AtomicBool::new(false),
             used_win_key: AtomicBool::new(false),
-            win_suppressed: AtomicBool::new(false),
             exceeded_threshold: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             marquee_visible: AtomicBool::new(false),
@@ -373,15 +352,11 @@ impl AtomicDragMailbox {
         }
     }
 
-    fn reset_all(&self) {
-        self.active.store(false, Ordering::Release);
-        self.force_hide.store(true, Ordering::Release);
-        self.marquee_visible.store(false, Ordering::Release);
-        self.exceeded_threshold.store(false, Ordering::Release);
-        self.cancelled.store(false, Ordering::Release);
-        self.trigger.store(0, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        self.notify_marquee_coalesced();
+    fn cancel_drag(&self) {
+        if !self.cancelled.swap(true, Ordering::Relaxed) {
+            self.marquee_visible.store(false, Ordering::Release);
+            self.notify_marquee_coalesced();
+        }
     }
 
     #[inline]
@@ -393,7 +368,7 @@ impl AtomicDragMailbox {
         used_win_key: bool,
         show_dim_mask: bool,
     ) {
-        self.seqlock.fetch_add(1, Ordering::Release);
+        self.seqlock.fetch_add(1, Ordering::AcqRel);
         let packed = pack_point(start);
         self.start_xy.store(packed, Ordering::Relaxed);
         self.cur_xy.store(packed, Ordering::Relaxed);
@@ -401,52 +376,41 @@ impl AtomicDragMailbox {
         self.action.store(encode_gesture_action(action), Ordering::Relaxed);
         self.show_dim_mask.store(show_dim_mask, Ordering::Relaxed);
         self.used_win_key.store(used_win_key, Ordering::Relaxed);
-        self.win_suppressed.store(used_win_key, Ordering::Relaxed);
         self.exceeded_threshold.store(false, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Relaxed);
         self.marquee_visible.store(false, Ordering::Relaxed);
-        self.force_hide.store(false, Ordering::Relaxed);
         self.seqlock.fetch_add(1, Ordering::Release);
         self.active.store(true, Ordering::Release);
     }
 
-    /// Hot-path `< 0.01 ms` lock-free update invoked on `WM_MOUSEMOVE` inside `WH_MOUSE_LL`.
-    /// Returns `true` if the Win Start Menu should be suppressed (only if not yet suppressed).
+    /// Win suppression happens at press and on successful release, never on motion.
     #[inline]
-    pub(crate) fn on_mouse_move_lockfree(&self, pt: PhysicalPoint, esc_down: bool) -> bool {
-        if esc_down {
-            if !self.cancelled.swap(true, Ordering::AcqRel) {
-                self.marquee_visible.store(false, Ordering::Release);
-                self.generation.fetch_add(1, Ordering::Release);
-                self.notify_marquee_coalesced();
-            }
-            return false;
+    fn on_mouse_move_lockfree(&self, pt: PhysicalPoint, esc_down: impl FnOnce() -> bool) {
+        if !self.active.load(Ordering::Relaxed) || self.cancelled.load(Ordering::Relaxed) {
+            return;
         }
-        if self.cancelled.load(Ordering::Relaxed) {
-            return false;
+        if esc_down() {
+            self.cancel_drag();
+            return;
         }
 
         let start = unpack_point(self.start_xy.load(Ordering::Relaxed));
-        self.cur_xy.store(pack_point(pt), Ordering::Release);
-
-        let mut need_suppress_win = false;
-        let exceeded = self.exceeded_threshold.load(Ordering::Relaxed)
-            || (pt.x - start.x).abs() >= DRAG_THRESHOLD_PX
-            || (pt.y - start.y).abs() >= DRAG_THRESHOLD_PX;
-        if exceeded {
-            if !self.exceeded_threshold.swap(true, Ordering::Relaxed)
-                && self.used_win_key.load(Ordering::Relaxed)
-                && !self.win_suppressed.swap(true, Ordering::Relaxed)
+        if !self.exceeded_threshold.load(Ordering::Relaxed) {
+            if pt.x.abs_diff(start.x) < DRAG_THRESHOLD_PX as u32
+                && pt.y.abs_diff(start.y) < DRAG_THRESHOLD_PX as u32
             {
-                need_suppress_win = true;
+                return;
             }
-            let rect = PhysicalRect::from_points(start, pt);
-            self.marquee_visible
-                .store(!rect.is_empty(), Ordering::Release);
-            self.generation.fetch_add(1, Ordering::Release);
-            self.notify_marquee_coalesced();
+            self.exceeded_threshold.store(true, Ordering::Relaxed);
         }
-        need_suppress_win
+        let packed = pack_point(pt);
+        if self.cur_xy.load(Ordering::Relaxed) == packed {
+            return;
+        }
+        self.cur_xy.store(packed, Ordering::Release);
+        self.marquee_visible
+            .store(pt.x != start.x && pt.y != start.y, Ordering::Release);
+        self.notify_marquee_coalesced();
     }
 
     #[inline]
@@ -468,7 +432,6 @@ impl AtomicDragMailbox {
         self.active.store(false, Ordering::Release);
         self.trigger.store(0, Ordering::Release);
         self.marquee_visible.store(false, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::Release);
         self.notify_marquee_coalesced();
 
         let ev = if !cancelled && exceeded {
@@ -486,9 +449,6 @@ impl AtomicDragMailbox {
 
     /// Tear-free snapshot read on the dedicated `swiftpin-marquee-ui` worker thread.
     pub(crate) fn read_snapshot(&self) -> MarqueeSnapshot {
-        if self.force_hide.load(Ordering::Acquire) {
-            return MarqueeSnapshot::default();
-        }
         for _ in 0..8 {
             let seq0 = self.seqlock.load(Ordering::Acquire);
             if (seq0 & 1) != 0 {
@@ -503,7 +463,7 @@ impl AtomicDragMailbox {
             std::sync::atomic::fence(Ordering::Acquire);
             let seq1 = self.seqlock.load(Ordering::Relaxed);
             if seq0 == seq1 {
-                if !visible || self.force_hide.load(Ordering::Acquire) {
+                if !visible {
                     return MarqueeSnapshot::default();
                 }
                 let rect = PhysicalRect::from_points(start, cur);
@@ -520,49 +480,110 @@ impl AtomicDragMailbox {
 
     #[inline]
     fn notify_marquee_coalesced(&self) {
-        if !self.sync_pending.swap(true, Ordering::SeqCst) {
+        // Publish every update, including those coalesced into a queued message.
+        if !self.sync_pending.swap(true, Ordering::Release) {
             let hwnd_raw = self.marquee_hwnd.load(Ordering::Acquire);
-            if hwnd_raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(
+            if hwnd_raw == 0
+                || unsafe {
+                    PostMessageW(
                         Some(HWND(hwnd_raw as *mut _)),
                         WM_MARQUEE_SYNC,
                         WPARAM(0),
                         LPARAM(0),
-                    );
+                    )
+                    .is_err()
                 }
-            } else {
-                // No overlay window registered yet; clear pending flag so next update retries.
+            {
+                // A failed post must not suppress all later wakeups.
                 self.sync_pending.store(false, Ordering::Release);
             }
         }
     }
 }
 
-static MAILBOX: AtomicDragMailbox = AtomicDragMailbox::new();
+// Prepared on the settings thread. Index zero is reserved for non-drag triggers.
+#[derive(Default)]
+struct ButtonBindings {
+    win_states: [bool; 2],
+    actions: [Option<ShotAction>; 16],
+}
 
-struct HookSharedState {
-    settings: GlobalMouseSettings,
+struct GestureBindings {
+    buttons: [ButtonBindings; 6],
+    show_dim_mask: bool,
+    ignore_apps: Vec<String>,
+}
+
+impl GestureBindings {
+    fn new(settings: GlobalMouseSettings) -> Self {
+        let mut buttons: [ButtonBindings; 6] = Default::default();
+        for (chord, action) in gesture_bindings(&settings) {
+            let button = encode_trigger(chord.trigger);
+            if button != 0 && has_any_modifier(chord.modifiers) {
+                let bindings = &mut buttons[button as usize];
+                bindings.win_states[chord.modifiers.win as usize] = true;
+                // Duplicate chords retain the first action, as in match_global_gesture.
+                bindings.actions[modifier_index(chord.modifiers)].get_or_insert(action);
+            }
+        }
+        Self {
+            buttons,
+            show_dim_mask: settings.show_dim_mask,
+            ignore_apps: settings.ignore_apps,
+        }
+    }
+
+    fn lookup(
+        &self,
+        trigger: MouseTrigger,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> Option<(ShotAction, bool)> {
+        let button = &self.buttons[encode_trigger(trigger) as usize];
+        if button.win_states == [false; 2] {
+            return None;
+        }
+        // All default gestures require Win. Ordinary clicks need no further queries.
+        let win = down(VK_LWIN) || down(VK_RWIN);
+        if !button.win_states[win as usize] {
+            return None;
+        }
+        let mods = ModifierKeys {
+            ctrl: down(VK_CONTROL),
+            shift: down(VK_SHIFT),
+            alt: down(VK_MENU),
+            win,
+        };
+        button.actions[modifier_index(mods)].map(|action| (action, win))
+    }
+}
+
+fn modifier_index(mods: ModifierKeys) -> usize {
+    mods.ctrl as usize
+        | (mods.shift as usize) << 1
+        | (mods.alt as usize) << 2
+        | (mods.win as usize) << 3
+}
+
+struct MouseHookState {
+    bindings: RefCell<GestureBindings>,
+    mailbox: Arc<AtomicDragMailbox>,
     notify_hwnd: isize,
     tx: Sender<GlobalGestureEvent>,
 }
 
-static HOOK_STATE: Mutex<Option<Arc<Mutex<HookSharedState>>>> = Mutex::new(None);
+thread_local! {
+    static HOOK_STATE: OnceCell<MouseHookState> = const { OnceCell::new() };
+}
+
 static MARQUEE_CLASSES: OnceLock<Result<(), String>> = OnceLock::new();
 
-/// Lifecycle manager for the optional `WH_MOUSE_LL` Global Mouse Gesture hook thread
-/// plus its strictly decoupled `swiftpin-marquee-ui` overlay renderer thread.
+/// The hook must join before the UI destroys the HWND used for marquee notifications.
+/// Rust drops the fields in declaration order, including on explicit `stop`.
 pub struct GlobalMouseHook {
-    hook_thread_id: Arc<AtomicU32>,
-    hook_stop_flag: Arc<AtomicBool>,
-    hook_exited_flag: Arc<AtomicBool>,
-    hook_join: Option<JoinHandle<()>>,
-    ui_thread_id: Arc<AtomicU32>,
-    ui_stop_flag: Arc<AtomicBool>,
-    ui_exited_flag: Arc<AtomicBool>,
-    ui_join: Option<JoinHandle<()>>,
+    hook: MessageThread,
+    _ui: MessageThread,
     rx: Receiver<GlobalGestureEvent>,
-    shared: Arc<Mutex<HookSharedState>>,
+    settings_tx: Sender<GestureBindings>,
 }
 
 impl GlobalMouseHook {
@@ -576,140 +597,73 @@ impl GlobalMouseHook {
             return Ok(None);
         }
 
-        let (tx, rx) = bounded::<GlobalGestureEvent>(32);
-        let shared = Arc::new(Mutex::new(HookSharedState {
-            settings,
+        let (tx, rx) = bounded(32);
+        let (settings_tx, settings_rx) = unbounded::<GestureBindings>();
+        let mailbox = Arc::new(AtomicDragMailbox::new());
+        let ui_mailbox = Arc::clone(&mailbox);
+        let ui = MessageThread::start(
+            thread::Builder::new()
+                .name("swiftpin-marquee-ui".into())
+                .stack_size(256 * 1024),
+            "全局鼠标选区渲染",
+            move |stop, ready| run_marquee_ui_thread(&ui_mailbox, stop, ready),
+        )?;
+
+        let state = MouseHookState {
+            bindings: RefCell::new(GestureBindings::new(settings)),
+            mailbox,
             notify_hwnd: notify_hwnd.0 as isize,
             tx,
-        }));
-        MAILBOX.reset_all();
-        MAILBOX.force_hide.store(false, Ordering::Release);
-        MAILBOX.marquee_hwnd.store(0, Ordering::Release);
-        *HOOK_STATE.lock() = Some(Arc::clone(&shared));
-
-        // 1. Start dedicated UI/overlay worker thread (owns ALL marquee HWNDs & GDI resources).
-        let ui_thread_id = Arc::new(AtomicU32::new(0));
-        let ui_stop_flag = Arc::new(AtomicBool::new(false));
-        let ui_exited_flag = Arc::new(AtomicBool::new(false));
-        let (ui_ready_tx, ui_ready_rx) = bounded::<Result<(), String>>(1);
-
-        let ui_tid_c = Arc::clone(&ui_thread_id);
-        let ui_stop_c = Arc::clone(&ui_stop_flag);
-        let ui_exit_c = Arc::clone(&ui_exited_flag);
-
-        let ui_join = thread::Builder::new()
-            .name("swiftpin-marquee-ui".into())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                run_marquee_ui_thread(ui_tid_c, ui_stop_c, ui_exit_c, ui_ready_tx);
-            })
-            .map_err(|e| format!("启动全局鼠标选区渲染线程失败: {e}"))?;
-
-        match ui_ready_rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                *HOOK_STATE.lock() = None;
-                let _ = ui_join.join();
-                return Err(e);
-            }
-            Err(_) => {
-                *HOOK_STATE.lock() = None;
-                return Err("全局鼠标选区渲染线程初始化超时".into());
-            }
-        }
-
-        // 2. Start lean `WH_MOUSE_LL` hook thread (NEVER creates windows, DIBs, or paints!).
-        let hook_thread_id = Arc::new(AtomicU32::new(0));
-        let hook_stop_flag = Arc::new(AtomicBool::new(false));
-        let hook_exited_flag = Arc::new(AtomicBool::new(false));
-        let (hook_ready_tx, hook_ready_rx) = bounded::<Result<(), String>>(1);
-
-        let tid_c = Arc::clone(&hook_thread_id);
-        let stop_c = Arc::clone(&hook_stop_flag);
-        let exit_c = Arc::clone(&hook_exited_flag);
-
-        let hook_join = match thread::Builder::new()
-            .name("swiftpin-global-mouse".into())
-            .stack_size(128 * 1024)
-            .spawn(move || {
-                struct ExitGuard(Arc<AtomicBool>);
-                impl Drop for ExitGuard {
-                    fn drop(&mut self) {
-                        MAILBOX.active.store(false, Ordering::Release);
-                        self.0.store(true, Ordering::Release);
+        };
+        let hook = MessageThread::start(
+            thread::Builder::new()
+                .name("swiftpin-global-mouse".into())
+                .stack_size(128 * 1024),
+            "全局鼠标手势",
+            move |stop, ready| unsafe {
+                HOOK_STATE.with(|slot| {
+                    let _ = slot.set(state);
+                });
+                let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), None, 0) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = ready.send(Err(format!("安装全局鼠标钩子失败: {e}")));
+                        return;
                     }
-                }
-                let _exit_guard = ExitGuard(exit_c);
-
-                unsafe {
-                    let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-                    tid_c.store(tid, Ordering::Release);
-
-                    // Allocate the Win32 thread message queue BEFORE signaling readiness!
-                    let mut msg = MSG::default();
-                    let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
-
-                    let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), None, 0) {
-                        Ok(h) => h,
-                        Err(e) => {
-                            let _ = hook_ready_tx.send(Err(format!("安装全局鼠标钩子失败: {e}")));
-                            return;
-                        }
-                    };
-                    let _ = hook_ready_tx.send(Ok(()));
-
-                    while !stop_c.load(Ordering::Acquire) {
-                        let ret = GetMessageW(&mut msg, None, 0, 0).0;
-                        if ret <= 0 {
-                            break;
-                        }
+                };
+                let _ = ready.send(Ok(()));
+                let mut msg = MSG::default();
+                while !stop.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    // Apply updates between callbacks, on the sole writer of drag state.
+                    // Also drain on other messages in case the thread queue was full.
+                    if let Some(bindings) = settings_rx.try_iter().last() {
+                        HOOK_STATE.with(|slot| {
+                            if let Some(state) = slot.get() {
+                                state.update_bindings(bindings);
+                            }
+                        });
+                    }
+                    if msg.message != WM_MOUSE_SETTINGS {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
-                    let _ = UnhookWindowsHookEx(hook);
                 }
-            }) {
-            Ok(h) => h,
-            Err(e) => {
-                stop_win32_thread(&ui_thread_id, &ui_stop_flag, &ui_exited_flag);
-                let _ = ui_join.join();
-                *HOOK_STATE.lock() = None;
-                return Err(format!("启动全局鼠标手势线程失败: {e}"));
-            }
-        };
+                let _ = UnhookWindowsHookEx(hook);
+            },
+        )?;
 
-        match hook_ready_rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(())) => Ok(Some(Self {
-                hook_thread_id,
-                hook_stop_flag,
-                hook_exited_flag,
-                hook_join: Some(hook_join),
-                ui_thread_id,
-                ui_stop_flag,
-                ui_exited_flag,
-                ui_join: Some(ui_join),
-                rx,
-                shared,
-            })),
-            Ok(Err(e)) => {
-                let _ = hook_join.join();
-                stop_win32_thread(&ui_thread_id, &ui_stop_flag, &ui_exited_flag);
-                let _ = ui_join.join();
-                *HOOK_STATE.lock() = None;
-                Err(e)
-            }
-            Err(_) => {
-                stop_win32_thread(&ui_thread_id, &ui_stop_flag, &ui_exited_flag);
-                let _ = ui_join.join();
-                *HOOK_STATE.lock() = None;
-                Err("全局鼠标手势线程初始化超时".into())
-            }
-        }
+        Ok(Some(Self {
+            hook,
+            _ui: ui,
+            rx,
+            settings_tx,
+        }))
     }
 
     pub fn update_settings(&self, settings: GlobalMouseSettings) {
-        self.shared.lock().settings = settings;
-        MAILBOX.reset_all();
+        if self.settings_tx.send(GestureBindings::new(settings)).is_ok() {
+            self.hook.post(WM_MOUSE_SETTINGS);
+        }
     }
 
     pub fn drain_events(&self) -> Vec<GlobalGestureEvent> {
@@ -720,58 +674,8 @@ impl GlobalMouseHook {
         out
     }
 
-    pub fn stop(mut self) {
-        self.stop_inner();
-    }
-
-    fn stop_inner(&mut self) {
-        // 1. Tear down the hook thread first so no more callbacks fire.
-        stop_win32_thread(
-            &self.hook_thread_id,
-            &self.hook_stop_flag,
-            &self.hook_exited_flag,
-        );
-        if let Some(handle) = self.hook_join.take() {
-            let _ = handle.join();
-        }
-        MAILBOX.reset_all();
-
-        // 2. Tear down the dedicated marquee UI thread and destroy all overlay HWNDs/GDI objects.
-        stop_win32_thread(
-            &self.ui_thread_id,
-            &self.ui_stop_flag,
-            &self.ui_exited_flag,
-        );
-        if let Some(handle) = self.ui_join.take() {
-            let _ = handle.join();
-        }
-        *HOOK_STATE.lock() = None;
-    }
-}
-
-impl Drop for GlobalMouseHook {
-    fn drop(&mut self) {
-        self.stop_inner();
-    }
-}
-
-fn stop_win32_thread(
-    thread_id: &AtomicU32,
-    stop_flag: &AtomicBool,
-    exited_flag: &AtomicBool,
-) {
-    stop_flag.store(true, Ordering::Release);
-    let tid = thread_id.load(Ordering::Acquire);
-    if tid != 0 {
-        for _ in 0..20 {
-            if exited_flag.load(Ordering::Acquire) {
-                break;
-            }
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+    pub fn stop(self) {
+        drop(self);
     }
 }
 
@@ -1194,29 +1098,21 @@ impl Drop for MarqueeUiRenderer {
 }
 
 fn run_marquee_ui_thread(
-    tid_slot: Arc<AtomicU32>,
-    stop_flag: Arc<AtomicBool>,
-    exited_flag: Arc<AtomicBool>,
+    mailbox: &AtomicDragMailbox,
+    stop_flag: &AtomicBool,
     ready_tx: Sender<Result<(), String>>,
 ) {
-    struct UiExitGuard(Arc<AtomicBool>);
-    impl Drop for UiExitGuard {
+    struct UiExitGuard<'a>(&'a AtomicDragMailbox);
+    impl Drop for UiExitGuard<'_> {
         fn drop(&mut self) {
-            MAILBOX.marquee_hwnd.store(0, Ordering::Release);
-            MAILBOX.sync_pending.store(false, Ordering::Release);
-            self.0.store(true, Ordering::Release);
+            self.0.marquee_hwnd.store(0, Ordering::Release);
+            self.0.sync_pending.store(false, Ordering::Release);
         }
     }
-    let _exit_guard = UiExitGuard(exited_flag);
+    let _exit_guard = UiExitGuard(mailbox);
 
     unsafe {
-        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-        tid_slot.store(tid, Ordering::Release);
-
-        // Allocate Win32 message queue before signaling readiness.
         let mut msg = MSG::default();
-        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
-
         let mut renderer = match MarqueeUiRenderer::create() {
             Ok(r) => r,
             Err(e) => {
@@ -1225,7 +1121,7 @@ fn run_marquee_ui_thread(
             }
         };
 
-        MAILBOX
+        mailbox
             .marquee_hwnd
             .store(renderer.badge_hwnd.0 as isize, Ordering::Release);
         let _ = ready_tx.send(Ok(()));
@@ -1236,16 +1132,10 @@ fn run_marquee_ui_thread(
                 break;
             }
             if msg.message == WM_MARQUEE_SYNC {
-                // Drain latest coalesced state (at most 2 passes if a new move arrived mid-paint).
-                for _ in 0..2 {
-                    MAILBOX.sync_pending.store(false, Ordering::SeqCst);
-                    let gen_before = MAILBOX.generation.load(Ordering::Acquire);
-                    let snap = MAILBOX.read_snapshot();
-                    renderer.render(&snap);
-                    if MAILBOX.generation.load(Ordering::Acquire) == gen_before {
-                        break;
-                    }
-                }
+                // Acquire the latest publication before reading. Any update after
+                // this exchange posts a new wakeup, even while render is running.
+                mailbox.sync_pending.swap(false, Ordering::Acquire);
+                renderer.render(&mailbox.read_snapshot());
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -1440,19 +1330,11 @@ unsafe fn create_marquee_font() -> HFONT {
 }
 
 // ============================================================================
-// `< 0.01 ms` Lock-Free `WH_MOUSE_LL` Hook Callback
+// Low-level mouse hook callback
 // ============================================================================
 
-fn current_modifiers() -> ModifierKeys {
-    unsafe {
-        let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
-        ModifierKeys {
-            ctrl: down(VK_CONTROL.0 as i32),
-            shift: down(VK_SHIFT.0 as i32),
-            alt: down(VK_MENU.0 as i32),
-            win: down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32),
-        }
-    }
+fn key_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
 fn down_trigger_for_msg(msg: u32, mouse_data: u32) -> Option<MouseTrigger> {
@@ -1502,94 +1384,104 @@ fn suppress_win_start_menu() {
     }
 }
 
-unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        let msg = wparam.0 as u32;
-
-        // Ultra-fast lock-free hot path for ALL `WM_MOUSEMOVE` events (idle OR active drag!).
-        // Zero mutex locks, zero allocations, zero GDI calls — guaranteed `< 0.01 ms`!
-        if msg == WM_MOUSEMOVE {
-            if MAILBOX.active.load(Ordering::Relaxed) {
-                let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-                let pt = PhysicalPoint::new(info.pt.x, info.pt.y);
-                let esc_down =
-                    unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
-                if MAILBOX.on_mouse_move_lockfree(pt, esc_down) {
-                    suppress_win_start_menu();
-                }
-            }
-            return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
+impl MouseHookState {
+    fn update_bindings(&self, bindings: GestureBindings) {
+        // Cancel the selection, but retain the swallowed down until its matching up.
+        if self.mailbox.active.load(Ordering::Relaxed) {
+            self.mailbox.cancel_drag();
         }
+        self.bindings.replace(bindings);
+    }
 
-        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+    fn handle_button(&self, msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
         let pt = PhysicalPoint::new(info.pt.x, info.pt.y);
-
-        // Lock-free fast path on button up when no drag is active.
-        if let Some(trig) = up_trigger_for_msg(msg, info.mouseData) {
-            if !MAILBOX.active.load(Ordering::Acquire) {
-                return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
+        if let Some(trigger) = up_trigger_for_msg(msg, info.mouseData) {
+            let Some((event, suppress_win)) = self.mailbox.finish_drag_if_matching(trigger, pt)
+            else {
+                return false;
+            };
+            if suppress_win {
+                suppress_win_start_menu();
             }
-            if let Some((ev_opt, suppress_win)) = MAILBOX.finish_drag_if_matching(trig, pt) {
-                if suppress_win {
-                    suppress_win_start_menu();
-                }
-                if let Some(ev) = ev_opt {
-                    if let Some(shared_arc) = HOOK_STATE.lock().as_ref().cloned() {
-                        let state = shared_arc.lock();
-                        let _ = state.tx.try_send(ev);
-                        if state.notify_hwnd != 0 {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(state.notify_hwnd as *mut _)),
-                                    WM_GLOBAL_MOUSE_GESTURE,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        }
+            if let Some(event) = event {
+                let _ = self.tx.try_send(event);
+                if self.notify_hwnd != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(self.notify_hwnd as *mut _)),
+                            WM_GLOBAL_MOUSE_GESTURE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                     }
                 }
-                // Always swallow matching ButtonUp paired with our swallowed ButtonDown!
-                return LRESULT(1);
             }
-            return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
+            return true;
         }
 
-        // Lock-free fast path on button down if NO modifier key is held.
-        if let Some(trig) = down_trigger_for_msg(msg, info.mouseData) {
-            let mods = current_modifiers();
-            if !has_any_modifier(mods) {
-                return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
+        let Some(trigger) = down_trigger_for_msg(msg, info.mouseData) else {
+            return false;
+        };
+        // Preserve the first swallowed press until its own release. A second
+        // button during a drag must not overwrite the active gesture.
+        if self.mailbox.active.load(Ordering::Relaxed) {
+            return false;
+        }
+        let bindings = self.bindings.borrow();
+        let Some((action, win)) = bindings.lookup(trigger, key_down) else {
+            return false;
+        };
+        // Both checks must precede swallowing the down, and only run for an exact chord.
+        if is_fullscreen_game_active() {
+            return false;
+        }
+        if !bindings.ignore_apps.is_empty() {
+            let child = unsafe { WindowFromPoint(POINT { x: pt.x, y: pt.y }) };
+            let root = unsafe { GetAncestor(child, GA_ROOT) };
+            let target = if root.is_invalid() { child } else { root };
+            if query_window_process(target).is_some_and(|(name, full)| {
+                is_process_ignored(&bindings.ignore_apps, &name, &full)
+            }) {
+                return false;
             }
-            if let Some(shared_arc) = HOOK_STATE.lock().as_ref().cloned() {
-                let state = shared_arc.lock();
-                if let Some(action) = match_global_gesture(&state.settings, mods, trig) {
-                    let suppressed_by_game = is_fullscreen_game_active();
-                    let ignored = suppressed_by_game
-                        || if !state.settings.ignore_apps.is_empty() {
-                            let child = unsafe { WindowFromPoint(POINT { x: pt.x, y: pt.y }) };
-                            let root = unsafe { GetAncestor(child, GA_ROOT) };
-                            let target = if root.is_invalid() { child } else { root };
-                            query_window_process(target).is_some_and(|(name, full)| {
-                                is_process_ignored(&state.settings.ignore_apps, &name, &full)
-                            })
-                        } else {
-                            false
-                        };
-                    if !ignored {
-                        let show_dim =
-                            state.settings.show_dim_mask || action == ShotAction::Edit;
-                        drop(state);
-                        if mods.win {
-                            suppress_win_start_menu();
-                        }
-                        MAILBOX.begin_drag(trig, action, pt, mods.win, show_dim);
-                        // Paired swallow: swallow BOTH ButtonDown and matching ButtonUp
-                        // so the underlying app never gets stuck in mouse-capture!
-                        return LRESULT(1);
+        }
+        let show_dim = bindings.show_dim_mask || action == ShotAction::Edit;
+        drop(bindings);
+        if win {
+            suppress_win_start_menu();
+        }
+        self.mailbox.begin_drag(trigger, action, pt, win, show_dim);
+        true
+    }
+}
+
+unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let msg = wparam.0 as u32;
+        let swallow = HOOK_STATE.with(|slot| {
+            let Some(state) = slot.get() else {
+                return false;
+            };
+            let mailbox = &state.mailbox;
+            match msg {
+                WM_MOUSEMOVE => {
+                    let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                    let pt = PhysicalPoint::new(info.pt.x, info.pt.y);
+                    mailbox.on_mouse_move_lockfree(pt, || key_down(VK_ESCAPE));
+                    return false;
+                }
+                WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+                    if !mailbox.active.load(Ordering::Relaxed) {
+                        return false;
                     }
                 }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {}
+                _ => return false,
             }
+            state.handle_button(msg, unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) })
+        });
+        if swallow {
+            return LRESULT(1);
         }
     }
     unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
@@ -1646,6 +1538,37 @@ mod tests {
     }
 
     #[test]
+    fn cached_buttons_match_default_chords_and_ignore_idle_motion() {
+        let settings = GlobalMouseSettings::default();
+        let bindings = GestureBindings::new(settings.clone());
+        for trigger in [MouseTrigger::LeftDrag, MouseTrigger::MiddleDrag, MouseTrigger::RightDrag] {
+            for bits in 0..16 {
+                let mods = ModifierKeys {
+                    ctrl: bits & 1 != 0, shift: bits & 2 != 0,
+                    alt: bits & 4 != 0, win: bits & 8 != 0,
+                };
+                let got = bindings.lookup(trigger, |vk| match vk {
+                    VK_CONTROL => mods.ctrl,
+                    VK_SHIFT => mods.shift,
+                    VK_MENU => mods.alt,
+                    VK_RWIN => mods.win,
+                    _ => false,
+                });
+                assert_eq!(got, match_global_gesture(&settings, mods, trigger).map(|act| (act, mods.win)));
+            }
+        }
+        let mb = AtomicDragMailbox::new();
+        let pt = PhysicalPoint::new(30, 50);
+        mb.on_mouse_move_lockfree(pt, || panic!("idle move read keyboard state"));
+        mb.begin_drag(MouseTrigger::LeftDrag, ShotAction::Pin, pt, true, true);
+        mb.on_mouse_move_lockfree(PhysicalPoint::new(100, 120), || true);
+        assert!(mb.finish_drag_if_matching(MouseTrigger::RightDrag, pt).is_none());
+        let (event, suppress) = mb.finish_drag_if_matching(MouseTrigger::LeftDrag, pt).unwrap();
+        assert!(event.is_none() && !suppress);
+        assert!(!mb.read_snapshot().visible);
+    }
+
+    #[test]
     fn marquee_edge_dim_and_badge_geometry_are_non_overlapping() {
         let vscreen = PhysicalRect::new(-1920, 0, 5760, 2160);
         let sel = PhysicalRect::new(100, 120, 400, 300);
@@ -1687,13 +1610,13 @@ mod tests {
             true,
         );
         // Sub-threshold jitter keeps marquee hidden
-        assert!(!mb.on_mouse_move_lockfree(PhysicalPoint::new(-498, 202), false));
+        mb.on_mouse_move_lockfree(PhysicalPoint::new(-498, 202), || false);
         assert!(!mb.read_snapshot().visible);
 
         // Simulate 1,000 rapid 1000 Hz mouse moves
         let t0 = Instant::now();
         for i in 0..1000 {
-            let _ = mb.on_mouse_move_lockfree(PhysicalPoint::new(-500 + i, 200 + i / 2), false);
+            mb.on_mouse_move_lockfree(PhysicalPoint::new(-500 + i, 200 + i / 2), || false);
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert!(

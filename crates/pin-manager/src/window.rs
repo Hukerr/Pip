@@ -24,7 +24,7 @@ use core_types::{
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// Win32 HWND timer IDs owned by `NativePinWindow`.
@@ -158,24 +158,42 @@ pub struct DirectDragConfig {
 pub struct PinNotifyTarget {
     hwnd: AtomicIsize,
     msg_id: AtomicU32,
-    posted: AtomicBool,
+    wake: AtomicU8,
 }
 
 impl PinNotifyTarget {
+    const IDLE: u8 = 0;
+    const POSTED: u8 = 1;
+    const FAILED: u8 = 2;
+
     pub fn set(&self, hwnd: isize, msg_id: u32) {
         self.hwnd.store(hwnd, Ordering::Release);
         self.msg_id.store(msg_id, Ordering::Release);
-        self.posted.store(false, Ordering::Release);
+        self.clear_posted();
     }
 
     pub fn clear(&self) {
         self.hwnd.store(0, Ordering::Release);
         self.msg_id.store(0, Ordering::Release);
-        self.posted.store(false, Ordering::Release);
+        self.clear_posted();
     }
 
     pub fn clear_posted(&self) {
-        self.posted.store(false, Ordering::Release);
+        self.wake.store(Self::IDLE, Ordering::Release);
+    }
+
+    pub(crate) fn delivery_failed(&self) -> bool {
+        self.wake.load(Ordering::Acquire) == Self::FAILED
+    }
+
+    fn post_once(&self, post: impl FnOnce() -> bool) {
+        if self.wake.compare_exchange(Self::IDLE, Self::POSTED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            && !post()
+        {
+            // A full queue already wakes the shell. Let the outer message loop
+            // drain the last input even if there is no timer or further motion.
+            self.wake.store(Self::FAILED, Ordering::Release);
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -185,21 +203,28 @@ impl PinNotifyTarget {
         if nh == 0 || msg == 0 {
             return;
         }
-        if self
-            .posted
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        self.post_once(|| {
             use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-            use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
+            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
             let target = HWND(nh as *mut core::ffi::c_void);
-            if unsafe { IsWindow(Some(target)).as_bool() } {
-                let _ = unsafe { PostMessageW(Some(target), msg, WPARAM(0), LPARAM(0)) };
-            } else {
-                self.posted.store(false, Ordering::Release);
-            }
-        }
+            unsafe { PostMessageW(Some(target), msg, WPARAM(0), LPARAM(0)).is_ok() }
+        });
     }
+}
+
+#[test]
+fn pin_wakeup_survives_failed_post_and_rearms_after_drain() {
+    let target = PinNotifyTarget::default();
+    target.post_once(|| false);
+    assert!(target.delivery_failed());
+    target.post_once(|| panic!("reposted before failed input was drained"));
+    target.clear_posted();
+    assert!(!target.delivery_failed());
+    target.post_once(|| true);
+    target.post_once(|| panic!("duplicate wakeup"));
+    target.clear_posted();
+    target.post_once(|| false);
+    assert!(target.delivery_failed());
 }
 
 use crate::cards::{ColorCopyKind, FilePinAction};

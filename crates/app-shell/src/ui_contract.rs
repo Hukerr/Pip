@@ -241,6 +241,9 @@ pub trait SettingsHost {
     fn on_sync_now(&mut self) -> Result<SyncReport, SyncError>;
     fn on_probe_hw_encoders(&mut self) -> Vec<String>;
     fn on_query_memory_kb(&mut self) -> (usize, usize);
+    fn last_overlay_diagnostics(&self) -> Option<&str> {
+        None
+    }
 
     /// Query Windows 11 `PrintScreenKeyForSnippingEnabled` state and PrtSc takeover status.
     /// Returns `(windows_snipping_enabled, status_label_zh)`.
@@ -261,6 +264,13 @@ pub trait SettingsHost {
     /// Temporarily suspend (`true`) or restore (`false`) global hotkeys while the Settings UI
     /// Key Recorder is actively capturing a physical shortcut press.
     fn on_hotkey_recording_changed(&mut self, _recording: bool) {}
+
+    fn on_save_shortcut(
+        &mut self,
+        _change: &crate::settings_ui::ShortcutChange,
+    ) -> Result<crate::settings_ui::ShortcutSave, String> {
+        Err("当前窗口无法保存快捷键".into())
+    }
 
     /// Synchronously check GitHub Releases for a newer SwiftPin version.
     fn on_check_for_updates(&mut self) -> UpdateCheckOutcome {

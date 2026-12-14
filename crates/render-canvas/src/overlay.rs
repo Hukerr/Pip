@@ -8,12 +8,14 @@
 
 use crate::compositor::round_polygon_vertices;
 use crate::error::RenderError;
+use crate::frame_pacing::{FrameClock, FrameWait, MAX_OUTPUTS};
 use crate::gpu_annot::{
     self, build_text_annotation_layout, compute_smart_erase_roi, query_text_caret_local,
     rdp_simplify, smooth_ink_ema, upload_rgba_to_d2d_bitmap, InlineTextEditRenderInfo,
     LivePreviewRef, MonitorRenderCache, WheelHudState,
 };
 use crate::gpu_ctx::{GpuContext, MonitorSwapChain};
+use crate::overlay_diagnostics::{FrameStats, report_header};
 use crate::inpaint::apply_smart_erase_inpaint;
 use crate::toolbar::{
     d2d_pt, draw_liquid_glass_panel, next_serial_badge_style,
@@ -57,7 +59,6 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_COMBINE_MODE_UNION, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_ROUNDED_RECT,
 };
-use windows::Win32::Graphics::DirectComposition::IDCompositionDevice;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -77,14 +78,14 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_LSHIFT, VK_MENU, VK_OEM_4, VK_OEM_6,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LSHIFT, VK_MENU, VK_OEM_4, VK_OEM_6,
     VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WaitMessage, CS_DBLCLKS, CS_HREDRAW,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, HCURSOR, HMENU, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, PM_NOREMOVE, PM_REMOVE,
     SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_IME_COMPOSITION,
@@ -435,6 +436,8 @@ pub struct OverlayState {
     pub alt_held: bool,
     pub space_held: bool,
     pub f5_held: bool,
+    refresh_key: Option<u16>,
+    win_held: bool,
     pub color_format_idx: usize,
     /// Active Polyline **capture** region vertices (virtual-desktop physical coords).
     pub active_polyline_verts: Vec<PointF>,
@@ -584,6 +587,8 @@ impl OverlayState {
             alt_held: false,
             space_held: false,
             f5_held: false,
+            refresh_key: None,
+            win_held: false,
             color_format_idx: 0,
             active_polyline_verts: Vec::new(),
             active_ann_polyline_verts: Vec::new(),
@@ -2265,7 +2270,7 @@ impl OverlayState {
             mods.ctrl,
             mods.shift,
             mods.alt,
-            false,
+            self.win_held,
             is_numpad,
         )
     }
@@ -2278,7 +2283,7 @@ impl OverlayState {
             mods.ctrl,
             mods.shift,
             mods.alt,
-            false,
+            self.win_held,
             is_numpad,
         )
     }
@@ -2359,9 +2364,6 @@ impl OverlayState {
         if vk == VK_MENU.0 {
             self.alt_held = true;
             return true;
-        }
-        if vk == VK_F5.0 {
-            self.f5_held = true;
         }
 
         // Handle active inline editing targets first
@@ -2451,8 +2453,7 @@ impl OverlayState {
 
         // Clear close-confirm prompt on any non-close key
         let is_close_chord = self.matches_shared("close", vk, mods, is_numpad)
-            || vk == VK_ESCAPE.0
-            || (mods.ctrl && !mods.shift && !mods.alt && vk == b'W' as u16);
+            || (mods.ctrl && !mods.shift && !mods.alt && !self.win_held && vk == b'W' as u16);
         if self.pending_close_confirm && !is_close_chord {
             self.pending_close_confirm = false;
             if vk == VK_RETURN.0 {
@@ -2461,7 +2462,7 @@ impl OverlayState {
             }
         }
 
-        // Esc / Ctrl+W / configured `shared.close`
+        // Configured close (default Esc) or Ctrl+W.
         if is_close_chord {
             if !self.active_ann_polyline_verts.is_empty() {
                 self.active_ann_polyline_verts.clear();
@@ -2491,14 +2492,17 @@ impl OverlayState {
             return true;
         }
 
-        // Space / configured `screenshot.toggle_toolbar`
-        if vk == VK_SPACE.0 || self.matches_shot("toggle_toolbar", vk, mods, is_numpad) {
-            if vk == VK_SPACE.0 {
-                if !self.space_held {
-                    self.space_drag_last_pt = Some(self.cursor_pos);
-                }
-                self.space_held = true;
+        // Space still pans an active drag, independently of the toolbar shortcut.
+        if vk == VK_SPACE.0 && !mods.ctrl && !mods.shift && !mods.alt && !self.win_held {
+            if !self.space_held {
+                self.space_drag_last_pt = Some(self.cursor_pos);
             }
+            self.space_held = true;
+            if !matches!(self.drag, DragMode::None) {
+                return true;
+            }
+        }
+        if self.matches_shot("toggle_toolbar", vk, mods, is_numpad) {
             if matches!(self.drag, DragMode::None) {
                 self.show_toolbar = !self.show_toolbar;
                 self.recompute_toolbar();
@@ -2681,6 +2685,8 @@ impl OverlayState {
 
         // `screenshot.refresh_frame` (default F5) -> live monitor refresh (`P0-02`)
         if self.matches_shot("refresh_frame", vk, mods, is_numpad) {
+            self.refresh_key = Some(vk);
+            self.f5_held = true;
             if use_rw {
                 self.refresh_monitors_with_host(host, rw_frames);
             } else {
@@ -2939,6 +2945,10 @@ impl OverlayState {
     }
 
     pub fn handle_key_up(&mut self, vk: u16) -> bool {
+        if self.refresh_key == Some(vk) {
+            self.refresh_key = None;
+            self.f5_held = false;
+        }
         let norm_vk = normalize_shift_vk(vk);
         if norm_vk == VK_SHIFT.0 {
             let was_alone = self.shift_down_alone;
@@ -2972,10 +2982,6 @@ impl OverlayState {
             self.space_held = false;
             self.space_drag_last_pt = None;
             return true;
-        }
-        if vk == VK_F5.0 {
-            self.f5_held = false;
-            return false;
         }
         false
     }
@@ -6239,6 +6245,8 @@ struct MonitorOverlayWindow {
     /// Per-monitor zero-alloc Direct2D 1.1 / DirectWrite resource cache (`MonitorRenderCache`).
     cache: MonitorRenderCache,
     swapchain: MonitorSwapChain,
+    clock: FrameClock,
+    stats: FrameStats,
     frame_index: usize,
     // Declared LAST so COM/D2D1/DComp/cache objects release strictly BEFORE DestroyWindow!
     hwnd_guard: HwndGuard,
@@ -6294,7 +6302,6 @@ struct ActiveModalSession<'a> {
     windows: Vec<MonitorOverlayWindow>,
     d2d_factory: ID2D1Factory1,
     dwrite_factory: IDWriteFactory,
-    dcomp_device: IDCompositionDevice,
     dirty: DirtyMonitorTracker,
     focus_hwnd: HWND,
     anim_timer_armed: bool,
@@ -6364,13 +6371,42 @@ impl CaptureOverlay {
         initial_scene: Option<AnnotationScene>,
         host: &mut dyn OverlayHost,
     ) -> Result<Option<OverlayOutcome>, RenderError> {
+        gpu.last_overlay_report = None;
+        let result = self.run_session(gpu, desktop, monitor_frames, initial_region, initial_scene, host);
+        if let Err(err) = &result {
+            let mut report = gpu.last_overlay_report.take().unwrap_or_else(|| report_header(gpu));
+            report.push_str(&format!("截图窗口失败  {err}\n"));
+            gpu.last_overlay_report = Some(report);
+            // Release only after the session's windows and their COM objects have dropped.
+            gpu.release_resources();
+        }
+        result
+    }
+
+    fn run_session(
+        &mut self,
+        gpu: &mut GpuContext,
+        desktop: &VirtualDesktop,
+        monitor_frames: &[(MonitorInfo, BgraFrame)],
+        initial_region: Option<CaptureRegion>,
+        initial_scene: Option<AnnotationScene>,
+        host: &mut dyn OverlayHost,
+    ) -> Result<Option<OverlayOutcome>, RenderError> {
         if desktop.monitors.is_empty() || monitor_frames.is_empty() {
             return Err(RenderError::InvalidInput(
                 "CaptureOverlay::run_modal requires at least one monitor frame".into(),
             ));
         }
 
-        gpu.ensure_initialized()?;
+        if monitor_frames.len() > MAX_OUTPUTS {
+            return Err(RenderError::InvalidInput("Too many monitors for overlay".into()));
+        }
+        if initial_scene.is_some() {
+            gpu.ensure_initialized()?; // Image and pin editors use synthetic monitor indices.
+        } else {
+            let region = initial_region.as_ref().map(CaptureRegion::bounding_box).unwrap_or_default();
+            gpu.ensure_for_overlay(monitor_frames, region)?;
+        }
         let d2d_factory = gpu
             .d2d1_factory()
             .ok_or_else(|| RenderError::D2D1("Missing ID2D1Factory1".into()))?
@@ -6379,11 +6415,6 @@ impl CaptureOverlay {
             .dwrite_factory()
             .ok_or_else(|| RenderError::DWrite("Missing IDWriteFactory".into()))?
             .clone();
-        let dcomp_device = gpu
-            .dcomp_device()
-            .ok_or_else(|| RenderError::DComp("Missing IDCompositionDevice".into()))?
-            .clone();
-
         register_overlay_window_class()?;
 
         let mut state = OverlayState::new(
@@ -6415,7 +6446,6 @@ impl CaptureOverlay {
             windows: Vec::with_capacity(monitor_frames.len()),
             d2d_factory,
             dwrite_factory,
-            dcomp_device,
             dirty: DirtyMonitorTracker::new(),
             focus_hwnd: HWND::default(),
             anim_timer_armed: false,
@@ -6453,8 +6483,7 @@ impl CaptureOverlay {
         let mut overlay_hwnds: Vec<isize> = Vec::with_capacity(session.monitor_frames.len());
 
         for (idx, (mon, frame)) in session.monitor_frames.iter().enumerate() {
-            // Zero Blank Flash on Open: create WITHOUT `WS_VISIBLE`! We render Frame 0 + ONE
-            // batched `DComp::Commit()` + `Present(0, 0)` strictly BEFORE calling `ShowWindow`!
+            // Keep windows hidden until every output has accepted its first frame.
             let hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -6505,10 +6534,17 @@ impl CaptureOverlay {
                 frozen_bitmap,
                 cache,
                 swapchain,
+                clock: FrameClock::new(mon.refresh_hz),
+                stats: FrameStats::new(),
                 frame_index: idx,
                 hwnd_guard,
             });
         }
+
+        let fallback_count = session.windows.iter()
+            .filter(|win| win.swapchain.latency_handle.is_none())
+            .count();
+        gpu.configure_fallback_latency(fallback_count);
 
         // Foreground focus fix (Hotkey Audit §5.3): activate the monitor under cursor!
         let focus_hwnd = if !cursor_hwnd.is_invalid() {
@@ -6535,104 +6571,77 @@ impl CaptureOverlay {
         }
         snapshot_session_prev_state(&mut session);
 
-        // ZERO BLANK FLASH: Render Frame 0 onto EVERY monitor swapchain + ONE single batched
-        // `DComp::Commit()` + `Present(0, 0)` STRICTLY BEFORE calling `ShowWindow(SW_SHOWNOACTIVATE)`!
         session.dirty.mark_all(session.windows.len());
-        render_dirty_monitors(&mut session);
-
-        unsafe {
-            for win in &session.windows {
-                let _ = ShowWindow(win.hwnd_guard.hwnd(), SW_SHOWNOACTIVATE);
-            }
-            if !focus_hwnd.is_invalid() {
-                let _ = BringWindowToTop(focus_hwnd);
-                let _ = SetForegroundWindow(focus_hwnd);
-                let _ = SetFocus(Some(focus_hwnd));
-            }
-        }
-
-        // Enable single-per-frame deferred toolbar recompute for the high-frequency modal input loop!
-        session.state.defer_toolbar_recompute = true;
-        sync_on_demand_timers(&mut session);
-
-        // Ship-grade zero-lag Win32 message loop:
-        // - Drains full queued `WM_MOUSEMOVE` bursts (up to 512 msgs) coalescing intermediate moves
-        //   when not tracing freehand strokes, computing exact latest cursor state ONCE per frame!
-        // - Recomputes toolbar AT MOST ONCE per frame, renders dirty monitors with ZERO `Vec<PointF>`
-        //   cloning -> ONE batched `DComp::Commit()` -> non-blocking `Present(0, 0)`!
-        // - Sleeps in WaitMessage() with ALL timers killed when settled -> 0% GPU & 0% CPU at rest!
-        unsafe {
+        let mut frame_wait = FrameWait::new();
+        let mut shown = false;
+        // Always detach the HWNDs, timers and host even on device loss.
+        let result = (|| -> Result<(), RenderError> {
             while !session.state.is_done() {
-                let mut processed_any = false;
-                for _ in 0..512 {
-                    let mut msg = MSG::default();
-                    if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        break;
-                    }
-                    processed_any = true;
-                    if msg.message == WM_QUIT {
-                        PostQuitMessage(msg.wParam.0 as i32);
-                        session.state.cancelled = true;
-                        break;
-                    }
-                    // Coalesce consecutive FIFO WM_MOUSEMOVE events for non-freehand drags / hover
-                    // so high-polling 1000-8000 Hz mice jump straight to the latest exact cursor pixel!
-                    if msg.message == WM_MOUSEMOVE && !session.state.is_freehand_stroke_drag() {
-                        let mut next_msg = MSG::default();
-                        if PeekMessageW(&mut next_msg, None, 0, 0, PM_NOREMOVE).as_bool()
-                            && next_msg.message == WM_MOUSEMOVE
-                        {
-                            continue;
-                        }
-                    }
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                    if session.state.is_done() {
-                        break;
-                    }
-                }
+                // SAFETY: the boxed session outlives the pump and is used only on this thread.
+                unsafe { pump_overlay_messages(session_ptr, &overlay_hwnds) };
                 if session.state.is_done() {
                     break;
                 }
-
-                // Single per-frame toolbar layout recompute + frame-locked animation step + delta sync
                 session.state.flush_toolbar_if_dirty();
                 let now = Instant::now();
-                let anim_stepped = if session.state.needs_anim_tick(now) {
-                    session.state.step_animations(now)
-                } else {
-                    false
-                };
-                if session.pending_input_sync || anim_stepped {
+                let animated = session.state.needs_anim_tick(now) && session.state.step_animations(now);
+                if session.pending_input_sync || animated {
                     session.pending_input_sync = false;
                     update_overlay_cursor(&mut session);
                     mark_dirty_monitors_from_state_delta(&mut session, true);
                 }
-
-                // Launch any newly committed tiny-ROI SmartErase background jobs
                 spawn_pending_smart_erase_jobs(&mut session);
-
-                // Arm / disarm on-demand timers (0 timers active at rest!)
                 sync_on_demand_timers(&mut session);
 
-                // Render dirty monitors -> ONE batched DComp::Commit() -> Present(0, 0)!
                 if session.dirty.is_any_dirty() {
-                    render_dirty_monitors(&mut session);
+                    render_dirty_monitors(&mut session)?;
                 }
-
-                if !processed_any && !session.state.is_done() {
-                    let _ = WaitMessage();
+                if !shown && session.windows.iter().all(|win| win.clock.presented) {
+                    // The visual tree is immutable after SetRoot. Subsequent buffer
+                    // flips need only Present, including invalidations from WM_PAINT.
+                    gpu.commit_dcomp()?;
+                    unsafe {
+                        for &hwnd in &overlay_hwnds {
+                            let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOWNOACTIVATE);
+                        }
+                        if !focus_hwnd.is_invalid() {
+                            let _ = BringWindowToTop(focus_hwnd);
+                            let _ = SetForegroundWindow(focus_hwnd);
+                            let _ = SetFocus(Some(focus_hwnd));
+                        }
+                    }
+                    shown = true;
+                    session.state.defer_toolbar_recompute = true;
+                    continue;
+                }
+                if session.state.is_done() || session.pending_input_sync {
+                    continue;
+                }
+                let dirty = session.windows.iter().enumerate()
+                    .filter(|(idx, _)| session.dirty.is_dirty(*idx))
+                    .map(|(idx, win)| (idx, &win.clock, win.swapchain.latency_handle));
+                if let Some(idx) = frame_wait.wait(dirty)? {
+                    session.windows[idx].clock.signal();
                 }
             }
+            Ok(())
+        })();
 
+        unsafe {
             disarm_all_timers(&mut session);
             for win in &session.windows {
                 SetWindowLongPtrW(win.hwnd_guard.hwnd(), GWLP_USERDATA, 0);
             }
             let _ = ReleaseCapture();
             session.host.on_overlay_windows_destroyed();
-            session.windows.clear();
         }
+        let mut report = report_header(gpu);
+        for (idx, win) in session.windows.iter().enumerate() {
+            win.stats.append_report(&mut report, idx, &win.monitor, &win.swapchain, win.clock.wait_failed);
+        }
+        gpu.last_overlay_report = Some(report);
+        session.windows.clear();
+        result?;
 
         let outcome = if session.state.cancelled {
             None
@@ -6640,6 +6649,46 @@ impl CaptureOverlay {
             session.state.outcome.take()
         };
         Ok(outcome)
+    }
+}
+
+/// Bound both the length and elapsed time of a burst. Never discard a sample
+/// across an HWND, modifier, button or stroke boundary, or at the end of a batch.
+///
+/// # Safety
+/// `session` must remain live on this UI thread. Both PeekMessageW and DispatchMessageW
+/// can call overlay_wnd_proc, so never keep a session reference across either call.
+unsafe fn pump_overlay_messages(session: *mut ActiveModalSession<'_>, hwnds: &[isize]) {
+    const BATCH: usize = 128;
+    let start = Instant::now();
+    for i in 0..BATCH {
+        let mut msg = MSG::default();
+        if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            break;
+        }
+        if msg.message == WM_QUIT {
+            unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+            unsafe { (*session).state.cancelled = true };
+            break;
+        }
+        let last = i + 1 == BATCH || start.elapsed() >= Duration::from_millis(2);
+        if !last && msg.message == WM_MOUSEMOVE && hwnds.contains(&(msg.hwnd.0 as isize))
+            && !unsafe { (*session).state.is_freehand_stroke_drag() }
+        {
+            let mut next = MSG::default();
+            if unsafe { PeekMessageW(&mut next, None, 0, 0, PM_NOREMOVE) }.as_bool()
+                && next.message == WM_MOUSEMOVE && next.hwnd == msg.hwnd && next.wParam == msg.wParam
+            {
+                continue;
+            }
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if unsafe { (*session).state.is_done() } || last {
+            break;
+        }
     }
 }
 
@@ -7340,24 +7389,16 @@ unsafe extern "system" fn overlay_wnd_proc(
 
     match msg {
         WM_PAINT => {
-            // Render ONLY the single invalidated monitor and validate its paint rect!
+            // Validate here. Rendering inside the window proc would bypass
+            // frame pacing and could re-enter D2D while already presenting.
             let mut ps = PAINTSTRUCT::default();
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
             }
             {
                 let session = unsafe { &mut *ptr };
-                session.state.flush_toolbar_if_dirty();
-                if let Some(idx) = session
-                    .windows
-                    .iter()
-                    .position(|w| w.hwnd_guard.hwnd() == hwnd)
-                {
-                    render_monitor_by_index(session, idx);
-                    unsafe {
-                        let _ = session.dcomp_device.Commit();
-                    }
-                    session.windows[idx].swapchain.present_nonblocking();
+                if let Some(idx) = session.windows.iter().position(|w| w.hwnd_guard.hwnd() == hwnd) {
+                    session.dirty.mark_index(idx);
                 }
             }
             unsafe {
@@ -7599,6 +7640,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let is_extended = ((lparam.0 >> 24) & 1) != 0;
                 let is_numpad = matches!(vk, 0x60..=0x6F) || (vk == VK_RETURN.0 && is_extended);
                 let old_pos = session.state.cursor_pos;
+                session.state.win_held = unsafe { GetKeyState(0x5B) < 0 || GetKeyState(0x5C) < 0 };
                 need_redraw = session.state.handle_key_down_with_host(
                     vk,
                     query_current_mods(),
@@ -7748,35 +7790,35 @@ fn history_override_signature(state: &OverlayState) -> Option<(u64, &RgbaFrame)>
     Some((h, frame))
 }
 
-fn render_dirty_monitors(session: &mut ActiveModalSession<'_>) {
+fn render_dirty_monitors(session: &mut ActiveModalSession<'_>) -> Result<(), RenderError> {
+    // Take only this batch. Invalidations during drawing must survive the flip.
     let mask = session.dirty.take_mask();
-    if mask == 0 {
-        return;
-    }
-    session.state.flush_toolbar_if_dirty();
-    let count = session.windows.len().min(32);
-    // 1. Render all dirty monitors onto their DXGI flip-discard backbuffers (0ms wait stall!)
-    for idx in 0..count {
-        if (mask & (1u32 << idx)) != 0 {
-            render_monitor_by_index(session, idx);
+    for idx in 0..session.windows.len() {
+        if mask & (1 << idx) == 0 {
+            continue;
+        }
+        let win = &mut session.windows[idx];
+        let started = Instant::now();
+        if !win.clock.acquire(started, win.swapchain.latency_handle) {
+            win.stats.defer(started);
+            session.dirty.mark_index(idx);
+            continue;
+        }
+        render_monitor_by_index(session, idx)?;
+        let win = &mut session.windows[idx];
+        let present = Instant::now();
+        let accepted = win.swapchain.present_nonblocking()?;
+        let end = Instant::now();
+        win.stats.record(started, present, end, accepted);
+        win.clock.submitted(started, end, accepted)?;
+        if !accepted {
+            session.dirty.mark_index(idx);
         }
     }
-    // 2. ONE single batched `DComp::Commit()` across all dirty monitors!
-    unsafe {
-        let _ = session.dcomp_device.Commit();
-    }
-    // 3. Non-blocking flip-model `Present(0, 0)` across all dirty monitors!
-    for idx in 0..count {
-        if (mask & (1u32 << idx)) != 0 {
-            session.windows[idx].swapchain.present_nonblocking();
-        }
-    }
+    Ok(())
 }
 
-fn render_monitor_by_index(session: &mut ActiveModalSession<'_>, idx: usize) {
-    if idx >= session.windows.len() {
-        return;
-    }
+fn render_monitor_by_index(session: &mut ActiveModalSession<'_>, idx: usize) -> Result<(), RenderError> {
     let now = Instant::now();
     let sel = session.state.selection_rect();
     let mut loupe_quad = session.state.loupe_quadrant;
@@ -7814,10 +7856,11 @@ fn render_monitor_by_index(session: &mut ActiveModalSession<'_>, idx: usize) {
             preview_ref.as_ref(),
             &session.monitor_frames,
             now,
-        );
+        )?;
     }
 
     session.state.loupe_quadrant = loupe_quad;
+    Ok(())
 }
 
 pub(crate) fn crop_selection_from_monitors(
@@ -7895,7 +7938,7 @@ fn render_single_monitor(
     preview_item: Option<&LivePreviewRef<'_>>,
     all_frames: &[(MonitorInfo, BgraFrame)],
     now: Instant,
-) {
+) -> Result<(), RenderError> {
     let mon_origin = monitor.bounds.origin();
     let mw = monitor.bounds.width as f32;
     let mh = monitor.bounds.height as f32;
@@ -8362,33 +8405,19 @@ fn render_single_monitor(
             let center_col = state.sample_pixel(all_frames, state.cursor_pos);
             let fmt_col = state.format_color_at_cursor(center_col);
             let coords = state.format_cursor_coords();
-            let mut avoid: Vec<D2D_RECT_F> = Vec::with_capacity(4);
-            if state.toolbar_layout.info_bar_visible {
-                avoid.push(crate::toolbar::to_local_rect(
-                    state.toolbar_layout.info_bar,
-                    mon_origin,
-                ));
+            let layout = &state.toolbar_layout;
+            let mut avoid = [D2D_RECT_F::default(); 5];
+            let mut count = 0;
+            for rect in [
+                layout.info_bar_visible.then_some(layout.info_bar),
+                layout.visible.then_some(layout.primary_bar),
+                layout.style_popover.filter(|_| layout.visible),
+                layout.secondary_bar.filter(|_| layout.visible),
+                state.qr_banner_visible.then_some(state.qr_banner_rect),
+            ].into_iter().flatten().filter(|r| !r.is_empty()) {
+                avoid[count] = crate::toolbar::to_local_rect(rect, mon_origin);
+                count += 1;
             }
-            if state.toolbar_layout.visible {
-                avoid.push(crate::toolbar::to_local_rect(
-                    state.toolbar_layout.primary_bar,
-                    mon_origin,
-                ));
-                if let Some(pop) = state.toolbar_layout.style_popover {
-                    if !pop.is_empty() {
-                        avoid.push(crate::toolbar::to_local_rect(pop, mon_origin));
-                    }
-                }
-                if let Some(more) = state.toolbar_layout.secondary_bar {
-                    if !more.is_empty() {
-                        avoid.push(crate::toolbar::to_local_rect(more, mon_origin));
-                    }
-                }
-            }
-            if state.qr_banner_visible && !state.qr_banner_rect.is_empty() {
-                avoid.push(crate::toolbar::to_local_rect(state.qr_banner_rect, mon_origin));
-            }
-            let mag = state.config.screenshot.magnifier.clone();
             let anchor_mode = state.config.appearance.anchor_mode;
             let theme = state.config.appearance.theme_mode;
             render_magnifier_loupe_d2d_cached(
@@ -8404,13 +8433,13 @@ fn render_single_monitor(
                 anchor_mode,
                 accent,
                 theme,
-                &mag,
+                &state.config.screenshot.magnifier,
                 &fmt_col,
                 center_col,
                 &coords,
                 monitor.scale_factor(),
                 loupe_quadrant,
-                &avoid,
+                &avoid[..count],
             );
         }
 
@@ -8479,7 +8508,8 @@ fn render_single_monitor(
             render_shortcut_hints_d2d(d2d, dwrite, cache, monitor, state.cursor_pos, dark);
         }
 
-        let _ = d2d.EndDraw(None, None);
+        d2d.EndDraw(None, None)
+            .map_err(|err| RenderError::D2D1(format!("Overlay EndDraw failed: {err}")))
     }
 }
 

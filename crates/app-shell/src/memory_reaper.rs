@@ -1,12 +1,12 @@
 //! 4-State Zero-Idle-Footprint Residency State Machine & Live Process Memory Telemetry.
 //!
 //! States:
-//! - `DormantTray`: Zero GPU/COM/OCR/MF contexts loaded; working set trimmed (< 5-10 MB).
+//! - `DormantTray`: Heavy resources released. Keep hook code resident when input is active.
 //! - `ActiveSession`: Capture overlay, long screenshot, recording, or OCR active.
 //! - `PinsActive`: Active pins on desktop; capture GPU contexts released immediately.
 //! - `WarmGraceTtl`: 0 active sessions and 0 pins; keeps D3D11/D2D1 warm during TTL
 //!   (default 60s under `UltraLowMemory`) for instant `< 8-16 ms` repeated capture,
-//!   then releases all GPU/COM contexts and trims working set back to `DormantTray`.
+//!   then releases resources with optional working-set trimming.
 
 use core_types::ResidencyProfile;
 use std::time::{Duration, Instant};
@@ -82,15 +82,19 @@ impl MemoryReaper {
     }
 
     pub fn set_profile(&mut self, profile: ResidencyProfile, trim_on_idle: bool, now: Instant) {
-        self.profile = profile;
         self.trim_on_idle = trim_on_idle;
+        if self.profile == profile {
+            return;
+        }
+        self.profile = profile;
         if let ResidencyState::WarmGraceTtl { .. } = self.state {
-            if let ResidencyProfile::UltraLowMemory { idle_ttl_secs } = self.profile {
-                self.state = ResidencyState::WarmGraceTtl {
-                    since: now,
-                    ttl_secs: idle_ttl_secs,
-                };
-            }
+            self.state = ResidencyState::WarmGraceTtl {
+                since: now,
+                ttl_secs: match profile {
+                    ResidencyProfile::HotStandby => u32::MAX,
+                    ResidencyProfile::UltraLowMemory { idle_ttl_secs } => idle_ttl_secs,
+                },
+            };
         }
     }
 
@@ -147,7 +151,9 @@ impl MemoryReaper {
             return ReaperAction::None;
         }
         match self.state {
-            ResidencyState::DormantTray => ReaperAction::None,
+            // Closing a pin can cause several notifications. Only the transition
+            // to zero pins starts a grace period, never a repeated refresh.
+            ResidencyState::DormantTray | ResidencyState::WarmGraceTtl { .. } => ReaperAction::None,
             _ => match self.profile {
                 ResidencyProfile::UltraLowMemory { idle_ttl_secs } => {
                     if idle_ttl_secs == 0 {
@@ -172,7 +178,16 @@ impl MemoryReaper {
         }
     }
 
-    /// Periodic lightweight tick (e.g. every 5 seconds ONLY when in `WarmGraceTtl`).
+    /// Arm one timer only for a finite idle period. A hot standby never needs polling.
+    pub fn deadline(&self) -> Option<Instant> {
+        match (self.profile, self.state) {
+            (ResidencyProfile::UltraLowMemory { .. }, ResidencyState::WarmGraceTtl { since, ttl_secs }) =>
+                since.checked_add(Duration::from_secs(u64::from(ttl_secs))),
+            _ => None,
+        }
+    }
+
+    /// Recheck the deadline because Win32 can deliver a stale timer notification.
     pub fn tick(&mut self, now: Instant) -> ReaperAction {
         if let ResidencyState::WarmGraceTtl { since, ttl_secs } = self.state {
             if matches!(self.profile, ResidencyProfile::UltraLowMemory { .. })
@@ -194,6 +209,12 @@ impl MemoryReaper {
 
     pub fn should_trim_working_set(&self) -> bool {
         self.trim_on_idle
+    }
+
+    /// EmptyWorkingSet evicts the low-level hook code too. Page faults in
+    /// synchronous callbacks can stall input even outside the application.
+    pub fn can_trim_on_idle(&self, has_input_hooks: bool) -> bool {
+        self.should_trim_working_set() && !has_input_hooks
     }
 }
 
@@ -239,14 +260,13 @@ pub fn compact_process_heaps() -> usize {
     }
 }
 
-/// Compact all process heaps and trim unused pages from the Windows working set cleanly.
+/// Do not compact every process heap on the UI thread. Both working-set
+/// APIs request the same trim, so only try the second if the first fails.
 pub fn trim_working_set() -> bool {
-    let _ = compact_process_heaps();
     unsafe {
         let proc = GetCurrentProcess();
-        let ok1 = EmptyWorkingSet(proc).is_ok();
-        let ok2 = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX).is_ok();
-        ok1 || ok2
+        EmptyWorkingSet(proc).is_ok()
+            || SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX).is_ok()
     }
 }
 
@@ -267,6 +287,32 @@ pub fn list_loaded_heavy_dlls() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadline_tracks_last_session_not_repeated_notifications() {
+        let t = Instant::now();
+        let profile = ResidencyProfile::UltraLowMemory { idle_ttl_secs: 60 };
+        let mut reaper = MemoryReaper::new(profile, true);
+        reaper.on_session_start();
+        reaper.on_session_end(1, t);
+        assert_eq!(reaper.deadline(), None);
+        reaper.on_pin_count_changed(0, t);
+        let later = t + Duration::from_secs(59);
+        reaper.on_pin_count_changed(0, later);
+        reaper.set_profile(profile, true, later);
+        assert_eq!(reaper.deadline(), Some(t + Duration::from_secs(60)));
+        assert!(!reaper.can_trim_on_idle(true));
+        assert!(reaper.can_trim_on_idle(false));
+        reaper.set_profile(ResidencyProfile::HotStandby, false, later);
+        assert_eq!(reaper.deadline(), None);
+        assert!(!reaper.can_trim_on_idle(false));
+        assert_eq!(reaper.tick(t + Duration::from_secs(61)), ReaperAction::None);
+        reaper.set_profile(profile, true, later);
+        assert_eq!(reaper.deadline(), Some(later + Duration::from_secs(60)));
+        reaper.on_session_start();
+        assert_eq!(reaper.deadline(), None);
+        assert_eq!(reaper.tick(t + Duration::from_secs(200)), ReaperAction::None);
+    }
 
     #[test]
     fn four_state_residency_transitions() {
