@@ -28,9 +28,9 @@ use std::mem::ManuallyDrop;
 use std::time::Instant;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_BLEND_MODE_MULTIPLY,
-    D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
+    D2D1_BLEND_MODE_MULTIPLY, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
     D2D1_FILL_MODE_WINDING, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
@@ -637,6 +637,10 @@ pub struct MonitorRenderCache {
     pub editing_text_cache: Option<(AnnotationId, u64, IDWriteTextLayout, DWRITE_TEXT_METRICS, usize)>,
     /// Cached canonical `0..16` unit-space `ID2D1PathGeometry` for complex vector toolbar icons.
     pub toolbar_icon_paths: HashMap<u8, ID2D1PathGeometry>,
+    /// Frozen source and its reusable brush for the rounded magnifier viewport.
+    pub loupe_brush: Option<(ID2D1Bitmap1, ID2D1BitmapBrush1)>,
+    /// Local fallback clip keyed by viewport side and corner radius, independent of cursor position.
+    pub loupe_clip: Option<(f32, f32, ID2D1Geometry)>,
     pub utf16_scratch: Vec<u16>,
 }
 
@@ -675,6 +679,8 @@ impl MonitorRenderCache {
                 scratch_alloc_count: 0,
                 editing_text_cache: None,
                 toolbar_icon_paths: HashMap::with_capacity(16),
+                loupe_brush: None,
+                loupe_clip: None,
                 utf16_scratch: Vec::with_capacity(256),
             })
         }
@@ -739,6 +745,7 @@ impl MonitorRenderCache {
         self.pixelate_tiles.clear();
         self.inpaint_patches.clear();
         self.history_override_bmp = None;
+        self.loupe_brush = None;
         self.preview_blur_roi = None;
         self.preview_multiply_roi = None;
         self.annot_cache.retain(|_, v| {
@@ -747,6 +754,45 @@ impl MonitorRenderCache {
                 CachedGpuAnnotation::BlurRoi { .. } | CachedGpuAnnotation::MultiplyRoi { .. }
             )
         });
+    }
+
+    pub(crate) fn loupe_bitmap_brush(
+        &mut self,
+        d2d: &ID2D1DeviceContext,
+        bitmap: &ID2D1Bitmap1,
+    ) -> Option<&ID2D1BitmapBrush1> {
+        if self.loupe_brush.as_ref().is_none_or(|(src, _)| src != bitmap) {
+            // Only the opaque monitor capture can replace the dark backdrop in one fill.
+            if unsafe { bitmap.GetPixelFormat().alphaMode } != D2D1_ALPHA_MODE_IGNORE {
+                return None;
+            }
+            let brush = unsafe { d2d.CreateBitmapBrush(bitmap, None, None).ok()? };
+            self.loupe_brush = Some((bitmap.clone(), brush));
+        }
+        self.loupe_brush.as_ref().map(|(_, brush)| brush)
+    }
+
+    pub(crate) fn loupe_clip_geometry(
+        &mut self,
+        factory: &ID2D1Factory1,
+        side: f32,
+        radius: f32,
+    ) -> Option<&ID2D1Geometry> {
+        if self.loupe_clip.as_ref().is_none_or(|&(w, r, _)| (w, r) != (side, radius)) {
+            let local = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: side,
+                    bottom: side,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let clip = unsafe { factory.CreateRoundedRectangleGeometry(&local).ok()? };
+            self.loupe_clip = Some((side, radius, clip.into()));
+        }
+        self.loupe_clip.as_ref().map(|(_, _, clip)| clip)
     }
 
     /// Fetch or lazily cache a DirectWrite `IDWriteTextFormat`.
@@ -5970,6 +6016,124 @@ mod tests {
     use core_types::geometry::{
         AnchorDisplayMode, CaptureShapeMode, DisplayUnit, RegionBoolOp, VirtualDesktop,
     };
+
+    #[test]
+    fn loupe_reuses_brush_and_translated_edge_clip() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_MAP_OPTIONS_READ,
+        };
+
+        let mut gpu = GpuContext::new_lazy();
+        gpu.ensure_initialized().unwrap();
+        let d2d = gpu.d2d1_context().unwrap();
+        let factory = gpu.d2d1_factory().unwrap();
+        let dwrite = gpu.dwrite_factory().unwrap();
+        let mut cache = MonitorRenderCache::new(d2d)?;
+        let size = D2D_SIZE_U { width: 640, height: 512 };
+        let bounds = PhysicalRect::new(0, 0, size.width, size.height);
+        let mut props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        // Isolated red source pixels on blue make a one-cell sampling error visible.
+        let mut pixels = vec![[255u8, 0, 0, 255]; (size.width * size.height) as usize];
+        for x in [0, 1, 64, 128] {
+            pixels[64 * size.width as usize + x] = [0, 0, 255, 255];
+        }
+        unsafe {
+            let frozen = d2d.CreateBitmap(size, Some(pixels.as_ptr().cast()), size.width * 4, &props)?;
+            props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+            props.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+            let target = d2d.CreateBitmap(size, None, 0, &props)?;
+            props.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+            let staging = d2d.CreateBitmap(size, None, 0, &props)?;
+            let inside = PhysicalRect::new(61, 61, 7, 7);
+            let render = |cache: &mut MonitorRenderCache,
+                          x: i32,
+                          scale: f32,
+                          selection: PhysicalRect,
+                          smooth_scaling: bool| -> windows::core::Result<()> {
+                let mag = MagnifierSettings {
+                    zoom_factor: 12,
+                    show_grid: true,
+                    show_crosshair: true,
+                    show_capture_border: true,
+                    show_capture_handles: true,
+                    smooth_scaling,
+                    ..Default::default()
+                };
+                d2d.SetTarget(&target);
+                d2d.BeginDraw();
+                d2d.Clear(Some(&d2d_color(RgbaColor::BLACK, 1.0)));
+                render_magnifier_loupe_d2d_cached(
+                    d2d, factory, dwrite, cache, bounds.origin(), bounds, PhysicalPoint::new(x, 64),
+                    &frozen, selection, AnchorDisplayMode::EightWay, RgbaColor::WHITE,
+                    ThemeMode::Dark, &mag, "", RgbaColor::BLACK, "", scale,
+                    &mut LoupeQuadrant::default(), &[],
+                );
+                d2d.EndDraw(None, None)?;
+                d2d.SetTarget(None);
+                staging.CopyFromBitmap(None, &target, None)?;
+                let mapped = staging.Map(D2D1_MAP_OPTIONS_READ)?;
+                let pixel = |x: usize, y: usize| {
+                    assert!(x < size.width as usize && y < size.height as usize);
+                    mapped.bits.add(y * mapped.pitch as usize + x * 4).cast::<[u8; 4]>().read()
+                };
+                // Lower-right quadrant, 20 DIP offset, 12/7 DIP horizontal/vertical bezel.
+                let left = x as usize + (32.0 * scale) as usize;
+                let top = 64 + (27.0 * scale) as usize;
+                let half = (90.0 * scale) as usize;
+                let center = pixel(left + half, top + half);
+                let corner = pixel(left, top);
+                let outside = pixel(left + half / 2, top + half + 3);
+                // Neither source color has green. Probe the white overlays at 12x, 96 DPI.
+                let [grid, crosshair, border, handle] = [(12, 9), (20, 90), (48, 57), (49, 49)]
+                    .map(|(dx, dy)| pixel(left + dx, top + dy)[1]);
+                staging.Unmap()?;
+                if selection == inside {
+                    assert!((1..=36).contains(&grid), "grid {grid}");
+                    assert!(crosshair > 50, "crosshair {crosshair}");
+                    assert!(border > 100, "border {border}");
+                    assert_eq!(handle, 255, "white handle interior");
+                }
+                if smooth_scaling {
+                    // Half a destination pixel from the red texel center at 18 px per cell.
+                    assert!(center[0] > 0 && center[2] > 240, "linear sample {center:?}");
+                } else {
+                    assert_eq!(center, [0, 0, 255, 255]);
+                }
+                assert!(corner[0] < 100, "rounded corner must show the bezel");
+                if x == 0 {
+                    assert_eq!(outside, [20, 14, 12, 255], "monitor edge backdrop");
+                }
+                Ok(())
+            };
+            let empty = PhysicalRect::default();
+            render(&mut cache, 64, 1.0, inside, false)?;
+            let brush = cache.loupe_brush.as_ref().unwrap().1.clone();
+            render(&mut cache, 128, 1.5, empty, true)?;
+            assert_eq!(cache.loupe_brush.as_ref().unwrap().1, brush);
+            assert!(cache.loupe_clip.is_none());
+
+            // At 12×, the top-left handle is centered exactly on the viewport corner.
+            let crossing = PhysicalRect::new(57, 57, 15, 15);
+            render(&mut cache, 64, 1.0, crossing, false)?;
+            let clip = cache.loupe_clip.as_ref().unwrap().2.clone();
+            render(&mut cache, 0, 1.0, empty, false)?;
+            render(&mut cache, 1, 1.0, empty, false)?;
+            assert_eq!(cache.loupe_clip.as_ref().unwrap().2, clip);
+            render(&mut cache, 1, 1.5, empty, false)?;
+            assert_ne!(cache.loupe_clip.as_ref().unwrap().2, clip);
+            cache.clear_bitmap_dependent_caches();
+            assert!(cache.loupe_brush.is_none());
+        }
+        Ok(())
+    }
 
     /// End-to-end live Direct2D 1.1 GPU render smoke test executing ALL 13 annotation tools,
     /// cached offscreen pixelate/blur/multiply/watermark passes, Liquid Glass floating toolbar,

@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1PathGeometry,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry,
     ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
@@ -5091,9 +5091,31 @@ pub fn render_magnifier_loupe_d2d(
     );
 }
 
-/// Zero-alloc WinDeck Liquid Glass GPU Magnifier Loupe (`rx=12` bezel, `rx=8` clipped viewport,
-/// pure GPU `DrawBitmap(NEAREST_NEIGHBOR)` in `< 0.05 ms`, dual-contrast center pixel box,
-/// `Cascadia Mono` live color readout, and `12 DIP` hysteresis quadrant flip!).
+// Every handle lies on at least one selection edge. Only edges within reach of a
+// rounded corner need a geometry clip in addition to the rectangular scissor.
+fn loupe_selection_needs_clip(view: &D2D1_ROUNDED_RECT, rect: D2D_RECT_F, padding: f32) -> bool {
+    let near_corner = |p: f32, lo: f32, hi: f32| {
+        (p >= lo - padding && p <= lo + view.radiusX + padding)
+            || (p >= hi - view.radiusX - padding && p <= hi + padding)
+    };
+    let v = view.rect;
+    near_corner(rect.left, v.left, v.right)
+        || near_corner(rect.right, v.left, v.right)
+        || near_corner(rect.top, v.top, v.bottom)
+        || near_corner(rect.bottom, v.top, v.bottom)
+}
+
+// Intersect a grid line with the quarter circle at each end of the viewport.
+fn loupe_grid_inset(distance: f32, radius: f32) -> f32 {
+    if distance >= radius {
+        0.0
+    } else {
+        radius - (distance * (2.0 * radius - distance)).max(0.0).sqrt()
+    }
+}
+
+/// GPU Magnifier Loupe with a rounded bitmap fill and a cached clip for monitor edges
+/// and selection details crossing the corners.
 #[allow(clippy::too_many_arguments)]
 pub fn render_magnifier_loupe_d2d_cached(
     d2d: &ID2D1DeviceContext,
@@ -5172,85 +5194,93 @@ pub fn render_magnifier_loupe_d2d_cached(
     // 1. Sleek WinDeck Liquid Glass rx=12 outer bezel
     draw_liquid_glass_panel(d2d, cache, full_rect, 12.0 * s, s, dark, 1.0);
 
-    // 2. Rounded rx=8 viewport clip via GPU Layer (or fast AxisAlignedClip fallback)
+    // 2. Keep the translucent bezel visible through the rounded corners.
     let inner_rr = D2D1_ROUNDED_RECT {
         rect: view_rect,
         radiusX: 8.0 * s,
         radiusY: 8.0 * s,
     };
-    let clip_geo: Option<ID2D1Geometry> = unsafe {
-        factory
-            .CreateRoundedRectangleGeometry(&inner_rr)
-            .ok()
-            .and_then(|g| g.cast().ok())
+    let show_handles = mag.show_capture_handles && anchor_mode != AnchorDisplayMode::Disabled;
+    let handle_radius = 4.0 * s;
+    let selection_rect = (!selection.is_empty() && (mag.show_capture_border || show_handles))
+        .then(|| D2D_RECT_F {
+            left: to_loupe_x((selection.left() - mon_origin.x) as f32),
+            top: to_loupe_y((selection.top() - mon_origin.y) as f32),
+            right: to_loupe_x((selection.right() - mon_origin.x) as f32),
+            bottom: to_loupe_y((selection.bottom() - mon_origin.y) as f32),
+        });
+    let needs_clip = selection_rect.is_some_and(|rect| {
+        let padding = if show_handles { handle_radius + 1.0 } else { 1.0 };
+        loupe_selection_needs_clip(&inner_rr, rect, padding)
+    });
+    let fully_inside = src_left >= 0.0 && src_top >= 0.0 && src_right <= mon_w && src_bottom <= mon_h;
+    let brush = if fully_inside && !needs_clip {
+        cache.loupe_bitmap_brush(d2d, frozen_bitmap)
+    } else {
+        None
+    };
+    let interp = if mag.smooth_scaling {
+        D2D1_INTERPOLATION_MODE_LINEAR
+    } else {
+        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
     };
     unsafe {
-        if let Some(ref g) = clip_geo {
-            let mut lp = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: view_rect,
-                geometricMask: ManuallyDrop::new(Some(g.clone())),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: crate::gpu_annot::to_d2d_mat!(crate::gpu_annot::mat_identity()),
-                opacity: 1.0,
-                opacityBrush: ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-            };
-            d2d.PushLayer(&lp, None);
-            ManuallyDrop::drop(&mut lp.geometricMask);
-            ManuallyDrop::drop(&mut lp.opacityBrush);
-        } else {
+        // 3. Map bitmap pixels through the same transform as the grid and selection.
+        let mut layered = false;
+        if let Some(brush) = brush {
+            brush.SetInterpolationMode1(interp);
+            brush.SetTransform(&crate::gpu_annot::to_d2d_mat!([
+                cell_px, 0.0, 0.0, cell_px, to_loupe_x(0.0), to_loupe_y(0.0),
+            ]));
+            d2d.FillRoundedRectangle(&inner_rr, brush);
             d2d.PushAxisAlignedClip(&view_rect, D2D1_ANTIALIAS_MODE_ALIASED);
-        }
-
-        // Fill dark backdrop inside viewport in case cursor is near monitor edge
-        d2d.FillRectangle(&view_rect, cache.brush(RgbaColor::rgb(12, 14, 20), 1.0));
-
-        // 3. O(1) Pure GPU DrawBitmap from frozen_bitmap (< 0.05 ms!)
-        let interp = if mag.smooth_scaling {
-            D2D1_INTERPOLATION_MODE_LINEAR
         } else {
-            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-        };
-        let clamped_sl = src_left.clamp(0.0, mon_w);
-        let clamped_st = src_top.clamp(0.0, mon_h);
-        let clamped_sr = src_right.clamp(0.0, mon_w);
-        let clamped_sb = src_bottom.clamp(0.0, mon_h);
-        if clamped_sr > clamped_sl && clamped_sb > clamped_st {
+            // Clip the backdrop, partial bitmap and overlays together. Moving the loupe
+            // only changes the mask translation, never the geometry cache key.
+            if let Some(g) = cache.loupe_clip_geometry(factory, view_px, inner_rr.radiusX) {
+                let mut lp = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: view_rect,
+                    geometricMask: ManuallyDrop::new(Some(g.clone())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: crate::gpu_annot::to_d2d_mat!(mat_translate(grid_x, grid_y)),
+                    opacity: 1.0,
+                    opacityBrush: ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                d2d.PushLayer(&lp, None);
+                ManuallyDrop::drop(&mut lp.geometricMask);
+                ManuallyDrop::drop(&mut lp.opacityBrush);
+                layered = true;
+            } else {
+                d2d.PushAxisAlignedClip(&view_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+
+            d2d.FillRectangle(&view_rect, cache.brush(RgbaColor::rgb(12, 14, 20), 1.0));
             let src_rc = D2D_RECT_F {
-                left: clamped_sl,
-                top: clamped_st,
-                right: clamped_sr,
-                bottom: clamped_sb,
+                left: src_left.clamp(0.0, mon_w),
+                top: src_top.clamp(0.0, mon_h),
+                right: src_right.clamp(0.0, mon_w),
+                bottom: src_bottom.clamp(0.0, mon_h),
             };
-            let dst_rc = D2D_RECT_F {
-                left: to_loupe_x(clamped_sl),
-                top: to_loupe_y(clamped_st),
-                right: to_loupe_x(clamped_sr),
-                bottom: to_loupe_y(clamped_sb),
-            };
-            d2d.DrawBitmap(frozen_bitmap, Some(&dst_rc), 1.0, interp, Some(&src_rc), None);
+            if src_rc.right > src_rc.left && src_rc.bottom > src_rc.top {
+                let dst_rc = D2D_RECT_F {
+                    left: to_loupe_x(src_rc.left),
+                    top: to_loupe_y(src_rc.top),
+                    right: to_loupe_x(src_rc.right),
+                    bottom: to_loupe_y(src_rc.bottom),
+                };
+                d2d.DrawBitmap(frozen_bitmap, Some(&dst_rc), 1.0, interp, Some(&src_rc), None);
+            }
         }
 
         // 4. Optional magnified capture selection border
-        if mag.show_capture_border && !selection.is_empty() {
-            let b_rect = D2D_RECT_F {
-                left: to_loupe_x((selection.left() - mon_origin.x) as f32),
-                top: to_loupe_y((selection.top() - mon_origin.y) as f32),
-                right: to_loupe_x((selection.right() - mon_origin.x) as f32),
-                bottom: to_loupe_y((selection.bottom() - mon_origin.y) as f32),
-            };
+        if let Some(b_rect) = selection_rect.filter(|_| mag.show_capture_border) {
             d2d.DrawRectangle(&b_rect, cache.brush(accent, 1.0), 1.5, None);
         }
 
         // 5. Optional magnified capture handles
-        if mag.show_capture_handles
-            && !selection.is_empty()
-            && anchor_mode != AnchorDisplayMode::Disabled
-        {
-            let sl = (selection.left() - mon_origin.x) as f32;
-            let st = (selection.top() - mon_origin.y) as f32;
-            let sr = (selection.right() - mon_origin.x) as f32;
-            let sb = (selection.bottom() - mon_origin.y) as f32;
+        if let Some(rect) = selection_rect.filter(|_| show_handles) {
+            let (sl, st, sr, sb) = (rect.left, rect.top, rect.right, rect.bottom);
             let smx = (sl + sr) * 0.5;
             let smy = (st + sb) * 0.5;
             let hpts: &[(f32, f32)] = if anchor_mode == AnchorDisplayMode::EightWay {
@@ -5267,19 +5297,16 @@ pub fn render_magnifier_loupe_d2d_cached(
             } else {
                 &[(sl, st), (sr, st), (sr, sb), (sl, sb)]
             };
-            let hr = 4.0 * s;
-            for &(hx, hy) in hpts {
-                let lx_h = to_loupe_x(hx);
-                let ly_h = to_loupe_y(hy);
-                if lx_h >= view_rect.left - hr
-                    && lx_h <= view_rect.right + hr
-                    && ly_h >= view_rect.top - hr
-                    && ly_h <= view_rect.bottom + hr
+            for &(lx_h, ly_h) in hpts {
+                if lx_h >= view_rect.left - handle_radius
+                    && lx_h <= view_rect.right + handle_radius
+                    && ly_h >= view_rect.top - handle_radius
+                    && ly_h <= view_rect.bottom + handle_radius
                 {
                     let ell = D2D1_ELLIPSE {
                         point: d2d_pt!(lx_h, ly_h),
-                        radiusX: hr,
-                        radiusY: hr,
+                        radiusX: handle_radius,
+                        radiusY: handle_radius,
                     };
                     d2d.FillEllipse(&ell, &cache.white_brush);
                     d2d.DrawEllipse(&ell, cache.brush(accent, 1.0), 1.4, None);
@@ -5290,17 +5317,28 @@ pub fn render_magnifier_loupe_d2d_cached(
         // 6. Subtle pixel grid when cell_px >= 5 DIP
         if mag.show_grid && cell_px >= 5.0 * s {
             let gb = cache.brush(RgbaColor::rgba(255, 255, 255, 36), 1.0);
+            let radius = if layered { 0.0 } else { inner_rr.radiusX };
             let x_start = src_left.ceil() as i32;
             let x_end = src_right.floor() as i32;
             for xi in x_start..=x_end {
                 let x = to_loupe_x(xi as f32);
-                d2d.DrawLine(d2d_pt!(x, view_rect.top), d2d_pt!(x, view_rect.bottom), gb, 0.5, None);
+                let inset = loupe_grid_inset((x - view_rect.left).min(view_rect.right - x), radius);
+                d2d.DrawLine(
+                    d2d_pt!(x, view_rect.top + inset),
+                    d2d_pt!(x, view_rect.bottom - inset),
+                    gb, 0.5, None,
+                );
             }
             let y_start = src_top.ceil() as i32;
             let y_end = src_bottom.floor() as i32;
             for yi in y_start..=y_end {
                 let y = to_loupe_y(yi as f32);
-                d2d.DrawLine(d2d_pt!(view_rect.left, y), d2d_pt!(view_rect.right, y), gb, 0.5, None);
+                let inset = loupe_grid_inset((y - view_rect.top).min(view_rect.bottom - y), radius);
+                d2d.DrawLine(
+                    d2d_pt!(view_rect.left + inset, y),
+                    d2d_pt!(view_rect.right - inset, y),
+                    gb, 0.5, None,
+                );
             }
         }
 
@@ -5349,7 +5387,7 @@ pub fn render_magnifier_loupe_d2d_cached(
             d2d.DrawRectangle(&inner_box, cache.brush(RgbaColor::WHITE, 0.96), 1.0 * s, None);
         }
 
-        if clip_geo.is_some() {
+        if layered {
             d2d.PopLayer();
         } else {
             d2d.PopAxisAlignedClip();
