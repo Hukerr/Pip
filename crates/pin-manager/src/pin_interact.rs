@@ -1164,6 +1164,198 @@ pub fn client_to_image_point(
     PointF::new(bx.clamp(0.0, bw), by.clamp(0.0, bh))
 }
 
+/// Map a rectangle in pre-transform base image coordinates (e.g., an `OcrWord` bounding box or
+/// `[PRO]` `TextMarkupQuickMenu` anchor) forward into pin window client pixel coordinates
+/// (`0..window_rect.width`, `0..window_rect.height`), accounting for transforms, thumbnail ROI,
+/// and zoom scale. Returns `None` if the mapped rectangle lies completely outside the client area.
+pub fn image_rect_to_client_rect(
+    image_rect: RectF,
+    window_rect: PhysicalRect,
+    base_width: u32,
+    base_height: u32,
+    transform: &ImageTransform,
+    thumbnail: &PinThumbnailState,
+) -> Option<RectF> {
+    let win_w = window_rect.width.max(1) as f32;
+    let win_h = window_rect.height.max(1) as f32;
+    let bw = base_width.max(1) as f32;
+    let bh = base_height.max(1) as f32;
+    let steps = transform.rotation_steps % 4;
+    let (tf_w, tf_h) = if steps % 2 == 1 { (bh, bw) } else { (bw, bh) };
+
+    let map_point = |bx: f32, by: f32| -> (f32, f32) {
+        // Forward clockwise 90-degree rotation (exact inverse of client_to_image_point)
+        let (mut tx, mut ty) = match steps {
+            1 => (bh - by, bx),
+            2 => (bw - bx, bh - by),
+            3 => (by, bw - bx),
+            _ => (bx, by),
+        };
+        if transform.flip_h {
+            tx = tf_w - tx;
+        }
+        if transform.flip_v {
+            ty = tf_h - ty;
+        }
+        if thumbnail.active {
+            if let Some(roi) = thumbnail.roi_rect {
+                let eff_x = (roi.x + thumbnail.scroll_offset.x)
+                    .clamp(0.0, (tf_w - roi.width).max(0.0));
+                let eff_y = (roi.y + thumbnail.scroll_offset.y)
+                    .clamp(0.0, (tf_h - roi.height).max(0.0));
+                let rw = roi.width.min(tf_w - eff_x).max(1.0);
+                let rh = roi.height.min(tf_h - eff_y).max(1.0);
+                ((tx - eff_x) * (win_w / rw), (ty - eff_y) * (win_h / rh))
+            } else {
+                let s = thumbnail.scale.max(0.05);
+                (
+                    (tx - thumbnail.scroll_offset.x) * s,
+                    (ty - thumbnail.scroll_offset.y) * s,
+                )
+            }
+        } else {
+            (tx * (win_w / tf_w), ty * (win_h / tf_h))
+        }
+    };
+
+    let (x0, y0) = map_point(image_rect.x, image_rect.y);
+    let (x1, y1) = map_point(image_rect.right(), image_rect.bottom());
+    let min_x = x0.min(x1).clamp(0.0, win_w);
+    let min_y = y0.min(y1).clamp(0.0, win_h);
+    let max_x = x0.max(x1).clamp(0.0, win_w);
+    let max_y = y0.max(y1).clamp(0.0, win_h);
+    if max_x <= min_x + 0.25 || max_y <= min_y + 0.25 {
+        None
+    } else {
+        Some(RectF::new(min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+}
+
+/// Fast branchless `(x + 128 + ((x + 128) >> 8)) >> 8` matching `crate::window::div255_round`.
+#[inline(always)]
+fn fast_div255(x: u32) -> u8 {
+    let t = x + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+/// Blend translucent brand-blue OCR drag selection highlight rectangles directly onto a
+/// premultiplied BGRA8 scaled surface (such as `CachedDib` bits) with ZERO full-image
+/// allocations or base-image re-composites!
+pub fn blend_ocr_selection_rects_premul_bgra(
+    dst_premul: &mut [u8],
+    dst_stride_bytes: usize,
+    width: u32,
+    height: u32,
+    client_rects: &[RectF],
+) {
+    if width == 0 || height == 0 || client_rects.is_empty() {
+        return;
+    }
+    // Brand blue translucent highlight: RgbaColor::rgba(4, 133, 247, 92) premultiplied
+    const SEL_A: u32 = 92;
+    const INV_A: u32 = 255 - SEL_A;
+    let sb_p = fast_div255(247 * SEL_A);
+    let sg_p = fast_div255(133 * SEL_A);
+    let sr_p = fast_div255(4 * SEL_A);
+    let sa_u8 = SEL_A as u8;
+
+    for &rect in client_rects {
+        let x0 = rect.x.floor().max(0.0).min(width as f32) as usize;
+        let y0 = rect.y.floor().max(0.0).min(height as f32) as usize;
+        let x1 = rect.right().ceil().max(0.0).min(width as f32) as usize;
+        let y1 = rect.bottom().ceil().max(0.0).min(height as f32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for y in y0..y1 {
+            let row_off = y * dst_stride_bytes;
+            let row_end = row_off + x1 * 4;
+            if row_end > dst_premul.len() {
+                break;
+            }
+            let slice = &mut dst_premul[row_off + x0 * 4..row_end];
+            for px in slice.chunks_exact_mut(4) {
+                px[0] = sb_p.saturating_add(fast_div255(px[0] as u32 * INV_A));
+                px[1] = sg_p.saturating_add(fast_div255(px[1] as u32 * INV_A));
+                px[2] = sr_p.saturating_add(fast_div255(px[2] as u32 * INV_A));
+                px[3] = sa_u8.saturating_add(fast_div255(px[3] as u32 * INV_A));
+            }
+        }
+    }
+}
+
+/// Alpha-blend a straight-alpha BGRA overlay frame (e.g. rendered `[PRO]` `TextMarkupQuickMenu`
+/// pill) directly onto a premultiplied BGRA8 scaled surface inside `target_rect`, returning the
+/// exact clipped pixel rect touched so clearing selection restores only that rect.
+pub fn blit_straight_bgra_onto_premul_scaled(
+    dst_premul: &mut [u8],
+    dst_stride_bytes: usize,
+    dst_w: u32,
+    dst_h: u32,
+    src: &BgraFrame,
+    target_rect: RectF,
+) -> Option<PhysicalRect> {
+    if dst_w == 0 || dst_h == 0 || src.width == 0 || src.height == 0 {
+        return None;
+    }
+    let rx0 = target_rect.x.floor().max(0.0).min(dst_w as f32) as u32;
+    let ry0 = target_rect.y.floor().max(0.0).min(dst_h as f32) as u32;
+    let rx1 = target_rect.right().ceil().max(0.0).min(dst_w as f32) as u32;
+    let ry1 = target_rect.bottom().ceil().max(0.0).min(dst_h as f32) as u32;
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return None;
+    }
+    let rw = (target_rect.width.max(1.0)) as f64;
+    let rh = (target_rect.height.max(1.0)) as f64;
+    let sw = src.width as f64;
+    let sh = src.height as f64;
+    let src_stride = src.stride as usize;
+
+    for dy in ry0..ry1 {
+        let v = (((dy as f64 + 0.5) - target_rect.y as f64) / rh).clamp(0.0, 0.999999);
+        let sy = ((v * sh) as u32).min(src.height - 1) as usize;
+        let srow = sy * src_stride;
+        let drow = (dy as usize) * dst_stride_bytes;
+        if drow + (rx1 as usize) * 4 > dst_premul.len() {
+            break;
+        }
+        for dx in rx0..rx1 {
+            let u = (((dx as f64 + 0.5) - target_rect.x as f64) / rw).clamp(0.0, 0.999999);
+            let sx = ((u * sw) as u32).min(src.width - 1) as usize;
+            let sidx = srow + sx * 4;
+            let sa = src.data[sidx + 3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            let didx = drow + (dx as usize) * 4;
+            if sa == 255 {
+                dst_premul[didx] = src.data[sidx];
+                dst_premul[didx + 1] = src.data[sidx + 1];
+                dst_premul[didx + 2] = src.data[sidx + 2];
+                dst_premul[didx + 3] = 255;
+            } else {
+                let inv = 255 - sa;
+                let sb_p = fast_div255(src.data[sidx] as u32 * sa);
+                let sg_p = fast_div255(src.data[sidx + 1] as u32 * sa);
+                let sr_p = fast_div255(src.data[sidx + 2] as u32 * sa);
+                dst_premul[didx] = sb_p.saturating_add(fast_div255(dst_premul[didx] as u32 * inv));
+                dst_premul[didx + 1] =
+                    sg_p.saturating_add(fast_div255(dst_premul[didx + 1] as u32 * inv));
+                dst_premul[didx + 2] =
+                    sr_p.saturating_add(fast_div255(dst_premul[didx + 2] as u32 * inv));
+                dst_premul[didx + 3] =
+                    (sa as u8).saturating_add(fast_div255(dst_premul[didx + 3] as u32 * inv));
+            }
+        }
+    }
+    Some(PhysicalRect::new(
+        rx0 as i32,
+        ry0 as i32,
+        rx1 - rx0,
+        ry1 - ry0,
+    ))
+}
+
 /// Render all `[PRO/PAID]` `TextMarkup` items (`Highlight`, `WavyUnderline`, `Underline`,
 /// `Strikethrough`) plus active OCR selection rects directly onto a BGRA8 image surface.
 pub fn render_text_markups_bgra(

@@ -1,11 +1,16 @@
 //! Real Interactive Screen Recording HUD & Live Capture Controller (`P0-10`, `P0-12`):
-//! - Topmost dashed red recording border (`WDA_EXCLUDEFROMCAPTURE`) with click-through interior
-//!   and toggleable `[PRO]` live annotation (`边录边标注`) drawing layer
+//! - Ship-grade zero-stutter recording border (`WDA_EXCLUDEFROMCAPTURE`):
+//!   * Crisp static high-contrast border (ZERO 120ms ants-timer DIB rebuilds!)
+//!   * Single persistent cached `CreateDIBSection` reused across the entire recording session
+//!   * Incremental in-place live annotation (`边录边标注`) painting directly onto the cached DIB
+//!     and uploading ONLY the tiny stroke dirty rect via `UpdateLayeredWindowIndirect` (`prcDirty`) —
+//!     ZERO 33 MiB `ink_frame` clone or full-frame DIB rebuild per `WM_MOUSEMOVE`!
+//!   * Lightweight 28-byte `InkOp` commands synced to the capture worker's in-place canvas
 //! - Floating Chinese HUD control bar (`WDA_EXCLUDEFROMCAPTURE`) with FPS (`5/16/24/30/60`),
 //!   Delay (`0/1/2/3/5/10s`), Normal vs Quick Direct MP4, System Audio, Microphone, Mouse/Key
 //!   HUD animations, Webcam PiP, Live Annotate, Start/Pause/Resume/Stop, Discard, and live timer
-//! - Dedicated background capture worker thread paced drift-free to the selected FPS, pushing
-//!   live region frames (+ live `WebcamCapture` + `InputEventHook` + WASAPI audio) into `RecordingSession`
+//! - RAII `HighResTimerGuard` (`timeBeginPeriod(1)` / `timeEndPeriod(1)` via dynamic `winmm.dll`
+//!   so 0 idle DLL overhead!) + high-resolution waitable timer so 60 FPS hits rock-solid **60 FPS**!
 //! - External global hotkey hooks (`Ctrl+Shift+R` stop, pause hotkey) via atomic HUD HWND messaging.
 
 use capture_engine::CaptureSession;
@@ -21,17 +26,25 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
+    WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, FillRect, GetMonitorInfoW, MonitorFromPoint, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    FF_DONTCARE, FW_NORMAL, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT,
+    FF_DONTCARE, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET,
+    TIMER_ALL_ACCESS,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, ReleaseCapture, SetCapture,
 };
@@ -39,20 +52,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, UpdateLayeredWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MSG, SWP_NOACTIVATE,
-    SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_APP,
-    WM_CAPTURECHANGED, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE,
+    ShowWindow, TranslateMessage, UpdateLayeredWindow, UpdateLayeredWindowIndirect, BM_GETCHECK,
+    BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT, HTTRANSPARENT, MSG,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
+    WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
+    WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 const BORDER_PAD: i32 = 5;
 const TIMER_HUD_TICK_ID: usize = 1201;
 const WM_REC_EXTERNAL_STOP: u32 = WM_APP + 31;
 const WM_REC_EXTERNAL_PAUSE: u32 = WM_APP + 32;
+const LIVE_INK_COLOR: RgbaColor = RgbaColor::rgba(239, 68, 68, 235);
+const LIVE_INK_RADIUS: i32 = 3;
 
 // HUD control IDs
 const ID_CB_FPS: u16 = 6201;
@@ -87,6 +102,124 @@ const DELAY_OPTIONS: [(u8, &str); 6] = [
 
 static ACTIVE_REC_HUD_HWND: AtomicIsize = AtomicIsize::new(0);
 static REC_CLASSES_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+
+// ============================================================================
+// RAII `timeBeginPeriod(1)` / `timeEndPeriod(1)` Guard (Dynamic `winmm.dll`)
+// ============================================================================
+
+type TimePeriodFn = unsafe extern "system" fn(u32) -> u32;
+
+/// RAII Windows 1 ms multimedia timer resolution guard (`timeBeginPeriod` / `timeEndPeriod`).
+///
+/// Dynamically loads `winmm.dll` ONLY while a recording session is actively running, ensuring
+/// zero idle DLL residency while guaranteeing true 60 FPS capture pacing instead of the ~32 FPS
+/// cap caused by Windows' default 15.625 ms timer tick!
+pub struct HighResTimerGuard {
+    module: HMODULE,
+    end_fn: Option<TimePeriodFn>,
+    period_ms: u32,
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    pub fn acquire(period_ms: u32) -> Self {
+        let period_ms = period_ms.max(1);
+        unsafe {
+            let Ok(module) = LoadLibraryW(w!("winmm.dll")) else {
+                return Self {
+                    module: HMODULE::default(),
+                    end_fn: None,
+                    period_ms,
+                    active: false,
+                };
+            };
+            let begin_sym = GetProcAddress(module, s!("timeBeginPeriod"));
+            let end_sym = GetProcAddress(module, s!("timeEndPeriod"));
+            if let (Some(bf), Some(ef)) = (begin_sym, end_sym) {
+                let begin_fn: TimePeriodFn = std::mem::transmute(bf);
+                let end_fn: TimePeriodFn = std::mem::transmute(ef);
+                if begin_fn(period_ms) == 0 {
+                    return Self {
+                        module,
+                        end_fn: Some(end_fn),
+                        period_ms,
+                        active: true,
+                    };
+                }
+            }
+            let _ = FreeLibrary(module);
+            Self {
+                module: HMODULE::default(),
+                end_fn: None,
+                period_ms,
+                active: false,
+            }
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.active {
+                if let Some(end_fn) = self.end_fn {
+                    let _ = end_fn(self.period_ms);
+                }
+                self.active = false;
+            }
+            if !self.module.is_invalid() && !self.module.0.is_null() {
+                let _ = FreeLibrary(self.module);
+                self.module = HMODULE::default();
+            }
+        }
+    }
+}
+
+/// Optional high-resolution Win32 waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for
+/// sub-millisecond drift-free 60 FPS frame pacing.
+struct HighResWaitableTimer(HANDLE);
+
+impl HighResWaitableTimer {
+    fn create() -> Option<Self> {
+        unsafe {
+            let h = CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()?;
+            (!h.is_invalid() && !h.0.is_null()).then_some(Self(h))
+        }
+    }
+
+    fn sleep_duration(&self, dur: Duration) -> bool {
+        // Negative relative due time in 100-nanosecond intervals
+        let ticks = (dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due_time = -ticks;
+        unsafe {
+            if SetWaitableTimer(self.0, &due_time, 0, None, None, false).is_ok() {
+                let _ = WaitForSingleObject(self.0, 100);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Drop for HighResWaitableTimer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 /// Returns `true` while an interactive recording HUD session is open.
 pub fn is_recording_hud_active() -> bool {
@@ -248,6 +381,281 @@ pub fn draw_ink_segment(
     frame.data = buf.into();
 }
 
+/// Incrementally paint an ink stroke segment directly onto a premultiplied BGRA8 layered-window
+/// DIB buffer, restricted strictly inside the interior `[BORDER_PAD..w-BORDER_PAD)` and returning
+/// the tight dirty `RECT` for `UpdateLayeredWindowIndirect(prcDirty)`!
+pub fn paint_ink_segment_premul_bgra(
+    dib_bgra: &mut [u8],
+    dib_w: i32,
+    dib_h: i32,
+    pad: i32,
+    p0_local: (i32, i32),
+    p1_local: (i32, i32),
+    radius: i32,
+    color: RgbaColor,
+) -> Option<RECT> {
+    if dib_w <= pad * 2 || dib_h <= pad * 2 {
+        return None;
+    }
+    let min_x = pad;
+    let max_x = dib_w - pad - 1;
+    let min_y = pad;
+    let max_y = dib_h - pad - 1;
+
+    let x0_d = (p0_local.0 + pad).clamp(min_x, max_x);
+    let y0_d = (p0_local.1 + pad).clamp(min_y, max_y);
+    let x1_d = (p1_local.0 + pad).clamp(min_x, max_x);
+    let y1_d = (p1_local.1 + pad).clamp(min_y, max_y);
+
+    let dx = (x1_d - x0_d) as f32;
+    let dy = (y1_d - y0_d) as f32;
+    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+    let r = radius.max(1);
+    let r2 = r * r;
+
+    let a = color.a as u16;
+    let pm_b = ((color.b as u16 * a) / 255) as u8;
+    let pm_g = ((color.g as u16 * a) / 255) as u8;
+    let pm_r = ((color.r as u16 * a) / 255) as u8;
+    let pm_a = color.a;
+
+    let dirty_l = (x0_d.min(x1_d) - r).clamp(min_x, max_x);
+    let dirty_t = (y0_d.min(y1_d) - r).clamp(min_y, max_y);
+    let dirty_r = (x0_d.max(x1_d) + r + 1).clamp(min_x + 1, dib_w - pad);
+    let dirty_b = (y0_d.max(y1_d) + r + 1).clamp(min_y + 1, dib_h - pad);
+
+    let stride = (dib_w as usize) * 4;
+    for s in 0..=steps {
+        let t = s as f32 / steps as f32;
+        let cx = (x0_d as f32 + dx * t).round() as i32;
+        let cy = (y0_d as f32 + dy * t).round() as i32;
+        let sy0 = (cy - r).max(min_y);
+        let sy1 = (cy + r).min(max_y);
+        let sx0 = (cx - r).max(min_x);
+        let sx1 = (cx + r).min(max_x);
+        for y in sy0..=sy1 {
+            let dy2 = (y - cy) * (y - cy);
+            let row = (y as usize) * stride;
+            for x in sx0..=sx1 {
+                let dx2 = (x - cx) * (x - cx);
+                if dx2 + dy2 <= r2 {
+                    let i = row + (x as usize) * 4;
+                    if i + 4 <= dib_bgra.len() {
+                        dib_bgra[i] = pm_b;
+                        dib_bgra[i + 1] = pm_g;
+                        dib_bgra[i + 2] = pm_r;
+                        dib_bgra[i + 3] = pm_a;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(RECT {
+        left: dirty_l,
+        top: dirty_t,
+        right: dirty_r,
+        bottom: dirty_b,
+    })
+}
+
+/// Lightweight 28-byte incremental live-annotation command sent from UI thread to capture worker
+/// (replaces cloning 8–33 MiB `RgbaFrame` on every `WM_MOUSEMOVE`!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InkOp {
+    Segment {
+        p0: (i32, i32),
+        p1: (i32, i32),
+        radius: i32,
+        color: RgbaColor,
+    },
+    Clear,
+}
+
+/// Persistent in-place RGBA ink buffer owned by the capture worker thread (zero per-move clones,
+/// tight dirty bounding box so alpha-blitting only scans touched rows!).
+struct WorkerInkCanvas {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+    has_ink: bool,
+    /// `(min_x, min_y, max_x_excl, max_y_excl)` bounding box of drawn ink.
+    dirty_bbox: Option<(usize, usize, usize, usize)>,
+}
+
+impl WorkerInkCanvas {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            data: Vec::new(),
+            has_ink: false,
+            dirty_bbox: None,
+        }
+    }
+
+    fn apply_op(&mut self, op: InkOp) {
+        match op {
+            InkOp::Clear => {
+                if let Some((x0, y0, x1, y1)) = self.dirty_bbox.take() {
+                    let stride = (self.width as usize) * 4;
+                    for y in y0..y1 {
+                        let start = y * stride + x0 * 4;
+                        let end = y * stride + x1 * 4;
+                        if end <= self.data.len() {
+                            self.data[start..end].fill(0);
+                        }
+                    }
+                }
+                self.has_ink = false;
+            }
+            InkOp::Segment {
+                p0,
+                p1,
+                radius,
+                color,
+            } => {
+                if self.width == 0 || self.height == 0 {
+                    return;
+                }
+                let needed = (self.width as usize) * (self.height as usize) * 4;
+                if self.data.len() != needed {
+                    self.data.resize(needed, 0);
+                }
+                draw_ink_segment_buf(
+                    &mut self.data,
+                    self.width,
+                    self.height,
+                    self.width * 4,
+                    p0,
+                    p1,
+                    radius,
+                    color,
+                );
+                let r = radius.max(1);
+                let bx0 = (p0.0.min(p1.0) - r).clamp(0, self.width as i32 - 1) as usize;
+                let by0 = (p0.1.min(p1.1) - r).clamp(0, self.height as i32 - 1) as usize;
+                let bx1 = (p0.0.max(p1.0) + r + 1).clamp(1, self.width as i32) as usize;
+                let by1 = (p0.1.max(p1.1) + r + 1).clamp(1, self.height as i32) as usize;
+                self.dirty_bbox = Some(match self.dirty_bbox {
+                    Some((x0, y0, x1, y1)) => (x0.min(bx0), y0.min(by0), x1.max(bx1), y1.max(by1)),
+                    None => (bx0, by0, bx1, by1),
+                });
+                self.has_ink = true;
+            }
+        }
+    }
+
+    fn blend_onto_rgba(&self, dst_rgba: &mut [u8], dst_w: u32, dst_h: u32) {
+        if !self.has_ink || self.data.is_empty() {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.dirty_bbox else {
+            return;
+        };
+        let max_w = (self.width.min(dst_w) as usize).min(x1);
+        let max_h = (self.height.min(dst_h) as usize).min(y1);
+        let src_stride = (self.width as usize) * 4;
+        let dst_stride = (dst_w as usize) * 4;
+        for y in y0..max_h {
+            let srow = y * src_stride;
+            let drow = y * dst_stride;
+            for x in x0..max_w {
+                let s = srow + x * 4;
+                let sa = self.data[s + 3] as u16;
+                if sa == 0 {
+                    continue;
+                }
+                let d = drow + x * 4;
+                if d + 4 > dst_rgba.len() {
+                    continue;
+                }
+                if sa == 255 {
+                    dst_rgba[d] = self.data[s];
+                    dst_rgba[d + 1] = self.data[s + 1];
+                    dst_rgba[d + 2] = self.data[s + 2];
+                    dst_rgba[d + 3] = 255;
+                } else {
+                    let inv = 255 - sa;
+                    dst_rgba[d] = ((self.data[s] as u16 * sa + dst_rgba[d] as u16 * inv) / 255) as u8;
+                    dst_rgba[d + 1] =
+                        ((self.data[s + 1] as u16 * sa + dst_rgba[d + 1] as u16 * inv) / 255) as u8;
+                    dst_rgba[d + 2] =
+                        ((self.data[s + 2] as u16 * sa + dst_rgba[d + 2] as u16 * inv) / 255) as u8;
+                    dst_rgba[d + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+/// Persistent cached 32-bit premultiplied BGRA DIB for the recording border + live ink window.
+/// Allocated ONCE per recording region size and updated incrementally with zero per-move allocations!
+struct CachedRecBorderDib {
+    w: i32,
+    h: i32,
+    hbmp: HBITMAP,
+    bits: *mut u8,
+    hdc: HDC,
+    old_bmp: HGDIOBJ,
+}
+
+impl CachedRecBorderDib {
+    unsafe fn create(w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+            return None;
+        }
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let hbmp = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+        if bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(hbmp.into());
+            }
+            return None;
+        }
+        let total = (w as usize) * (h as usize) * 4;
+        unsafe {
+            std::ptr::write_bytes(bits as *mut u8, 0, total);
+        }
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        let old_bmp = unsafe { SelectObject(hdc, hbmp.into()) };
+        Some(Self {
+            w,
+            h,
+            hbmp,
+            bits: bits as *mut u8,
+            hdc,
+            old_bmp,
+        })
+    }
+
+    #[inline]
+    fn pixels_mut(&mut self) -> &mut [u8] {
+        let total = (self.w as usize) * (self.h as usize) * 4;
+        unsafe { std::slice::from_raw_parts_mut(self.bits, total) }
+    }
+}
+
+impl Drop for CachedRecBorderDib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc, self.old_bmp);
+            let _ = DeleteDC(self.hdc);
+            let _ = DeleteObject(self.hbmp.into());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecPhase {
     Ready,
@@ -262,8 +670,8 @@ struct CaptureWorkerHandle {
     paused_flag: Arc<AtomicBool>,
     elapsed_ms: Arc<AtomicU64>,
     frame_count: Arc<AtomicU64>,
-    live_annotation: Arc<Mutex<Option<RgbaFrame>>>,
-    annotation_dirty: Arc<AtomicBool>,
+    pending_ink_ops: Arc<Mutex<Vec<InkOp>>>,
+    ink_ops_pending: Arc<AtomicBool>,
     join: Option<JoinHandle<Result<Option<RecordedClip>, String>>>,
     quick_mp4_path: Option<PathBuf>,
     mode: RecordingMode,
@@ -300,7 +708,10 @@ struct HudState {
 
     countdown_until: Option<Instant>,
     worker: Option<CaptureWorkerHandle>,
-    ink_frame: Option<RgbaFrame>,
+    /// Cached layered border DIB reused across the whole session (ZERO 33 MiB per-move allocs!).
+    border_dib: Option<CachedRecBorderDib>,
+    last_rendered_border_key: Option<(u32, u32, RecPhase, bool)>,
+    last_status_text: String,
     drawing_ink: bool,
     last_ink_pt: Option<(i32, i32)>,
 
@@ -325,7 +736,6 @@ struct HudState {
     btn_stop: HWND,
     lbl_status: HWND,
 
-    dash_phase: i32,
     finished: bool,
     outcome: Option<RecordingHudOutcome>,
 }
@@ -467,17 +877,16 @@ impl HudState {
         let paused_flag = Arc::new(AtomicBool::new(false));
         let elapsed_ms = Arc::new(AtomicU64::new(0));
         let frame_count = Arc::new(AtomicU64::new(0));
-        let live_annotation: Arc<Mutex<Option<RgbaFrame>>> =
-            Arc::new(Mutex::new(self.ink_frame.clone()));
-        let annotation_dirty = Arc::new(AtomicBool::new(self.ink_frame.is_some()));
+        let pending_ink_ops: Arc<Mutex<Vec<InkOp>>> = Arc::new(Mutex::new(Vec::new()));
+        let ink_ops_pending = Arc::new(AtomicBool::new(false));
 
         let stop_c = Arc::clone(&stop_flag);
         let discard_c = Arc::clone(&discard_flag);
         let paused_c = Arc::clone(&paused_flag);
         let elapsed_c = Arc::clone(&elapsed_ms);
         let frames_c = Arc::clone(&frame_count);
-        let ann_c = Arc::clone(&live_annotation);
-        let ann_dirty_c = Arc::clone(&annotation_dirty);
+        let ink_ops_c = Arc::clone(&pending_ink_ops);
+        let ink_pending_c = Arc::clone(&ink_ops_pending);
 
         let region = self.region;
         let fps_num = self.selected_fps.as_fps().max(1);
@@ -488,6 +897,11 @@ impl HudState {
         let join = thread::Builder::new()
             .name("swiftpin-rec-capture".into())
             .spawn(move || -> Result<Option<RecordedClip>, String> {
+                // RAII 1 ms Windows multimedia timer period (`timeBeginPeriod(1)` / `timeEndPeriod(1)`)
+                // so 60 FPS capture pacing hits rock-solid 60 FPS instead of ~32 FPS!
+                let _timer_guard = HighResTimerGuard::acquire(1);
+                let high_res_waiter = HighResWaitableTimer::create();
+
                 // Start `RecordingSession` strictly on the worker thread (keeps Media Foundation COM affine!)
                 let started = if let Some(ref mp4) = quick_path_for_worker {
                     if let Some(p) = mp4.parent() {
@@ -509,6 +923,12 @@ impl HudState {
                     }
                 };
 
+                let ink_canvas = Arc::new(Mutex::new(WorkerInkCanvas::new(
+                    region.width,
+                    region.height,
+                )));
+                let mut ink_callback_installed = false;
+
                 let mut cap = CaptureSession::new(cap_mode, hdr);
                 let period = Duration::from_nanos(1_000_000_000 / fps_num as u64);
                 let mut next_deadline = Instant::now();
@@ -525,9 +945,30 @@ impl HudState {
                         next_deadline = Instant::now();
                     }
 
-                    if ann_dirty_c.swap(false, Ordering::AcqRel) {
-                        let ov = ann_c.lock().clone();
-                        session.set_live_annotation_overlay(ov);
+                    if ink_pending_c.swap(false, Ordering::AcqRel) {
+                        let ops: Vec<InkOp> = {
+                            let mut q = ink_ops_c.lock();
+                            std::mem::take(&mut *q)
+                        };
+                        let has_ink = {
+                            let mut canvas = ink_canvas.lock();
+                            for op in ops {
+                                canvas.apply_op(op);
+                            }
+                            canvas.has_ink
+                        };
+                        if has_ink && !ink_callback_installed {
+                            let canvas_ref = Arc::clone(&ink_canvas);
+                            session.set_live_annotation_callback(Some(Box::new(
+                                move |rgba: &mut [u8], w: u32, h: u32, _ts_ms: u64| {
+                                    canvas_ref.lock().blend_onto_rgba(rgba, w, h);
+                                },
+                            )));
+                            ink_callback_installed = true;
+                        } else if !has_ink && ink_callback_installed {
+                            session.set_live_annotation_callback(None);
+                            ink_callback_installed = false;
+                        }
                     }
 
                     if !want_pause {
@@ -543,7 +984,12 @@ impl HudState {
                     let now = Instant::now();
                     if next_deadline > now {
                         let sleep_dur = (next_deadline - now).min(Duration::from_millis(50));
-                        thread::sleep(sleep_dur);
+                        let used_waitable = high_res_waiter
+                            .as_ref()
+                            .is_some_and(|t| t.sleep_duration(sleep_dur));
+                        if !used_waitable {
+                            thread::sleep(sleep_dur);
+                        }
                     } else if now.saturating_duration_since(next_deadline) > period * 3 {
                         next_deadline = now;
                     }
@@ -599,8 +1045,8 @@ impl HudState {
             paused_flag,
             elapsed_ms,
             frame_count,
-            live_annotation,
-            annotation_dirty,
+            pending_ink_ops,
+            ink_ops_pending,
             join: Some(join),
             quick_mp4_path: quick_path,
             mode: self.selected_mode,
@@ -647,20 +1093,65 @@ impl HudState {
         self.finished = true;
     }
 
-    fn push_ink_to_worker(&self) {
+    fn enqueue_ink_op(&self, op: InkOp) {
         if let Some(ref w) = self.worker {
-            *w.live_annotation.lock() = self.ink_frame.clone();
-            w.annotation_dirty.store(true, Ordering::Release);
+            w.pending_ink_ops.lock().push(op);
+            w.ink_ops_pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn paint_incremental_ink(&mut self, p0: (i32, i32), p1: (i32, i32)) {
+        self.enqueue_ink_op(InkOp::Segment {
+            p0,
+            p1,
+            radius: LIVE_INK_RADIUS,
+            color: LIVE_INK_COLOR,
+        });
+        self.ensure_border_dib();
+        let b = self.region.inflate(BORDER_PAD);
+        if let Some(ref mut dib) = self.border_dib {
+            let w = dib.w;
+            let h = dib.h;
+            if let Some(dirty_rc) = paint_ink_segment_premul_bgra(
+                dib.pixels_mut(),
+                w,
+                h,
+                BORDER_PAD,
+                p0,
+                p1,
+                LIVE_INK_RADIUS,
+                LIVE_INK_COLOR,
+            ) {
+                unsafe {
+                    present_cached_border_dib(self.border_hwnd, dib, b.x, b.y, Some(&dirty_rc));
+                }
+            }
         }
     }
 
     fn clear_ink(&mut self) {
-        self.ink_frame = None;
-        self.push_ink_to_worker();
-        self.update_status_and_border();
+        self.enqueue_ink_op(InkOp::Clear);
+        self.last_rendered_border_key = None;
+        self.repaint_border_dib(true);
     }
 
-    fn update_status_and_border(&self) {
+    fn ensure_border_dib(&mut self) -> bool {
+        let b = self.region.inflate(BORDER_PAD);
+        let w = b.width as i32;
+        let h = b.height as i32;
+        let needs_create = self
+            .border_dib
+            .as_ref()
+            .is_none_or(|d| d.w != w || d.h != h);
+        if needs_create {
+            self.border_dib = unsafe { CachedRecBorderDib::create(w, h) };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn update_status_only(&mut self) {
         let status = match self.phase {
             RecPhase::Ready => format!(
                 "就绪  {}×{}  |  点击“开始录制”或拖动边框微调区域",
@@ -710,19 +1201,62 @@ impl HudState {
                 )
             }
         };
+        if status != self.last_status_text {
+            self.last_status_text = status;
+            unsafe {
+                set_ctrl_text(self.lbl_status, &self.last_status_text);
+            }
+        }
+    }
+
+    fn repaint_border_dib(&mut self, clear_interior_ink: bool) {
         let live_annotate_active =
             self.live_annotate && matches!(self.phase, RecPhase::Recording | RecPhase::Paused);
-        unsafe {
-            set_ctrl_text(self.lbl_status, &status);
-            render_rec_border(
-                self.border_hwnd,
-                self.region,
-                self.phase,
-                self.dash_phase,
-                live_annotate_active,
-                self.ink_frame.as_ref(),
-            );
+        let key = (
+            self.region.width,
+            self.region.height,
+            self.phase,
+            live_annotate_active,
+        );
+        let created = self.ensure_border_dib();
+        if !created && !clear_interior_ink && self.last_rendered_border_key == Some(key) {
+            return;
         }
+        let b = self.region.inflate(BORDER_PAD);
+        if let Some(ref mut dib) = self.border_dib {
+            let w = dib.w;
+            let h = dib.h;
+            let px = dib.pixels_mut();
+            if created || clear_interior_ink {
+                px.fill(0);
+            }
+            // Update interior hit-test alpha ONLY on untouched background pixels (alpha <= 1),
+            // preserving any existing drawn live ink strokes!
+            let bg_alpha = u8::from(live_annotate_active);
+            for y in BORDER_PAD..(h - BORDER_PAD) {
+                let row = (y as usize) * (w as usize) * 4;
+                for x in BORDER_PAD..(w - BORDER_PAD) {
+                    let i = row + (x as usize) * 4;
+                    if px[i + 3] <= 1 {
+                        px[i] = 0;
+                        px[i + 1] = 0;
+                        px[i + 2] = 0;
+                        px[i + 3] = bg_alpha;
+                    }
+                }
+            }
+            // Paint crisp static high-contrast recording border (ZERO 120ms ants-timer rebuilds!)
+            paint_static_border_ring(px, w, h, self.phase);
+            unsafe {
+                present_cached_border_dib(self.border_hwnd, dib, b.x, b.y, None);
+            }
+            self.last_rendered_border_key = Some(key);
+        }
+    }
+
+    fn update_status_and_border(&mut self) {
+        self.update_status_only();
+        self.repaint_border_dib(false);
     }
 }
 
@@ -762,7 +1296,9 @@ pub fn run_interactive_recording_hud(
         live_annotate: false,
         countdown_until: None,
         worker: None,
-        ink_frame: None,
+        border_dib: None,
+        last_rendered_border_key: None,
+        last_status_text: String::new(),
         drawing_ink: false,
         last_ink_pt: None,
         dragging_border: false,
@@ -782,7 +1318,6 @@ pub fn run_interactive_recording_hud(
         btn_start_pause: HWND::default(),
         btn_stop: HWND::default(),
         lbl_status: HWND::default(),
-        dash_phase: 0,
         finished: false,
         outcome: None,
     };
@@ -1017,10 +1552,11 @@ pub fn run_interactive_recording_hud(
         }
     }
 
-    // Guarantee worker stopped even on unexpected loop exit
+    // Guarantee worker stopped & cached DIB freed even on unexpected loop exit
     if state.worker.is_some() {
         state.discard_and_close();
     }
+    state.border_dib = None;
 
     unsafe {
         let _ = KillTimer(Some(hud_hwnd), TIMER_HUD_TICK_ID);
@@ -1106,14 +1642,9 @@ unsafe extern "system" fn rec_border_wnd_proc(
             if st.live_annotate && matches!(st.phase, RecPhase::Recording | RecPhase::Paused) {
                 let lx = (cur.x - st.region.x).clamp(0, st.region.width as i32 - 1);
                 let ly = (cur.y - st.region.y).clamp(0, st.region.height as i32 - 1);
-                let frame = st.ink_frame.get_or_insert_with(|| {
-                    RgbaFrame::new_solid(st.region.width, st.region.height, RgbaColor::TRANSPARENT)
-                });
-                draw_ink_segment(frame, (lx, ly), (lx, ly), 3, RgbaColor::rgba(239, 68, 68, 235));
                 st.drawing_ink = true;
                 st.last_ink_pt = Some((lx, ly));
-                st.push_ink_to_worker();
-                st.update_status_and_border();
+                st.paint_incremental_ink((lx, ly), (lx, ly));
             } else if st.phase == RecPhase::Ready {
                 st.dragging_border = true;
                 st.drag_start_cursor = cur;
@@ -1130,13 +1661,9 @@ unsafe extern "system" fn rec_border_wnd_proc(
                 let lx = (cur.x - st.region.x).clamp(0, st.region.width as i32 - 1);
                 let ly = (cur.y - st.region.y).clamp(0, st.region.height as i32 - 1);
                 let prev = st.last_ink_pt.unwrap_or((lx, ly));
-                let frame = st.ink_frame.get_or_insert_with(|| {
-                    RgbaFrame::new_solid(st.region.width, st.region.height, RgbaColor::TRANSPARENT)
-                });
-                draw_ink_segment(frame, prev, (lx, ly), 3, RgbaColor::rgba(239, 68, 68, 235));
                 st.last_ink_pt = Some((lx, ly));
-                st.push_ink_to_worker();
-                st.update_status_and_border();
+                // Zero-clone incremental DIB paint + dirty-rect UpdateLayeredWindowIndirect!
+                st.paint_incremental_ink(prev, (lx, ly));
             } else if st.dragging_border && st.phase == RecPhase::Ready {
                 let dx = cur.x - st.drag_start_cursor.x;
                 let dy = cur.y - st.drag_start_cursor.y;
@@ -1148,26 +1675,27 @@ unsafe extern "system" fn rec_border_wnd_proc(
                 );
                 let (b, h) = compute_recording_hud_rects(st.region, st.work_area);
                 unsafe {
+                    // Pure SetWindowPos move with SWP_NOZORDER — ZERO 33 MiB DIB rebuilds!
                     let _ = SetWindowPos(
                         st.border_hwnd,
-                        Some(HWND_TOPMOST),
+                        None,
                         b.x,
                         b.y,
                         0,
                         0,
-                        SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                     let _ = SetWindowPos(
                         st.hud_hwnd,
-                        Some(HWND_TOPMOST),
+                        None,
                         h.x,
                         h.y,
                         0,
                         0,
-                        SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
-                st.update_status_and_border();
+                st.update_status_only();
             }
             LRESULT(0)
         }
@@ -1200,7 +1728,6 @@ unsafe extern "system" fn rec_hud_wnd_proc(
 
     match msg {
         WM_TIMER if wparam.0 == TIMER_HUD_TICK_ID => {
-            st.dash_phase = (st.dash_phase + 2) % 16;
             if st.phase == RecPhase::Countdown {
                 if let Some(deadline) = st.countdown_until {
                     if Instant::now() >= deadline {
@@ -1210,7 +1737,8 @@ unsafe extern "system" fn rec_hud_wnd_proc(
                     }
                 }
             }
-            st.update_status_and_border();
+            // Status label update ONLY — 0 DIB rebuilds, 0 UpdateLayeredWindow calls!
+            st.update_status_only();
             LRESULT(0)
         }
         WM_REC_EXTERNAL_STOP => {
@@ -1271,138 +1799,104 @@ unsafe extern "system" fn rec_hud_wnd_proc(
     }
 }
 
-unsafe fn render_rec_border(
-    hwnd: HWND,
-    region: PhysicalRect,
-    phase: RecPhase,
-    dash_phase: i32,
-    live_annotate_active: bool,
-    ink_frame: Option<&RgbaFrame>,
-) {
-    let b = region.inflate(BORDER_PAD);
-    let w = b.width as i32;
-    let h = b.height as i32;
-    if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
-        return;
-    }
-
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: -h,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        ..Default::default()
-    };
-    let mut bits = std::ptr::null_mut();
-    let Ok(hbmp) = (unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) })
-    else {
-        return;
-    };
-    if bits.is_null() {
-        unsafe {
-            let _ = DeleteObject(hbmp.into());
-        }
-        return;
-    }
-
-    let px = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize) };
-    px.fill(0);
-    if live_annotate_active {
-        // Fill interior pixels with alpha=1 (invisible & excluded via WDA_EXCLUDEFROMCAPTURE)
-        // so Windows DWM delivers drag strokes to `rec_border_wnd_proc` instead of passing through!
-        for y in BORDER_PAD..(h - BORDER_PAD) {
-            for x in BORDER_PAD..(w - BORDER_PAD) {
-                let i = ((y * w + x) * 4) as usize;
-                px[i + 3] = 1;
-            }
-        }
-    }
-
-    // BGRA dashed border color
+/// Paint ONLY the thin `BORDER_PAD` perimeter ring in `O(W + H)` with a crisp static high-contrast
+/// border (1px bright white outer hairline + 4px vivid phase accent).
+fn paint_static_border_ring(px: &mut [u8], w: i32, h: i32, phase: RecPhase) {
     let (cb, cg, cr) = match phase {
         RecPhase::Recording => (68u8, 68u8, 239u8), // crisp recording red #EF4444
         RecPhase::Paused | RecPhase::Countdown => (11u8, 158u8, 245u8), // amber #F59E0B
         RecPhase::Ready => (247u8, 133u8, 4u8),     // brand blue #0485F7
     };
+    let stride = (w as usize) * 4;
+    let put_px = |px: &mut [u8], x: i32, y: i32| {
+        let i = (y as usize) * stride + (x as usize) * 4;
+        if i + 4 > px.len() {
+            return;
+        }
+        let is_outer_edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+        if is_outer_edge {
+            px[i] = 235;
+            px[i + 1] = 235;
+            px[i + 2] = 235;
+            px[i + 3] = 235;
+        } else {
+            px[i] = cb;
+            px[i + 1] = cg;
+            px[i + 2] = cr;
+            px[i + 3] = 255;
+        }
+    };
 
-    for y in 0..h {
+    // Top & bottom strips
+    for y in 0..BORDER_PAD.min(h) {
         for x in 0..w {
-            let on_ring = x < BORDER_PAD
-                || x >= w - BORDER_PAD
-                || y < BORDER_PAD
-                || y >= h - BORDER_PAD;
-            if !on_ring {
-                continue;
-            }
-            let i = ((y * w + x) * 4) as usize;
-            let dash = ((x + y + dash_phase) / 8) % 2 == 0;
-            if dash {
-                px[i] = cb;
-                px[i + 1] = cg;
-                px[i + 2] = cr;
-                px[i + 3] = 255;
-            } else {
-                px[i] = 255;
-                px[i + 1] = 255;
-                px[i + 2] = 255;
-                px[i + 3] = 210;
-            }
+            put_px(px, x, y);
         }
     }
-
-    // Composite live annotation ink strokes visibly over the interior when present
-    if let Some(ink) = ink_frame {
-        let iw = ink.width.min(region.width) as usize;
-        let ih = ink.height.min(region.height) as usize;
-        for y in 0..ih {
-            let srow = y * ink.stride as usize;
-            let dy = y + BORDER_PAD as usize;
-            for x in 0..iw {
-                let s = srow + x * 4;
-                let a = ink.data[s + 3];
-                if a == 0 {
-                    continue;
-                }
-                let dx = x + BORDER_PAD as usize;
-                let d = (dy * w as usize + dx) * 4;
-                let pm = |c: u8| ((c as u16 * a as u16) / 255) as u8;
-                px[d] = pm(ink.data[s + 2]);
-                px[d + 1] = pm(ink.data[s + 1]);
-                px[d + 2] = pm(ink.data[s]);
-                px[d + 3] = a;
-            }
+    for y in (h - BORDER_PAD).max(0)..h {
+        for x in 0..w {
+            put_px(px, x, y);
         }
     }
+    // Left & right middle strips
+    for y in BORDER_PAD..(h - BORDER_PAD).max(BORDER_PAD) {
+        for x in 0..BORDER_PAD.min(w) {
+            put_px(px, x, y);
+        }
+        for x in (w - BORDER_PAD).max(0)..w {
+            put_px(px, x, y);
+        }
+    }
+}
 
-    unsafe {
-        let hdc_mem = CreateCompatibleDC(None);
-        let old = SelectObject(hdc_mem, hbmp.into());
-        let pt_dst = POINT { x: b.x, y: b.y };
-        let pt_src = POINT { x: 0, y: 0 };
-        let sz = SIZE { cx: w, cy: h };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
+unsafe fn present_cached_border_dib(
+    hwnd: HWND,
+    dib: &CachedRecBorderDib,
+    dst_x: i32,
+    dst_y: i32,
+    dirty_rc: Option<&RECT>,
+) {
+    let pt_dst = POINT { x: dst_x, y: dst_y };
+    let pt_src = POINT { x: 0, y: 0 };
+    let sz = SIZE {
+        cx: dib.w,
+        cy: dib.h,
+    };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    if let Some(rc) = dirty_rc {
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            hdcDst: HDC::default(),
+            pptDst: &pt_dst,
+            psize: &sz,
+            hdcSrc: dib.hdc,
+            pptSrc: &pt_src,
+            crKey: COLORREF(0),
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: rc,
         };
+        if unsafe { UpdateLayeredWindowIndirect(hwnd, &info) }.as_bool() {
+            return;
+        }
+    }
+    unsafe {
         let _ = UpdateLayeredWindow(
             hwnd,
             None,
             Some(&pt_dst),
             Some(&sz),
-            Some(hdc_mem),
+            Some(dib.hdc),
             Some(&pt_src),
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
         );
-        SelectObject(hdc_mem, old);
-        let _ = DeleteDC(hdc_mem);
-        let _ = DeleteObject(hbmp.into());
     }
 }
 
@@ -1485,5 +1979,63 @@ mod tests {
         draw_ink_segment(&mut ink, (4, 4), (20, 20), 2, RgbaColor::rgba(255, 0, 0, 255));
         assert_eq!(ink.pixel_at(12, 12), Some(RgbaColor::rgba(255, 0, 0, 255)));
         assert_eq!(ink.pixel_at(38, 2), Some(RgbaColor::TRANSPARENT));
+    }
+
+    #[test]
+    fn incremental_ink_dib_and_worker_canvas_zero_clone_and_tight_dirty_rect() {
+        let dib_w = 100 + BORDER_PAD * 2;
+        let dib_h = 80 + BORDER_PAD * 2;
+        let mut dib = vec![0u8; (dib_w as usize) * (dib_h as usize) * 4];
+        let dirty = paint_ink_segment_premul_bgra(
+            &mut dib,
+            dib_w,
+            dib_h,
+            BORDER_PAD,
+            (10, 10),
+            (30, 20),
+            3,
+            RgbaColor::rgba(239, 68, 68, 255),
+        )
+        .expect("dirty rect returned");
+        assert_eq!(dirty.left, BORDER_PAD + 7);
+        assert_eq!(dirty.top, BORDER_PAD + 7);
+        assert_eq!(dirty.right, BORDER_PAD + 34);
+        assert_eq!(dirty.bottom, BORDER_PAD + 24);
+
+        // Pixel on stroke is painted (BGRA premul), pixel outside dirty rect untouched
+        let mid_idx = (((BORDER_PAD + 15) * dib_w + (BORDER_PAD + 20)) * 4) as usize;
+        assert_eq!(dib[mid_idx + 2], 239);
+        assert_eq!(dib[mid_idx + 3], 255);
+        let far_idx = (((BORDER_PAD + 70) * dib_w + (BORDER_PAD + 85)) * 4) as usize;
+        assert_eq!(dib[far_idx + 3], 0);
+
+        // Worker in-place canvas tracks dirty bbox & blends accurately
+        let mut canvas = WorkerInkCanvas::new(100, 80);
+        assert!(!canvas.has_ink);
+        canvas.apply_op(InkOp::Segment {
+            p0: (10, 10),
+            p1: (30, 20),
+            radius: 2,
+            color: RgbaColor::rgba(255, 0, 0, 255),
+        });
+        assert!(canvas.has_ink);
+        assert!(canvas.dirty_bbox.is_some());
+
+        let mut frame = vec![20u8; 100 * 80 * 4];
+        canvas.blend_onto_rgba(&mut frame, 100, 80);
+        let f_mid = (15 * 100 + 20) * 4;
+        assert_eq!(&frame[f_mid..f_mid + 4], &[255, 0, 0, 255]);
+        assert_eq!(&frame[0..4], &[20, 20, 20, 20]);
+
+        canvas.apply_op(InkOp::Clear);
+        assert!(!canvas.has_ink);
+        assert!(canvas.dirty_bbox.is_none());
+    }
+
+    #[test]
+    fn high_res_timer_guard_acquires_and_releases_cleanly() {
+        let guard = HighResTimerGuard::acquire(1);
+        assert!(guard.is_active());
+        drop(guard);
     }
 }

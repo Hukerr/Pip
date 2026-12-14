@@ -5,7 +5,7 @@
 //! pump is required on the calling thread, and releases all COM/WinRT/D3D11 resources
 //! immediately before returning (zero idle footprint).
 
-use crate::gdi::{force_opaque_alpha, get_window_dwm_bounds, get_window_raw_rect};
+use crate::gdi::{copy_bgra_opaque_into, get_window_dwm_bounds, get_window_raw_rect};
 use crate::monitor::{find_hmonitor_for_monitor, DpiAwarenessGuard};
 use crate::CaptureError;
 use core_types::{BgraFrame, MonitorInfo, PhysicalPoint, PhysicalRect};
@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
 use windows::core::{IInspectable, Interface, Ref};
 
 const WGC_WINDOW_FRAME_TIMEOUT: Duration = Duration::from_millis(450);
-const WGC_MONITOR_FALLBACK_TIMEOUT: Duration = Duration::from_millis(120);
+const WGC_MONITOR_FALLBACK_TIMEOUT: Duration = Duration::from_millis(45);
 
 /// Pin the process-global WinRT Multithreaded Apartment (MTA) lazily on first WGC usage so
 /// transient worker threads calling `CoUninitialize()` NEVER drop the process MTA refcount
@@ -82,6 +82,21 @@ pub fn is_wgc_supported() -> bool {
     GraphicsCaptureSession::IsSupported().unwrap_or(false)
 }
 
+pub(crate) fn create_winrt_device_from_d3d11(
+    device: &ID3D11Device,
+) -> Result<IDirect3DDevice, CaptureError> {
+    let _com = ComGuard::init_mta();
+    let dxgi_device: IDXGIDevice = device
+        .cast()
+        .map_err(|e| CaptureError::Wgc(format!("QI IDXGIDevice failed: {e}")))?;
+
+    let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
+        .map_err(|e| CaptureError::Wgc(format!("CreateDirect3D11DeviceFromDXGIDevice: {e}")))?;
+    inspectable
+        .cast()
+        .map_err(|e| CaptureError::Wgc(format!("cast IDirect3DDevice failed: {e}")))
+}
+
 fn create_d3d11_and_winrt_device()
 -> Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevice), CaptureError> {
     let feature_levels = [D3D_FEATURE_LEVEL_11_0];
@@ -105,15 +120,7 @@ fn create_d3d11_and_winrt_device()
 
     let device = device.ok_or_else(|| CaptureError::Wgc("null ID3D11Device".into()))?;
     let context = context.ok_or_else(|| CaptureError::Wgc("null ID3D11DeviceContext".into()))?;
-    let dxgi_device: IDXGIDevice = device
-        .cast()
-        .map_err(|e| CaptureError::Wgc(format!("QI IDXGIDevice failed: {e}")))?;
-
-    let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
-        .map_err(|e| CaptureError::Wgc(format!("CreateDirect3D11DeviceFromDXGIDevice: {e}")))?;
-    let winrt_device: IDirect3DDevice = inspectable
-        .cast()
-        .map_err(|e| CaptureError::Wgc(format!("cast IDirect3DDevice failed: {e}")))?;
+    let winrt_device = create_winrt_device_from_d3d11(&device)?;
 
     Ok((device, context, winrt_device))
 }
@@ -157,30 +164,45 @@ fn readback_d3d11_texture_bgra(
     let w = desc.Width;
     let h = desc.Height;
     let row_bytes = (w as usize) * 4;
+    let total_bytes = row_bytes * (h as usize);
     let src_pitch = mapped.RowPitch as usize;
-    let mut out = vec![0u8; row_bytes * (h as usize)];
-
-    if !mapped.pData.is_null() && src_pitch >= row_bytes {
+    let mut out = if !mapped.pData.is_null() && src_pitch >= row_bytes {
+        let mut buf: Vec<u8> = Vec::with_capacity(total_bytes);
+        let spare = &mut buf.spare_capacity_mut()[..total_bytes];
         let src_base = mapped.pData as *const u8;
         for row in 0..h as usize {
             let src_slice = unsafe {
                 std::slice::from_raw_parts(src_base.add(row * src_pitch), row_bytes)
             };
-            let dst_slice = &mut out[row * row_bytes..(row + 1) * row_bytes];
-            dst_slice.copy_from_slice(src_slice);
+            copy_bgra_opaque_into(
+                src_slice,
+                &mut spare[row * row_bytes..(row + 1) * row_bytes],
+            );
         }
-    }
+        // SAFETY: Every row in `0..h` has been initialized by `copy_bgra_opaque_into`.
+        unsafe {
+            buf.set_len(total_bytes);
+        }
+        buf
+    } else {
+        vec![0u8; total_bytes]
+    };
 
     unsafe {
         context.Unmap(&staging, 0);
     }
 
-    force_opaque_alpha(&mut out);
+    if mapped.pData.is_null() || src_pitch < row_bytes {
+        crate::gdi::force_opaque_alpha(&mut out);
+    }
     Ok((w, h, out))
 }
 
-fn capture_item_single_frame(
+fn capture_item_single_frame_with_device(
     item: &GraphicsCaptureItem,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    winrt_device: &IDirect3DDevice,
     include_cursor: bool,
     timeout: Duration,
 ) -> Result<(u32, u32, Vec<u8>), CaptureError> {
@@ -194,10 +216,8 @@ fn capture_item_single_frame(
         )));
     }
 
-    let (device, context, winrt_device) = create_d3d11_and_winrt_device()?;
-
     let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &winrt_device,
+        winrt_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
         1,
         size,
@@ -247,7 +267,7 @@ fn capture_item_single_frame(
                 .map_err(|e| CaptureError::Wgc(format!("QI IDirect3DDxgiInterfaceAccess: {e}")))?;
             let tex: ID3D11Texture2D = unsafe { access.GetInterface() }
                 .map_err(|e| CaptureError::Wgc(format!("GetInterface<ID3D11Texture2D>: {e}")))?;
-            let res = readback_d3d11_texture_bgra(&device, &context, &tex);
+            let res = readback_d3d11_texture_bgra(device, context, &tex);
             let _ = frame.Close();
             res
         }
@@ -261,11 +281,28 @@ fn capture_item_single_frame(
     let _ = frame_pool.Close();
     drop(session);
     drop(frame_pool);
+
+    capture_res
+}
+
+fn capture_item_single_frame(
+    item: &GraphicsCaptureItem,
+    include_cursor: bool,
+    timeout: Duration,
+) -> Result<(u32, u32, Vec<u8>), CaptureError> {
+    let (device, context, winrt_device) = create_d3d11_and_winrt_device()?;
+    let res = capture_item_single_frame_with_device(
+        item,
+        &device,
+        &context,
+        &winrt_device,
+        include_cursor,
+        timeout,
+    );
     drop(winrt_device);
     drop(context);
     drop(device);
-
-    capture_res
+    res
 }
 
 /// Capture a specific window via Windows.Graphics.Capture (`IGraphicsCaptureItemInterop::CreateForWindow`).
@@ -338,6 +375,49 @@ pub fn capture_window_wgc(hwnd_raw: u64, include_cursor: bool) -> Result<BgraFra
         frame.origin = PhysicalPoint::default();
     }
 
+    Ok(frame)
+}
+
+/// Capture an entire monitor via WGC reusing a warm adapter `ID3D11Device` + `IDirect3DDevice`
+/// (avoids spawning a brand-new cold `ID3D11Device` per static monitor!).
+pub(crate) fn capture_monitor_wgc_with_device(
+    monitor: &MonitorInfo,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    winrt_device: &IDirect3DDevice,
+    include_cursor: bool,
+) -> Result<BgraFrame, CaptureError> {
+    let _dpi = DpiAwarenessGuard::per_monitor_v2();
+    let _com = ComGuard::init_mta();
+
+    if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+        return Err(CaptureError::Wgc(
+            "Windows.Graphics.Capture is not supported".into(),
+        ));
+    }
+
+    let hmonitor = find_hmonitor_for_monitor(monitor).ok_or_else(|| {
+        CaptureError::MonitorNotFound(format!("HMONITOR not found for {}", monitor.device_name))
+    })?;
+
+    let interop: IGraphicsCaptureItemInterop =
+        windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| CaptureError::Wgc(format!("IGraphicsCaptureItemInterop factory: {e}")))?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmonitor) }
+        .map_err(|e| CaptureError::Wgc(format!("CreateForMonitor failed: {e}")))?;
+
+    let (w, h, bytes) = capture_item_single_frame_with_device(
+        &item,
+        device,
+        context,
+        winrt_device,
+        include_cursor,
+        WGC_MONITOR_FALLBACK_TIMEOUT,
+    )?;
+    let mut frame = BgraFrame::from_vec(w, h, w * 4, bytes)
+        .ok_or_else(|| CaptureError::Wgc("failed to construct WGC monitor frame".into()))?;
+    frame.origin = monitor.bounds.origin();
+    frame.dpi_scale = monitor.scale_factor();
     Ok(frame)
 }
 

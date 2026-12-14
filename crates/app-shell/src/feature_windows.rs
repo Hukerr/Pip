@@ -45,7 +45,8 @@ use core_types::stitch::{
 };
 use core_types::template::{TemplateContext, expand_filename_template};
 use core_types::{
-    AnnotationScene, AppConfig, PhysicalPoint, PhysicalRect, PointF, RectF, RgbaColor, RgbaFrame,
+    AnnotationScene, AppConfig, BgraFrame, PhysicalPoint, PhysicalRect, PointF, RectF, RgbaColor,
+    RgbaFrame,
 };
 use ocr_barcode::{
     WinRtTtsBackend, convert_latex_formula_with_options, detect_language,
@@ -71,8 +72,9 @@ use windows::Win32::Graphics::Gdi::{
     CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
     DT_CALCRECT, DT_LEFT, DT_TOP, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FW_BOLD, FW_NORMAL, FillRect, GetDC, GetDIBits, GetStockObject, HALFTONE, HBRUSH,
-    HDC, HFONT, HGDIOBJ, HOLLOW_BRUSH, InvalidateRect, LineTo, MoveToEx, OUT_DEFAULT_PRECIS,
+    ExcludeClipRect, FF_DONTCARE, FW_BOLD, FW_NORMAL, FillRect, GetDC, GetDIBits, GetStockObject,
+    HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HOLLOW_BRUSH, InvalidateRect, LineTo, MoveToEx,
+    OUT_DEFAULT_PRECIS,
     PAINTSTRUCT, PS_SOLID, Rectangle, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
     SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
 };
@@ -109,12 +111,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
     GetWindowTextW,
     GWLP_USERDATA, HMENU, IDC_ARROW, IsWindow, KillTimer, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DROPFILES,
-    WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY,
+    LB_RESETCONTENT, LB_SETCURSEL, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY,
     WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_HSCROLL, WS_MINIMIZEBOX, WS_POPUP,
     WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -2179,7 +2182,7 @@ pub fn open_document_window(
                                 let _ = ShowWindow(h.md_edit, SW_HIDE);
                                 let _ = ShowWindow(h.prev_page_btn, SW_SHOW);
                                 let _ = ShowWindow(h.next_page_btn, SW_SHOW);
-                                let _ = InvalidateRect(Some(hwnd), None, true);
+                                let _ = InvalidateRect(Some(hwnd), None, false);
                             }
                             set_text(
                                 h.status_lbl,
@@ -2196,7 +2199,7 @@ pub fn open_document_window(
                                 let _ = ShowWindow(h.md_edit, SW_SHOW);
                                 let _ = ShowWindow(h.prev_page_btn, SW_HIDE);
                                 let _ = ShowWindow(h.next_page_btn, SW_HIDE);
-                                let _ = InvalidateRect(Some(hwnd), None, true);
+                                let _ = InvalidateRect(Some(hwnd), None, false);
                             }
                             set_text(h.status_lbl, "当前视图：Markdown 源码编辑");
                         }
@@ -3519,7 +3522,7 @@ pub fn run_delay_countdown_banner(delay_secs: f32, show_banner: bool) -> bool {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut st as *mut CountdownState) as isize);
         if show_banner {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(Some(hwnd), None, true);
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
         let _ = SetTimer(Some(hwnd), 9801, 45, None);
 
@@ -3561,6 +3564,8 @@ pub struct StitchWindowState {
     pub selected_idx: Option<usize>,
     /// Active snap guide lines in canvas coordinates: `(is_vertical, coord_px)`.
     pub snap_guides: Vec<(bool, f32)>,
+    /// Monotonically incremented each time `preview` is rebuilt by `render_stitch_canvas`.
+    pub preview_rev: u64,
     next_id: u64,
 }
 
@@ -3574,6 +3579,7 @@ impl StitchWindowState {
             preview: None,
             selected_idx,
             snap_guides: Vec::new(),
+            preview_rev: 0,
             next_id,
         };
         let _ = s.rebuild_preview();
@@ -3694,6 +3700,30 @@ impl StitchWindowState {
 
     /// Moves item `idx` in Free mode with automatic edge/center snapping against other items (`P0-23`).
     pub fn move_free_item_with_snap(&mut self, idx: usize, raw_pos: PointF, snap_px: f32) {
+        self.move_free_item_with_snap_core(idx, raw_pos, snap_px, None, true);
+    }
+
+    /// 144 Hz fast-path Free-mode drag: updates `items[idx].position` and `snap_guides` relative to
+    /// `fixed_origin` WITHOUT running a full CPU `render_stitch_canvas` re-stitch on every mouse move!
+    /// Call `rebuild_preview()` once on `WM_LBUTTONUP` to commit the final stitched canvas.
+    pub fn move_free_item_with_snap_fast(
+        &mut self,
+        idx: usize,
+        raw_pos: PointF,
+        snap_px: f32,
+        fixed_origin: (f32, f32),
+    ) {
+        self.move_free_item_with_snap_core(idx, raw_pos, snap_px, Some(fixed_origin), false);
+    }
+
+    fn move_free_item_with_snap_core(
+        &mut self,
+        idx: usize,
+        raw_pos: PointF,
+        snap_px: f32,
+        fixed_origin: Option<(f32, f32)>,
+        rebuild: bool,
+    ) {
         if idx >= self.items.len() || self.config.layout != StitchLayoutMode::Free {
             return;
         }
@@ -3753,12 +3783,115 @@ impl StitchWindowState {
             guides.push((false, gy));
         }
         self.items[idx].0.position = PointF::new(nx, ny);
-        let (ox, oy) = self.free_canvas_origin();
+        let (ox, oy) = fixed_origin.unwrap_or_else(|| self.free_canvas_origin());
         self.snap_guides = guides
             .into_iter()
             .map(|(is_v, coord)| (is_v, if is_v { coord - ox } else { coord - oy }))
             .collect();
-        let _ = self.rebuild_preview();
+        if rebuild {
+            let _ = self.rebuild_preview();
+        }
+    }
+
+    /// Builds a single cached BGRA backdrop containing the stitch canvas background and all items
+    /// EXCEPT `excluded_idx`, aligned to `(canvas_w, canvas_h, origin)`. Called ONCE on `WM_LBUTTONDOWN`
+    /// so active Free-mode dragging translates the dragged item at 144 Hz without CPU re-stitching!
+    fn render_free_backdrop_without(
+        &self,
+        excluded_idx: usize,
+        canvas_w: u32,
+        canvas_h: u32,
+        origin: (f32, f32),
+    ) -> BgraFrame {
+        let cw = canvas_w.max(1);
+        let ch = canvas_h.max(1);
+        let mut data = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        let solid_bg = match self.config.background {
+            StitchBackground::White => Some([255u8, 255, 255, 255]),
+            StitchBackground::Black => Some([0u8, 0, 0, 255]),
+            StitchBackground::Custom(c) => Some([c.b, c.g, c.r, 255]),
+            StitchBackground::AutoEdgeSample => Some([245u8, 245, 245, 255]),
+            StitchBackground::Transparent => None,
+        };
+        if let Some(bgra) = solid_bg {
+            for px in data.chunks_exact_mut(4) {
+                px.copy_from_slice(&bgra);
+            }
+        } else {
+            for y in 0..ch {
+                for x in 0..cw {
+                    let light = ((x / 10) + (y / 10)) % 2 == 0;
+                    let v = if light { 232u8 } else { 204u8 };
+                    let off = ((y * cw + x) * 4) as usize;
+                    data[off] = v;
+                    data[off + 1] = v;
+                    data[off + 2] = v;
+                    data[off + 3] = 255;
+                }
+            }
+        }
+
+        let mut order: Vec<usize> = (0..self.items.len())
+            .filter(|&i| i != excluded_idx)
+            .collect();
+        order.sort_by_key(|&i| self.items[i].0.z_order);
+
+        let (ox, oy) = origin;
+        for idx in order {
+            let (meta, fr) = &self.items[idx];
+            if fr.width == 0 || fr.height == 0 {
+                continue;
+            }
+            let dst_x = (meta.position.x - ox).round() as i32;
+            let dst_y = (meta.position.y - oy).round() as i32;
+            let dst_w = (meta.width as f32 * meta.scale).round().max(1.0) as i32;
+            let dst_h = (meta.height as f32 * meta.scale).round().max(1.0) as i32;
+            let x0 = dst_x.max(0);
+            let y0 = dst_y.max(0);
+            let x1 = (dst_x + dst_w).min(cw as i32);
+            let y1 = (dst_y + dst_h).min(ch as i32);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let inv_sx = fr.width as f32 / dst_w as f32;
+            let inv_sy = fr.height as f32 / dst_h as f32;
+            for py in y0..y1 {
+                let sy = (((py - dst_y) as f32 + 0.5) * inv_sy) as u32;
+                let sy = sy.min(fr.height - 1);
+                let src_row = (sy * fr.stride) as usize;
+                let dst_row = (py as u32 * cw * 4) as usize;
+                for px in x0..x1 {
+                    let sx = (((px - dst_x) as f32 + 0.5) * inv_sx) as u32;
+                    let sx = sx.min(fr.width - 1);
+                    let soff = src_row + (sx * 4) as usize;
+                    let doff = dst_row + (px as u32 * 4) as usize;
+                    if soff + 3 < fr.data.len() && doff + 3 < data.len() {
+                        let a = fr.data[soff + 3] as u32;
+                        if a == 255 {
+                            data[doff] = fr.data[soff + 2];
+                            data[doff + 1] = fr.data[soff + 1];
+                            data[doff + 2] = fr.data[soff];
+                            data[doff + 3] = 255;
+                        } else if a > 0 {
+                            let inv = 255 - a;
+                            data[doff] = ((fr.data[soff + 2] as u32 * a + data[doff] as u32 * inv) / 255) as u8;
+                            data[doff + 1] = ((fr.data[soff + 1] as u32 * a + data[doff + 1] as u32 * inv) / 255) as u8;
+                            data[doff + 2] = ((fr.data[soff] as u32 * a + data[doff + 2] as u32 * inv) / 255) as u8;
+                            data[doff + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        BgraFrame {
+            width: cw,
+            height: ch,
+            stride: cw * 4,
+            data: std::sync::Arc::from(data),
+            origin: PhysicalPoint::default(),
+            dpi_scale: 1.0,
+            hdr_applied: false,
+        }
     }
 
     /// Scales item `idx` by `factor` (e.g. mouse wheel in Free mode) clamped to `0.15..=4.0`.
@@ -3808,6 +3941,7 @@ impl StitchWindowState {
         }
         let rendered = render_stitch_canvas(&self.items, &self.config)?;
         self.preview = Some(rendered);
+        self.preview_rev = self.preview_rev.wrapping_add(1);
         Ok(self.preview.as_ref().expect("preview just rendered"))
     }
 }
@@ -3834,11 +3968,23 @@ pub fn open_stitch_window_with_capture(
     let dark = config.appearance.theme_mode == ThemeMode::Dark;
     let mut chosen_action: Option<ShotAction> = None;
 
+    struct StitchFreeDrag {
+        idx: usize,
+        grab_off: PointF,
+        origin: (f32, f32),
+        canvas_w: u32,
+        canvas_h: u32,
+        backdrop_bgra: BgraFrame,
+        item_bgra: BgraFrame,
+    }
+
     struct StitchHost<'a, 'cb> {
         state: &'a mut StitchWindowState,
         chosen_action: &'a mut Option<ShotAction>,
         capture_cb: &'a mut Option<StitchCaptureCallback<'cb>>,
-        dragging: Option<(usize, PointF)>, // (item_idx, grab_offset_in_item_space)
+        dragging: Option<StitchFreeDrag>,
+        offscreen: OffscreenGdiBuffer,
+        cached_preview_bgra: Option<(u64, BgraFrame)>,
         list_lb: HWND,
         mode_cb: HWND,
         align_cb: HWND,
@@ -3898,6 +4044,8 @@ pub fn open_stitch_window_with_capture(
         chosen_action: &mut chosen_action,
         capture_cb: &mut capture_new_frame,
         dragging: None,
+        offscreen: OffscreenGdiBuffer::default(),
+        cached_preview_bgra: None,
         list_lb: HWND::default(),
         mode_cb: HWND::default(),
         align_cb: HWND::default(),
@@ -3964,62 +4112,149 @@ pub fn open_stitch_window_with_capture(
             let _ = ui.button(hwnd, 886, 572, 126, 30, 812, "取消", false);
         },
         |hwnd, dpi, msg, wparam, lparam, h| match msg {
+            WM_ERASEBKGND => Some(LRESULT(1)),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 unsafe {
                     let hdc = BeginPaint(hwnd, &mut ps);
                     let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
-                    if let Some(ref preview) = h.state.preview {
-                        paint_rgba_preview(hdc, preview, canvas_rc, 1.0);
-                        // In Free mode, paint bright selection outline + cyan alignment snap guides!
-                        if h.state.config.layout == StitchLayoutMode::Free {
-                            let avail_w = (canvas_rc.right - canvas_rc.left).max(1);
-                            let avail_h = (canvas_rc.bottom - canvas_rc.top).max(1);
+                    let cw = (canvas_rc.right - canvas_rc.left).max(1);
+                    let ch = (canvas_rc.bottom - canvas_rc.top).max(1);
+                    let local_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: cw,
+                        bottom: ch,
+                    };
+                    let dark_bg = COLORREF(30 | (32 << 8) | (36 << 16));
+
+                    if let Some(mem_dc) = h.offscreen.ensure(hdc, cw, ch) {
+                        let bg = CreateSolidBrush(dark_bg);
+                        let _ = FillRect(mem_dc, &local_rc, bg);
+                        let _ = DeleteObject(HGDIOBJ(bg.0));
+
+                        if let Some(ref drag) = h.dragging {
+                            // 144 Hz zero-re-stitch live translation inside offscreen memory DC!
                             let (_, _, src_w, src_h, dx_rel, dy_rel, dst_w, dst_h) =
-                                compute_preview_src_dst_rects(preview.width, preview.height, avail_w, avail_h, 1.0);
+                                compute_preview_src_dst_rects(drag.canvas_w, drag.canvas_h, cw, ch, 1.0);
+                            blit_bgra_rect(
+                                mem_dc,
+                                &drag.backdrop_bgra,
+                                dx_rel,
+                                dy_rel,
+                                dst_w,
+                                dst_h,
+                                0,
+                                0,
+                                src_w,
+                                src_h,
+                            );
                             let sx = dst_w as f32 / (src_w.max(1) as f32);
                             let sy = dst_h as f32 / (src_h.max(1) as f32);
-                            let bx = canvas_rc.left + dx_rel;
-                            let by = canvas_rc.top + dy_rel;
-
-                            if let Some(sel) = h.state.selected_idx
-                                && let Some(ir) = h.state.item_canvas_rect(sel)
-                            {
+                            if let Some((meta, _)) = h.state.items.get(drag.idx) {
+                                let ix = meta.position.x - drag.origin.0;
+                                let iy = meta.position.y - drag.origin.1;
+                                let iw = (meta.width as f32 * meta.scale).max(1.0);
+                                let ih = (meta.height as f32 * meta.scale).max(1.0);
+                                let x1 = dx_rel + (ix * sx).round() as i32;
+                                let y1 = dy_rel + (iy * sy).round() as i32;
+                                let rw = (iw * sx).round().max(1.0) as i32;
+                                let rh = (ih * sy).round().max(1.0) as i32;
+                                blit_bgra_rect(
+                                    mem_dc,
+                                    &drag.item_bgra,
+                                    x1,
+                                    y1,
+                                    rw,
+                                    rh,
+                                    0,
+                                    0,
+                                    drag.item_bgra.width as i32,
+                                    drag.item_bgra.height as i32,
+                                );
                                 let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00F78504));
-                                let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-                                let old_b = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-                                let x1 = bx + (ir.x * sx).round() as i32;
-                                let y1 = by + (ir.y * sy).round() as i32;
-                                let x2 = bx + (ir.right() * sx).round() as i32;
-                                let y2 = by + (ir.bottom() * sy).round() as i32;
-                                let _ = Rectangle(hdc, x1, y1, x2, y2);
-                                let _ = SelectObject(hdc, old_b);
-                                let _ = SelectObject(hdc, old_p);
+                                let old_p = SelectObject(mem_dc, HGDIOBJ(pen.0));
+                                let old_b = SelectObject(mem_dc, GetStockObject(HOLLOW_BRUSH));
+                                let _ = Rectangle(mem_dc, x1, y1, x1 + rw, y1 + rh);
+                                let _ = SelectObject(mem_dc, old_b);
+                                let _ = SelectObject(mem_dc, old_p);
                                 let _ = DeleteObject(HGDIOBJ(pen.0));
                             }
                             if !h.state.snap_guides.is_empty() {
-                                let gpen = CreatePen(PS_SOLID, 1, COLORREF(0x00FFFF00)); // bright cyan
-                                let old_p = SelectObject(hdc, HGDIOBJ(gpen.0));
+                                let gpen = CreatePen(PS_SOLID, 1, COLORREF(0x00FFFF00));
+                                let old_p = SelectObject(mem_dc, HGDIOBJ(gpen.0));
                                 for &(is_v, coord) in &h.state.snap_guides {
                                     if is_v {
-                                        let gx = bx + (coord * sx).round() as i32;
-                                        let _ = MoveToEx(hdc, gx, by, None);
-                                        let _ = LineTo(hdc, gx, by + dst_h);
+                                        let gx = dx_rel + (coord * sx).round() as i32;
+                                        let _ = MoveToEx(mem_dc, gx, dy_rel, None);
+                                        let _ = LineTo(mem_dc, gx, dy_rel + dst_h);
                                     } else {
-                                        let gy = by + (coord * sy).round() as i32;
-                                        let _ = MoveToEx(hdc, bx, gy, None);
-                                        let _ = LineTo(hdc, bx + dst_w, gy);
+                                        let gy = dy_rel + (coord * sy).round() as i32;
+                                        let _ = MoveToEx(mem_dc, dx_rel, gy, None);
+                                        let _ = LineTo(mem_dc, dx_rel + dst_w, gy);
                                     }
                                 }
-                                let _ = SelectObject(hdc, old_p);
+                                let _ = SelectObject(mem_dc, old_p);
                                 let _ = DeleteObject(HGDIOBJ(gpen.0));
                             }
+                        } else if let Some(ref preview) = h.state.preview {
+                            let rev = h.state.preview_rev;
+                            if h.cached_preview_bgra.as_ref().is_none_or(|(r, _)| *r != rev) {
+                                h.cached_preview_bgra = Some((rev, preview.to_bgra()));
+                            }
+                            if let Some((_, ref bgra)) = h.cached_preview_bgra {
+                                let (src_x, src_y, src_w, src_h, dx_rel, dy_rel, dst_w, dst_h) =
+                                    compute_preview_src_dst_rects(bgra.width, bgra.height, cw, ch, 1.0);
+                                blit_bgra_rect(
+                                    mem_dc, bgra, dx_rel, dy_rel, dst_w, dst_h, src_x, src_y, src_w,
+                                    src_h,
+                                );
+                                if h.state.config.layout == StitchLayoutMode::Free {
+                                    let sx = dst_w as f32 / (src_w.max(1) as f32);
+                                    let sy = dst_h as f32 / (src_h.max(1) as f32);
+                                    if let Some(sel) = h.state.selected_idx
+                                        && let Some(ir) = h.state.item_canvas_rect(sel)
+                                    {
+                                        let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00F78504));
+                                        let old_p = SelectObject(mem_dc, HGDIOBJ(pen.0));
+                                        let old_b = SelectObject(mem_dc, GetStockObject(HOLLOW_BRUSH));
+                                        let x1 = dx_rel + (ir.x * sx).round() as i32;
+                                        let y1 = dy_rel + (ir.y * sy).round() as i32;
+                                        let x2 = dx_rel + (ir.right() * sx).round() as i32;
+                                        let y2 = dy_rel + (ir.bottom() * sy).round() as i32;
+                                        let _ = Rectangle(mem_dc, x1, y1, x2, y2);
+                                        let _ = SelectObject(mem_dc, old_b);
+                                        let _ = SelectObject(mem_dc, old_p);
+                                        let _ = DeleteObject(HGDIOBJ(pen.0));
+                                    }
+                                    if !h.state.snap_guides.is_empty() {
+                                        let gpen = CreatePen(PS_SOLID, 1, COLORREF(0x00FFFF00));
+                                        let old_p = SelectObject(mem_dc, HGDIOBJ(gpen.0));
+                                        for &(is_v, coord) in &h.state.snap_guides {
+                                            if is_v {
+                                                let gx = dx_rel + (coord * sx).round() as i32;
+                                                let _ = MoveToEx(mem_dc, gx, dy_rel, None);
+                                                let _ = LineTo(mem_dc, gx, dy_rel + dst_h);
+                                            } else {
+                                                let gy = dy_rel + (coord * sy).round() as i32;
+                                                let _ = MoveToEx(mem_dc, dx_rel, gy, None);
+                                                let _ = LineTo(mem_dc, dx_rel + dst_w, gy);
+                                            }
+                                        }
+                                        let _ = SelectObject(mem_dc, old_p);
+                                        let _ = DeleteObject(HGDIOBJ(gpen.0));
+                                    }
+                                }
+                            }
                         }
-                    } else {
-                        let bg = CreateSolidBrush(COLORREF(30 | (32 << 8) | (36 << 16)));
-                        let _ = FillRect(hdc, &canvas_rc, bg);
-                        let _ = DeleteObject(HGDIOBJ(bg.0));
+
+                        // Single atomic offscreen -> screen BitBlt = ZERO flicker!
+                        let _ = BitBlt(hdc, canvas_rc.left, canvas_rc.top, cw, ch, Some(mem_dc), 0, 0, SRCCOPY);
                     }
+
+                    // Fill only the non-canvas parent chrome margins cleanly (canvas excluded -> zero flicker!)
+                    let _ = ExcludeClipRect(hdc, canvas_rc.left, canvas_rc.top, canvas_rc.right, canvas_rc.bottom);
+                    let _ = FillRect(hdc, &ps.rcPaint, HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void));
                     let _ = EndPaint(hwnd, &ps);
                 }
                 Some(LRESULT(0))
@@ -4031,25 +4266,33 @@ pub fn open_stitch_window_with_capture(
                     let cx = (lparam.0 & 0xFFFF) as i16 as i32;
                     let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
+                    let (pw, ph) = (preview.width, preview.height);
                     if let Some((px, py)) =
-                        client_to_preview_image_pt(cx, cy, canvas_rc, preview.width, preview.height, 1.0)
+                        client_to_preview_image_pt(cx, cy, canvas_rc, pw, ph, 1.0)
                     {
                         if let Some(hit_idx) = h.state.hit_test_free_item(px, py) {
-                            let (ox, oy) = h.state.free_canvas_origin();
-                            let world_x = px + ox;
-                            let world_y = py + oy;
+                            let origin = h.state.free_canvas_origin();
+                            let world_x = px + origin.0;
+                            let world_y = py + origin.1;
                             let item_pos = h.state.items[hit_idx].0.position;
                             h.state.select_and_raise(hit_idx);
-                            h.dragging = Some((
-                                hit_idx,
-                                PointF::new(world_x - item_pos.x, world_y - item_pos.y),
-                            ));
-                            let _ = h.state.rebuild_preview();
+                            let backdrop_bgra =
+                                h.state.render_free_backdrop_without(hit_idx, pw, ph, origin);
+                            let item_bgra = h.state.items[hit_idx].1.to_bgra();
+                            h.dragging = Some(StitchFreeDrag {
+                                idx: hit_idx,
+                                grab_off: PointF::new(world_x - item_pos.x, world_y - item_pos.y),
+                                origin,
+                                canvas_w: pw,
+                                canvas_h: ph,
+                                backdrop_bgra,
+                                item_bgra,
+                            });
                             refresh_stitch_list(h.list_lb, &h.state.items, h.state.selected_idx);
                             set_text(
                                 h.status_lbl,
                                 &format!(
-                                    "已选中第 {} 项（自由模式：拖动移动含对齐吸附，滚轮缩放）",
+                                    "已选中第 {} 项（自由模式：144 Hz 零卡顿拖动含对齐吸附，滚轮缩放）",
                                     hit_idx + 1
                                 ),
                             );
@@ -4064,22 +4307,29 @@ pub fn open_stitch_window_with_capture(
                 None
             }
             WM_MOUSEMOVE => {
-                if let Some((drag_idx, grab_off)) = h.dragging
-                    && let Some(ref preview) = h.state.preview
-                {
-                    let cx = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if let Some(ref drag) = h.dragging {
+                    // Coalesce burst WM_MOUSEMOVE messages for smooth 144 Hz tracking!
+                    let mut latest_lp = lparam;
+                    let mut extra = MSG::default();
+                    while unsafe {
+                        PeekMessageW(&mut extra, Some(hwnd), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE).as_bool()
+                    } {
+                        latest_lp = extra.lParam;
+                    }
+                    let cx = (latest_lp.0 & 0xFFFF) as i16 as i32;
+                    let cy = ((latest_lp.0 >> 16) & 0xFFFF) as i16 as i32;
                     let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
-                    let (pw, ph) = (preview.width, preview.height);
+                    let (drag_idx, grab_off, origin, pw, ph) =
+                        (drag.idx, drag.grab_off, drag.origin, drag.canvas_w, drag.canvas_h);
                     if let Some((px, py)) =
                         client_to_preview_image_pt_unclamped(cx, cy, canvas_rc, pw, ph, 1.0)
                     {
-                        let (ox, oy) = h.state.free_canvas_origin();
                         let target_pos = PointF::new(
-                            (px + ox - grab_off.x).max(0.0),
-                            (py + oy - grab_off.y).max(0.0),
+                            (px + origin.0 - grab_off.x).max(0.0),
+                            (py + origin.1 - grab_off.y).max(0.0),
                         );
-                        h.state.move_free_item_with_snap(drag_idx, target_pos, 10.0);
+                        h.state
+                            .move_free_item_with_snap_fast(drag_idx, target_pos, 10.0, origin);
                         let p = h.state.items[drag_idx].0.position;
                         set_text(
                             h.status_lbl,
@@ -4102,6 +4352,7 @@ pub fn open_stitch_window_with_capture(
             WM_LBUTTONUP => {
                 if h.dragging.take().is_some() {
                     h.state.snap_guides.clear();
+                    let _ = h.state.rebuild_preview();
                     let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
                     unsafe {
                         let _ = ReleaseCapture();
@@ -4115,8 +4366,16 @@ pub fn open_stitch_window_with_capture(
                 if h.state.config.layout == StitchLayoutMode::Free
                     && let Some(sel) = h.state.selected_idx
                 {
-                    let delta = ((wparam.0 >> 16) as u16) as i16;
-                    let factor = if delta > 0 { 1.1 } else { 1.0 / 1.1 };
+                    let mut total_delta = (((wparam.0 >> 16) as u16) as i16) as f32;
+                    let mut extra = MSG::default();
+                    while unsafe {
+                        PeekMessageW(&mut extra, Some(hwnd), WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE)
+                            .as_bool()
+                    } {
+                        total_delta += (((extra.wParam.0 >> 16) as u16) as i16) as f32;
+                    }
+                    let steps = total_delta / 120.0;
+                    let factor = 1.1f32.powf(steps);
                     h.state.scale_free_item(sel, factor);
                     refresh_stitch_list(h.list_lb, &h.state.items, h.state.selected_idx);
                     let sc = h.state.items[sel].0.scale * 100.0;
@@ -4154,8 +4413,9 @@ pub fn open_stitch_window_with_capture(
                 if added > 0 {
                     refresh_stitch_list(h.list_lb, &h.state.items, h.state.selected_idx);
                     set_text(h.status_lbl, &format!("已拖入并添加 {added} 张图片到拼图画布。"));
+                    let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
                     unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        let _ = InvalidateRect(Some(hwnd), Some(&canvas_rc), false);
                     }
                 }
                 Some(LRESULT(0))
@@ -4309,8 +4569,9 @@ pub fn open_stitch_window_with_capture(
                     if let Ok(fr) = h.state.rebuild_preview() {
                         set_text(h.status_lbl, &format!("拼图画布尺寸：{} × {} 像素", fr.width, fr.height));
                     }
+                    let canvas_rc = scaled_rect(288, 76, 1012, 556, dpi);
                     unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        let _ = InvalidateRect(Some(hwnd), Some(&canvas_rc), false);
                     }
                 }
                 Some(LRESULT(0))
@@ -4469,7 +4730,8 @@ pub fn open_recording_playback_window(
         clip: &'a RecordedClip,
         state: &'a mut PlaybackWindowState,
         outcome: &'a mut Option<PlaybackExportOutcome>,
-        cur_frame: Option<RgbaFrame>,
+        cur_frame_bgra: Option<BgraFrame>,
+        offscreen: OffscreenGdiBuffer,
         updating_sliders: bool,
         scrubber_tb: HWND,
         trim_s_tb: HWND,
@@ -4493,12 +4755,13 @@ pub fn open_recording_playback_window(
         status_lbl: HWND,
     }
 
-    let first_frame = state.read_current_composited(clip);
+    let first_frame = state.read_current_composited(clip).map(|f| f.to_bgra());
     let mut host = PbHost {
         clip,
         state: &mut state,
         outcome: &mut outcome,
-        cur_frame: first_frame,
+        cur_frame_bgra: first_frame,
+        offscreen: OffscreenGdiBuffer::default(),
         updating_sliders: false,
         scrubber_tb: HWND::default(),
         trim_s_tb: HWND::default(),
@@ -4539,7 +4802,7 @@ pub fn open_recording_playback_window(
     }
 
     fn refresh_pb_frame(hwnd: HWND, dpi: i32, h: &mut PbHost<'_>) {
-        h.cur_frame = h.state.read_current_composited(h.clip);
+        h.cur_frame_bgra = h.state.read_current_composited(h.clip).map(|f| f.to_bgra());
         let first_ts = h.clip.frame_timestamp_ms(0).unwrap_or(0);
         let cur_ts = h
             .clip
@@ -4675,13 +4938,36 @@ pub fn open_recording_playback_window(
             let _ = ui.button(hwnd, 836, 610, 148, 32, 917, "关闭", false);
         },
         |hwnd, dpi, msg, wparam, lparam, h| match msg {
+            WM_ERASEBKGND => Some(LRESULT(1)),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 unsafe {
                     let hdc = BeginPaint(hwnd, &mut ps);
-                    if let Some(ref fr) = h.cur_frame {
-                        paint_rgba_preview(hdc, fr, scaled_rect(12, 12, 988, 360, dpi), 1.0);
+                    let pv_rc = scaled_rect(12, 12, 988, 360, dpi);
+                    let pw = (pv_rc.right - pv_rc.left).max(1);
+                    let ph = (pv_rc.bottom - pv_rc.top).max(1);
+                    let local_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: pw,
+                        bottom: ph,
+                    };
+                    if let Some(mem_dc) = h.offscreen.ensure(hdc, pw, ph) {
+                        let bg = CreateSolidBrush(COLORREF(30 | (32 << 8) | (36 << 16)));
+                        let _ = FillRect(mem_dc, &local_rc, bg);
+                        let _ = DeleteObject(HGDIOBJ(bg.0));
+                        if let Some(ref bgra) = h.cur_frame_bgra {
+                            let (src_x, src_y, src_w, src_h, dx_rel, dy_rel, dst_w, dst_h) =
+                                compute_preview_src_dst_rects(bgra.width, bgra.height, pw, ph, 1.0);
+                            blit_bgra_rect(
+                                mem_dc, bgra, dx_rel, dy_rel, dst_w, dst_h, src_x, src_y, src_w,
+                                src_h,
+                            );
+                        }
+                        let _ = BitBlt(hdc, pv_rc.left, pv_rc.top, pw, ph, Some(mem_dc), 0, 0, SRCCOPY);
                     }
+                    let _ = ExcludeClipRect(hdc, pv_rc.left, pv_rc.top, pv_rc.right, pv_rc.bottom);
+                    let _ = FillRect(hdc, &ps.rcPaint, HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void));
                     let _ = EndPaint(hwnd, &ps);
                 }
                 Some(LRESULT(0))
@@ -5346,7 +5632,7 @@ where
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(hwnd, None, final_x, final_y, 0, 0, SWP_NOZORDER | SWP_NOSIZE);
-        let _ = InvalidateRect(Some(hwnd), None, true);
+        let _ = InvalidateRect(Some(hwnd), None, false);
 
         let mut msg = MSG::default();
         while !(*runner_ptr).closed {
@@ -5473,51 +5759,103 @@ fn compute_preview_src_dst_rects(
     }
 }
 
-/// Blit an [`RgbaFrame`] into a GDI preview rectangle with dark letterbox background and true zoom.
-unsafe fn paint_rgba_preview(hdc: HDC, frame: &RgbaFrame, rect: RECT, zoom: f32) {
-    unsafe {
-        paint_rgba_preview_on_bg(hdc, frame, rect, zoom, COLORREF(30 | (32 << 8) | (36 << 16)));
+/// Reusable offscreen GDI memory DC + compatible bitmap for zero-flicker double-buffered blits.
+/// Automatically releases every GDI handle on resize or `Drop`.
+#[derive(Default)]
+struct OffscreenGdiBuffer {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_bmp: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl OffscreenGdiBuffer {
+    fn release(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_bmp.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_bmp);
+                    self.old_bmp = HGDIOBJ::default();
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+                    self.bitmap = HBITMAP::default();
+                }
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+            }
+        }
+        self.width = 0;
+        self.height = 0;
+    }
+
+    unsafe fn ensure(&mut self, screen_dc: HDC, w: i32, h: i32) -> Option<HDC> {
+        let w = w.max(1);
+        let h = h.max(1);
+        if !self.mem_dc.is_invalid() && self.width == w && self.height == h {
+            return Some(self.mem_dc);
+        }
+        self.release();
+        unsafe {
+            let dc = CreateCompatibleDC(Some(screen_dc));
+            if dc.is_invalid() {
+                return None;
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, HGDIOBJ(bmp.0));
+            self.mem_dc = dc;
+            self.bitmap = bmp;
+            self.old_bmp = old;
+            self.width = w;
+            self.height = h;
+            Some(dc)
+        }
     }
 }
 
-/// Blit an [`RgbaFrame`] into a GDI preview rectangle with a custom letterbox background color and
-/// `HALFTONE` bilinear smoothing.
-unsafe fn paint_rgba_preview_on_bg(
-    hdc: HDC,
-    frame: &RgbaFrame,
-    rect: RECT,
-    zoom: f32,
-    bg_color: COLORREF,
-) {
-    unsafe {
-        let bg = CreateSolidBrush(bg_color);
-        let _ = FillRect(hdc, &rect, bg);
-        let _ = DeleteObject(HGDIOBJ(bg.0));
-        if frame.width == 0 || frame.height == 0 {
-            return;
-        }
-        let bgra = frame.to_bgra();
-        let avail_w = (rect.right - rect.left).max(1);
-        let avail_h = (rect.bottom - rect.top).max(1);
-        let (src_x, src_y, src_w, src_h, dst_x_rel, dst_y_rel, dst_w, dst_h) =
-            compute_preview_src_dst_rects(bgra.width, bgra.height, avail_w, avail_h, zoom);
-        let dst_x = rect.left + dst_x_rel;
-        let dst_y = rect.top + dst_y_rel;
-        // StretchDIBits ySrc is bottom-up in DIB space even for top-down (negative biHeight) DIBs.
-        let dib_y_src = (bgra.height as i32 - src_y - src_h).max(0);
+impl Drop for OffscreenGdiBuffer {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: bgra.width as i32,
-                biHeight: -(bgra.height as i32), // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
+/// Blits a sub-rectangle of a top-down [`BgraFrame`] into `hdc` using `HALFTONE` bilinear scaling.
+#[allow(clippy::too_many_arguments)]
+unsafe fn blit_bgra_rect(
+    hdc: HDC,
+    bgra: &BgraFrame,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+) {
+    if bgra.width == 0 || bgra.height == 0 || dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 {
+        return;
+    }
+    // StretchDIBits ySrc is bottom-up in DIB space even for top-down (negative biHeight) DIBs.
+    let dib_y_src = (bgra.height as i32 - src_y - src_h).max(0);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bgra.width as i32,
+            biHeight: -(bgra.height as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
             ..Default::default()
-        };
+        },
+        ..Default::default()
+    };
+    unsafe {
         let _ = SetStretchBltMode(hdc, HALFTONE);
         let _ = StretchDIBits(
             hdc,
@@ -5533,6 +5871,71 @@ unsafe fn paint_rgba_preview_on_bg(
             &bmi,
             DIB_RGB_COLORS,
             SRCCOPY,
+        );
+    }
+}
+
+/// Blit an [`RgbaFrame`] into a GDI preview rectangle with dark letterbox background and true zoom.
+unsafe fn paint_rgba_preview(hdc: HDC, frame: &RgbaFrame, rect: RECT, zoom: f32) {
+    unsafe {
+        paint_rgba_preview_on_bg(hdc, frame, rect, zoom, COLORREF(30 | (32 << 8) | (36 << 16)));
+    }
+}
+
+/// Blit an [`RgbaFrame`] into a GDI preview rectangle with a custom letterbox background color and
+/// offscreen memory-DC double buffering + `HALFTONE` bilinear smoothing (zero flicker!).
+unsafe fn paint_rgba_preview_on_bg(
+    hdc: HDC,
+    frame: &RgbaFrame,
+    rect: RECT,
+    zoom: f32,
+    bg_color: COLORREF,
+) {
+    let cw = (rect.right - rect.left).max(1);
+    let ch = (rect.bottom - rect.top).max(1);
+    let local_rc = RECT {
+        left: 0,
+        top: 0,
+        right: cw,
+        bottom: ch,
+    };
+    unsafe {
+        let mut buf = OffscreenGdiBuffer::default();
+        if let Some(mem_dc) = buf.ensure(hdc, cw, ch) {
+            let bg = CreateSolidBrush(bg_color);
+            let _ = FillRect(mem_dc, &local_rc, bg);
+            let _ = DeleteObject(HGDIOBJ(bg.0));
+            if frame.width > 0 && frame.height > 0 {
+                let bgra = frame.to_bgra();
+                let (src_x, src_y, src_w, src_h, dst_x_rel, dst_y_rel, dst_w, dst_h) =
+                    compute_preview_src_dst_rects(bgra.width, bgra.height, cw, ch, zoom);
+                blit_bgra_rect(
+                    mem_dc, &bgra, dst_x_rel, dst_y_rel, dst_w, dst_h, src_x, src_y, src_w, src_h,
+                );
+            }
+            let _ = BitBlt(hdc, rect.left, rect.top, cw, ch, Some(mem_dc), 0, 0, SRCCOPY);
+            return;
+        }
+        let bg = CreateSolidBrush(bg_color);
+        let _ = FillRect(hdc, &rect, bg);
+        let _ = DeleteObject(HGDIOBJ(bg.0));
+        if frame.width == 0 || frame.height == 0 {
+            return;
+        }
+        let bgra = frame.to_bgra();
+        let (src_x, src_y, src_w, src_h, dst_x_rel, dst_y_rel, dst_w, dst_h) =
+            compute_preview_src_dst_rects(bgra.width, bgra.height, cw, ch, zoom);
+        blit_bgra_rect(
+            hdc,
+            &bgra,
+            rect.left + dst_x_rel,
+            rect.top + dst_y_rel,
+            dst_w,
+            dst_h,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
         );
     }
 }
@@ -6352,8 +6755,9 @@ mod glass_windows {
     };
     use windows::Win32::Graphics::Dxgi::{
         DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
         DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
-        IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+        IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
@@ -6385,8 +6789,8 @@ mod glass_windows {
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
         HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
         IDC_SIZEALL, IDC_SIZEWE, IsWindow, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG,
-        NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN,
-        SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+        NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
         SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
         WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
@@ -6408,6 +6812,7 @@ mod glass_windows {
     const TIMER_SHIMMER_ID: usize = 811;
     const TIMER_CARET_ID: usize = 812;
     const TIMER_TOAST_ID: usize = 813;
+    const TIMER_ANIM_ID: usize = 814;
 
     const SHELL_PAD: f32 = 10.0;
     const PANE_GAP: f32 = 10.0;
@@ -7154,6 +7559,7 @@ mod glass_windows {
             _visual: IDCompositionVisual,
             _target: IDCompositionTarget,
             swapchain: IDXGISwapChain1,
+            swapchain_flags: DXGI_SWAP_CHAIN_FLAG,
             dcomp_device: IDCompositionDevice,
             _d2d_device: ID2D1Device,
             _dxgi_device: IDXGIDevice,
@@ -7277,14 +7683,34 @@ mod glass_windows {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             };
-            let swapchain = unsafe {
+            let (swapchain, swapchain_flags) = match unsafe {
                 dxgi_factory.CreateSwapChainForComposition(&d3d11_device, &desc, None)
-            }
-            .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+            } {
+                Ok(sc) => {
+                    if let Ok(sc2) = sc.cast::<IDXGISwapChain2>() {
+                        unsafe {
+                            let _ = sc2.SetMaximumFrameLatency(1);
+                        }
+                    }
+                    (sc, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+                }
+                Err(_) => {
+                    let fallback = DXGI_SWAP_CHAIN_DESC1 {
+                        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                        Flags: 0,
+                        ..desc
+                    };
+                    let sc = unsafe {
+                        dxgi_factory.CreateSwapChainForComposition(&d3d11_device, &fallback, None)
+                    }
+                    .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
+                    (sc, DXGI_SWAP_CHAIN_FLAG(0))
+                }
+            };
             let back: IDXGISurface = unsafe { swapchain.GetBuffer(0) }
                 .map_err(|e| FeatureWindowError::Window(e.to_string()))?;
             let bmp_props = D2D1_BITMAP_PROPERTIES1 {
@@ -7328,6 +7754,7 @@ mod glass_windows {
                     _visual: visual,
                     _target: target,
                     swapchain,
+                    swapchain_flags,
                     dcomp_device,
                     _d2d_device: d2d_device,
                     _dxgi_device: dxgi_device,
@@ -7413,12 +7840,13 @@ mod glass_windows {
                     target_bitmap,
                     d2d_context,
                     swapchain,
+                    swapchain_flags,
                     dcomp_device,
                     ..
                 } => unsafe {
                     d2d_context.SetTarget(None);
                     *target_bitmap = None;
-                    let _ = swapchain.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+                    let _ = swapchain.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, *swapchain_flags);
                     if let Ok(back) = swapchain.GetBuffer::<IDXGISurface>(0) {
                         let bmp_props = D2D1_BITMAP_PROPERTIES1 {
                             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -8080,6 +8508,9 @@ mod glass_windows {
         zoom: f32,
         pan_x: f32,
         pan_y: f32,
+        target_zoom: f32,
+        target_pan_x: f32,
+        target_pan_y: f32,
     }
 
     impl Default for GlassImageViewport {
@@ -8088,15 +8519,27 @@ mod glass_windows {
                 zoom: 1.0,
                 pan_x: 0.0,
                 pan_y: 0.0,
+                target_zoom: 1.0,
+                target_pan_x: 0.0,
+                target_pan_y: 0.0,
             }
         }
     }
 
     impl GlassImageViewport {
-        fn reset(&mut self) {
-            self.zoom = 1.0;
-            self.pan_x = 0.0;
-            self.pan_y = 0.0;
+        fn reset_smooth(&mut self) {
+            self.target_zoom = 1.0;
+            self.target_pan_x = 0.0;
+            self.target_pan_y = 0.0;
+        }
+
+        #[inline]
+        fn pan_immediate(&mut self, pan_x: f32, pan_y: f32) {
+            self.pan_x = pan_x;
+            self.pan_y = pan_y;
+            self.target_pan_x = pan_x;
+            self.target_pan_y = pan_y;
+            self.target_zoom = self.zoom;
         }
 
         fn fit_scale(pane: GRect, img_w: u32, img_h: u32) -> f32 {
@@ -8108,14 +8551,18 @@ mod glass_windows {
             (aw / fw).min(ah / fh).min(2.0)
         }
 
-        fn image_dest_rect(&self, pane: GRect, img_w: u32, img_h: u32) -> GRect {
+        fn image_dest_rect_for(pane: GRect, img_w: u32, img_h: u32, zoom: f32, pan_x: f32, pan_y: f32) -> GRect {
             let base = Self::fit_scale(pane, img_w, img_h);
-            let s = base * self.zoom.clamp(0.25, 8.0);
+            let s = base * zoom.clamp(0.25, 8.0);
             let dw = img_w.max(1) as f32 * s;
             let dh = img_h.max(1) as f32 * s;
-            let cx = pane.x + pane.w * 0.5 + self.pan_x;
-            let cy = pane.y + pane.h * 0.5 + self.pan_y;
+            let cx = pane.x + pane.w * 0.5 + pan_x;
+            let cy = pane.y + pane.h * 0.5 + pan_y;
             GRect::new(cx - dw * 0.5, cy - dh * 0.5, dw, dh)
+        }
+
+        fn image_dest_rect(&self, pane: GRect, img_w: u32, img_h: u32) -> GRect {
+            Self::image_dest_rect_for(pane, img_w, img_h, self.zoom, self.pan_x, self.pan_y)
         }
 
         fn screen_to_image(&self, pane: GRect, img_w: u32, img_h: u32, sx: f32, sy: f32) -> Option<(f32, f32)> {
@@ -8139,22 +8586,52 @@ mod glass_windows {
             GRect::new(dr.x + r.x * sx, dr.y + r.y * sy, r.width * sx, r.height * sy)
         }
 
-        fn zoom_at(&mut self, pane: GRect, img_w: u32, img_h: u32, cursor_x: f32, cursor_y: f32, factor: f32) {
-            let old_z = self.zoom;
+        /// Accumulates cursor-anchored zoom onto smooth target coordinates so rapid wheel ticks
+        /// glide fluidly at display refresh rate instead of snapping in choppy discrete jumps.
+        fn zoom_at_smooth(&mut self, pane: GRect, img_w: u32, img_h: u32, cursor_x: f32, cursor_y: f32, factor: f32) {
+            let old_z = self.target_zoom;
             let new_z = (old_z * factor).clamp(0.25, 8.0);
             if (new_z - old_z).abs() < 1e-4 {
                 return;
             }
-            let old_r = self.image_dest_rect(pane, img_w, img_h);
+            let old_r = Self::image_dest_rect_for(pane, img_w, img_h, old_z, self.target_pan_x, self.target_pan_y);
             let rel_x = (cursor_x - (old_r.x + old_r.w * 0.5)) / old_z;
             let rel_y = (cursor_y - (old_r.y + old_r.h * 0.5)) / old_z;
-            self.zoom = new_z;
-            self.pan_x -= rel_x * (new_z - old_z);
-            self.pan_y -= rel_y * (new_z - old_z);
-            if (self.zoom - 1.0).abs() < 0.03 {
-                self.zoom = 1.0;
-                self.pan_x = 0.0;
-                self.pan_y = 0.0;
+            self.target_zoom = new_z;
+            self.target_pan_x -= rel_x * (new_z - old_z);
+            self.target_pan_y -= rel_y * (new_z - old_z);
+            if (self.target_zoom - 1.0).abs() < 0.03 {
+                self.target_zoom = 1.0;
+                self.target_pan_x = 0.0;
+                self.target_pan_y = 0.0;
+            }
+        }
+
+        fn is_animating(&self) -> bool {
+            (self.target_zoom - self.zoom).abs() > 0.0015
+                || (self.target_pan_x - self.pan_x).abs() > 0.25
+                || (self.target_pan_y - self.pan_y).abs() > 0.25
+        }
+
+        /// Advances damped zoom/pan animation by `dt_secs`. Returns `true` if more frames are needed.
+        fn step_smooth(&mut self, dt_secs: f32) -> bool {
+            if !self.is_animating() {
+                self.zoom = self.target_zoom;
+                self.pan_x = self.target_pan_x;
+                self.pan_y = self.target_pan_y;
+                return false;
+            }
+            let alpha = 1.0 - (-24.0 * dt_secs.clamp(0.001, 0.05)).exp();
+            self.zoom += (self.target_zoom - self.zoom) * alpha;
+            self.pan_x += (self.target_pan_x - self.pan_x) * alpha;
+            self.pan_y += (self.target_pan_y - self.pan_y) * alpha;
+            if !self.is_animating() {
+                self.zoom = self.target_zoom;
+                self.pan_x = self.target_pan_x;
+                self.pan_y = self.target_pan_y;
+                false
+            } else {
+                true
             }
         }
 
@@ -8214,16 +8691,26 @@ mod glass_windows {
         caret_u16: usize,
         anchor_u16: usize,
         scroll_y: f32,
+        target_scroll_y: f32,
         content_h: f32,
         focused: bool,
         dragging_sel: bool,
         read_only: bool,
         pending_hi_surrogate: Option<u16>,
         rev: u64,
+        /// Cached `IDWriteTextFormat` keyed by `(cached_fmt_family, cached_fmt_sz)` —
+        /// avoids recreating DirectWrite text formats on every edit, resize, or selection drag!
+        cached_format: Option<IDWriteTextFormat>,
+        cached_fmt_family: String,
+        cached_fmt_sz: f32,
         cached_layout: Option<IDWriteTextLayout>,
         cached_rev: u64,
         cached_w: f32,
         cached_font_sz: f32,
+        #[cfg(test)]
+        format_builds: usize,
+        #[cfg(test)]
+        layout_builds: usize,
     }
 
     impl GlassTextEditor {
@@ -8235,21 +8722,32 @@ mod glass_windows {
                 caret_u16: len,
                 anchor_u16: len,
                 scroll_y: 0.0,
+                target_scroll_y: 0.0,
                 content_h: 24.0,
                 focused: false,
                 dragging_sel: false,
                 read_only,
                 pending_hi_surrogate: None,
                 rev: 1,
+                cached_format: None,
+                cached_fmt_family: String::new(),
+                cached_fmt_sz: 0.0,
                 cached_layout: None,
                 cached_rev: 0,
                 cached_w: 0.0,
                 cached_font_sz: 0.0,
+                #[cfg(test)]
+                format_builds: 0,
+                #[cfg(test)]
+                layout_builds: 0,
             }
         }
 
         fn clear_com(&mut self) {
             self.cached_layout = None;
+            self.cached_format = None;
+            self.cached_fmt_family.clear();
+            self.cached_fmt_sz = 0.0;
             self.cached_rev = 0;
         }
 
@@ -8280,6 +8778,7 @@ mod glass_windows {
             self.caret_u16 = 0;
             self.anchor_u16 = 0;
             self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
             self.rev = self.rev.wrapping_add(1);
         }
 
@@ -8444,24 +8943,20 @@ mod glass_windows {
             self.replace_selection(s)
         }
 
-        fn ensure_layout(
+        fn ensure_format(
             &mut self,
             dwrite: &IDWriteFactory,
             font_family: &str,
             font_size: f32,
-            inner_w: f32,
-        ) -> Option<&IDWriteTextLayout> {
-            let w = inner_w.max(40.0);
-            let needs = self.cached_layout.is_none()
-                || self.cached_rev != self.rev
-                || (self.cached_w - w).abs() > 0.75
-                || (self.cached_font_sz - font_size).abs() > 0.1;
-            if needs {
+        ) -> Option<&IDWriteTextFormat> {
+            let needs_fmt = self.cached_format.is_none()
+                || self.cached_fmt_family != font_family
+                || (self.cached_fmt_sz - font_size).abs() > 0.05;
+            if needs_fmt {
                 let fw = to_wide(font_family);
                 let lw = to_wide("zh-CN");
-                let wide: Vec<u16> = self.text.encode_utf16().collect();
-                let built = unsafe {
-                    let fmt = dwrite
+                let fmt = unsafe {
+                    let f = dwrite
                         .CreateTextFormat(
                             PCWSTR(fw.as_ptr()),
                             None,
@@ -8472,12 +8967,46 @@ mod glass_windows {
                             PCWSTR(lw.as_ptr()),
                         )
                         .ok()?;
-                    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                    let _ = fmt.SetLineSpacing(
+                    let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    let _ = f.SetLineSpacing(
                         DWRITE_LINE_SPACING_METHOD_UNIFORM,
                         font_size * 1.56,
                         font_size * 1.18,
                     );
+                    f
+                };
+                self.cached_format = Some(fmt);
+                self.cached_fmt_family.clear();
+                self.cached_fmt_family.push_str(font_family);
+                self.cached_fmt_sz = font_size;
+                #[cfg(test)]
+                {
+                    self.format_builds += 1;
+                }
+            }
+            self.cached_format.as_ref()
+        }
+
+        fn ensure_layout(
+            &mut self,
+            dwrite: &IDWriteFactory,
+            font_family: &str,
+            font_size: f32,
+            inner_w: f32,
+        ) -> Option<&IDWriteTextLayout> {
+            let w = inner_w.max(40.0);
+            let fmt_stale = self.cached_format.is_none()
+                || self.cached_fmt_family != font_family
+                || (self.cached_fmt_sz - font_size).abs() > 0.05;
+            let needs = self.cached_layout.is_none()
+                || fmt_stale
+                || self.cached_rev != self.rev
+                || (self.cached_w - w).abs() > 0.75
+                || (self.cached_font_sz - font_size).abs() > 0.1;
+            if needs {
+                let fmt = self.ensure_format(dwrite, font_family, font_size)?.clone();
+                let wide: Vec<u16> = self.text.encode_utf16().collect();
+                let built = unsafe {
                     let layout = dwrite.CreateTextLayout(&wide, &fmt, w, 100_000.0).ok()?;
                     let mut m = DWRITE_TEXT_METRICS::default();
                     if layout.GetMetrics(&mut m).is_ok() {
@@ -8489,6 +9018,10 @@ mod glass_windows {
                 self.cached_rev = self.rev;
                 self.cached_w = w;
                 self.cached_font_sz = font_size;
+                #[cfg(test)]
+                {
+                    self.layout_builds += 1;
+                }
             }
             self.cached_layout.as_ref()
         }
@@ -8496,11 +9029,33 @@ mod glass_windows {
         fn clamp_scroll(&mut self, viewport_h: f32) {
             let max_s = (self.content_h - viewport_h + 16.0).max(0.0);
             self.scroll_y = self.scroll_y.clamp(0.0, max_s);
+            self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_s);
         }
 
-        fn scroll_by(&mut self, dy: f32, viewport_h: f32) {
-            self.scroll_y += dy;
-            self.clamp_scroll(viewport_h);
+        fn scroll_by_smooth(&mut self, dy: f32, viewport_h: f32) {
+            let max_s = (self.content_h - viewport_h + 16.0).max(0.0);
+            self.target_scroll_y = (self.target_scroll_y + dy).clamp(0.0, max_s);
+        }
+
+        fn is_scroll_animating(&self) -> bool {
+            (self.target_scroll_y - self.scroll_y).abs() > 0.35
+        }
+
+        fn step_smooth_scroll(&mut self, dt_secs: f32, viewport_h: f32) -> bool {
+            let max_s = (self.content_h - viewport_h + 16.0).max(0.0);
+            self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_s);
+            if !self.is_scroll_animating() {
+                self.scroll_y = self.target_scroll_y;
+                return false;
+            }
+            let alpha = 1.0 - (-20.0 * dt_secs.clamp(0.001, 0.05)).exp();
+            self.scroll_y += (self.target_scroll_y - self.scroll_y) * alpha;
+            if !self.is_scroll_animating() {
+                self.scroll_y = self.target_scroll_y;
+                false
+            } else {
+                true
+            }
         }
 
         fn hit_test_pos(
@@ -8601,8 +9156,11 @@ mod glass_windows {
             if let Some((cy, h)) = caret_span {
                 if cy < self.scroll_y {
                     self.scroll_y = cy;
+                    self.target_scroll_y = cy;
                 } else if cy + h > self.scroll_y + inner.h {
-                    self.scroll_y = (cy + h - inner.h + 8.0).max(0.0);
+                    let next = (cy + h - inner.h + 8.0).max(0.0);
+                    self.scroll_y = next;
+                    self.target_scroll_y = next;
                 }
             }
             self.clamp_scroll(inner.h);
@@ -10027,6 +10585,33 @@ mod glass_windows {
         }
     }
 
+    /// Drains any back-to-back queued `WM_MOUSEWHEEL` messages for `hwnd` and returns the combined
+    /// notch count (`total_delta / 120.0`), eliminating queued multi-tick wheel choppiness.
+    unsafe fn coalesce_wheel_steps(hwnd: HWND, initial_delta: f32) -> f32 {
+        let mut total = initial_delta;
+        let mut extra = MSG::default();
+        while unsafe {
+            PeekMessageW(&mut extra, Some(hwnd), WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE).as_bool()
+        } {
+            let d = ((extra.wParam.0 >> 16) & 0xFFFF) as i16 as f32;
+            total += d;
+        }
+        total / 120.0
+    }
+
+    /// Coalesces burst `WM_MOUSEMOVE` messages for `hwnd` inside a modal message loop, keeping the
+    /// most recent cursor position so 1000 Hz+ mice never backlog behind older moves.
+    unsafe fn coalesce_mousemove_msg(hwnd: HWND, msg: &mut MSG) {
+        if msg.message == WM_MOUSEMOVE && msg.hwnd == hwnd {
+            let mut next = MSG::default();
+            while unsafe {
+                PeekMessageW(&mut next, Some(hwnd), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE).as_bool()
+            } {
+                *msg = next;
+            }
+        }
+    }
+
     struct LiveOcrWindow {
         state: OcrGlassState,
         layout: OcrGlassLayout,
@@ -10037,6 +10622,8 @@ mod glass_windows {
         pending: VecDeque<DeferredOcrAction>,
         closed: bool,
         tracking_mouse: bool,
+        anim_active: bool,
+        last_anim_tick: Option<Instant>,
         cur_arrow: HCURSOR,
         cur_hand: HCURSOR,
         cur_ibeam: HCURSOR,
@@ -10047,6 +10634,38 @@ mod glass_windows {
     impl LiveOcrWindow {
         fn rebuild_layout(&mut self) {
             self.layout = self.state.compute_layout(self.w_dip, self.h_dip);
+        }
+
+        /// O(1) footer update when editor selection toggles between empty/non-empty —
+        /// avoids rebuilding the full window layout on every OCR drag move or keystroke!
+        fn sync_copy_sel_btn(&mut self) {
+            let want = self.state.editor.has_selection();
+            if want == self.layout.copy_sel_btn.is_some() {
+                return;
+            }
+            self.layout.copy_sel_btn = if want {
+                let fy = self.layout.footer_rect.y + (FOOTER_H - 32.0) * 0.5;
+                Some(GRect::new(self.layout.copy_all_btn.x - 8.0 - 78.0, fy, 78.0, 32.0))
+            } else {
+                None
+            };
+        }
+
+        fn ensure_anim_timer(&mut self, hwnd: HWND) {
+            let need = self.state.viewport.is_animating() || self.state.editor.is_scroll_animating();
+            if need && !self.anim_active {
+                self.anim_active = true;
+                self.last_anim_tick = Some(Instant::now());
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_ANIM_ID, 8, None);
+                }
+            } else if !need && self.anim_active {
+                self.anim_active = false;
+                self.last_anim_tick = None;
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
+                }
+            }
         }
 
         fn invalidate(&self, hwnd: HWND) {
@@ -10201,6 +10820,8 @@ mod glass_windows {
                 pending: VecDeque::new(),
                 closed: false,
                 tracking_mouse: false,
+                anim_active: false,
+                last_anim_tick: None,
                 cur_arrow: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 cur_hand: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
                 cur_ibeam: LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
@@ -10238,6 +10859,7 @@ mod glass_windows {
                 if ret < 0 {
                     break;
                 }
+                coalesce_mousemove_msg(hwnd, &mut msg);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
 
@@ -10317,6 +10939,7 @@ mod glass_windows {
             let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
             let _ = KillTimer(Some(hwnd), TIMER_CARET_ID);
             let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+            let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
             {
                 let mut w = cell.borrow_mut();
                 w.state.active_gen.fetch_add(1, Ordering::AcqRel);
@@ -10536,13 +11159,18 @@ mod glass_windows {
                             }
                             Some(OcrHit::ZoomOut) => {
                                 if let Some(c) = w.layout.image_canvas {
-                                    w.state.viewport.zoom_at(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 0.8);
+                                    w.state.viewport.zoom_at_smooth(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 0.8);
+                                    w.ensure_anim_timer(hwnd);
                                 }
                             }
-                            Some(OcrHit::ZoomReset) => w.state.viewport.reset(),
+                            Some(OcrHit::ZoomReset) => {
+                                w.state.viewport.reset_smooth();
+                                w.ensure_anim_timer(hwnd);
+                            }
                             Some(OcrHit::ZoomIn) => {
                                 if let Some(c) = w.layout.image_canvas {
-                                    w.state.viewport.zoom_at(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 1.25);
+                                    w.state.viewport.zoom_at_smooth(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 1.25);
+                                    w.ensure_anim_timer(hwnd);
                                 }
                             }
                             Some(OcrHit::CopyImage) => {
@@ -10565,7 +11193,7 @@ mod glass_windows {
                                         w.state.sel_focus_span = Some(sp_idx);
                                         w.state.dragging_text_on_image = true;
                                         w.state.sync_image_selection_to_editor();
-                                        w.rebuild_layout();
+                                        w.sync_copy_sel_btn();
                                         cap = true;
                                     } else {
                                         w.state.sel_anchor_span = None;
@@ -10648,7 +11276,7 @@ mod glass_windows {
                                 w.state.sel_anchor_span = None;
                                 w.state.sel_focus_span = None;
                                 w.sync_timers(hwnd);
-                                w.rebuild_layout();
+                                w.sync_copy_sel_btn();
                                 cap = true;
                             }
                             Some(OcrHit::ToggleCopyCloses) => {
@@ -10839,7 +11467,7 @@ mod glass_windows {
                                 w.state.sel_anchor_span = Some(first);
                                 w.state.sel_focus_span = Some(last);
                                 w.state.sync_image_selection_to_editor();
-                                w.rebuild_layout();
+                                w.sync_copy_sel_btn();
                                 w.invalidate(hwnd);
                             }
                             LRESULT(0)
@@ -10867,8 +11495,8 @@ mod glass_windows {
                                 return LRESULT(0);
                             }
                             if let Some((sx, sy, spx, spy)) = w.state.dragging_pan {
-                                w.state.viewport.pan_x = spx + (px - sx);
-                                w.state.viewport.pan_y = spy + (py - sy);
+                                w.state.viewport.pan_immediate(spx + (px - sx), spy + (py - sy));
+                                w.ensure_anim_timer(hwnd);
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
                             }
@@ -10886,7 +11514,7 @@ mod glass_windows {
                                     if w.state.sel_focus_span != Some(sp_idx) {
                                         w.state.sel_focus_span = Some(sp_idx);
                                         w.state.sync_image_selection_to_editor();
-                                        w.rebuild_layout();
+                                        w.sync_copy_sel_btn();
                                         w.invalidate(hwnd);
                                     }
                                 }
@@ -10899,7 +11527,7 @@ mod glass_windows {
                                     let pos = w.state.editor.hit_test_pos(&r.dwrite_factory, &r.fonts.ui_family, fsz, rect, px, py);
                                     if w.state.editor.caret_u16 != pos {
                                         w.state.editor.caret_u16 = pos;
-                                        w.rebuild_layout();
+                                        w.sync_copy_sel_btn();
                                         w.invalidate(hwnd);
                                     }
                                 }
@@ -10958,7 +11586,7 @@ mod glass_windows {
                         }
                         WM_MOUSEWHEEL => {
                             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                            let steps = delta / 120.0;
+                            let steps = coalesce_wheel_steps(hwnd, delta);
                             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
                             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                             let mut pt = POINT { x: sx, y: sy };
@@ -10969,10 +11597,11 @@ mod glass_windows {
 
                             if let Some(ref mut dd) = w.state.dropdown {
                                 let max_off = dd.options.len().saturating_sub(dd.max_vis());
+                                let step_rows = steps.abs().round().max(1.0) as usize;
                                 if steps < 0.0 {
-                                    dd.scroll_idx = (dd.scroll_idx + 1).min(max_off);
+                                    dd.scroll_idx = (dd.scroll_idx + step_rows).min(max_off);
                                 } else if steps > 0.0 {
-                                    dd.scroll_idx = dd.scroll_idx.saturating_sub(1);
+                                    dd.scroll_idx = dd.scroll_idx.saturating_sub(step_rows);
                                 }
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
@@ -10981,13 +11610,15 @@ mod glass_windows {
                                 && canvas.contains(px, py)
                             {
                                 let factor = if steps > 0.0 { 1.15f32.powf(steps) } else { (1.0 / 1.15f32).powf(-steps) };
-                                w.state.viewport.zoom_at(canvas, w.state.frame.width, w.state.frame.height, px, py, factor);
+                                w.state.viewport.zoom_at_smooth(canvas, w.state.frame.width, w.state.frame.height, px, py, factor);
+                                w.ensure_anim_timer(hwnd);
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
                             }
                             if w.layout.editor_rect.contains(px, py) {
                                 let vh = (w.layout.editor_rect.h - 24.0).max(40.0);
-                                w.state.editor.scroll_by(-steps * 48.0, vh);
+                                w.state.editor.scroll_by_smooth(-steps * 52.0, vh);
+                                w.ensure_anim_timer(hwnd);
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
                             }
@@ -10998,7 +11629,7 @@ mod glass_windows {
                                 let unit = (wparam.0 & 0xFFFF) as u16;
                                 if w.state.editor.handle_char_unit(unit) {
                                     w.state.caret_visible = true;
-                                    w.rebuild_layout();
+                                    w.sync_copy_sel_btn();
                                     w.invalidate(hwnd);
                                 }
                             }
@@ -11056,7 +11687,7 @@ mod glass_windows {
                             }
                             if ctrl && vk == b'A' as u16 {
                                 w.state.editor.select_all();
-                                w.rebuild_layout();
+                                w.sync_copy_sel_btn();
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
                             }
@@ -11101,13 +11732,27 @@ mod glass_windows {
                                     w.state.editor.ensure_caret_visible(&r.dwrite_factory, &r.fonts.ui_family, fsz, rect);
                                 }
                                 w.state.caret_visible = true;
-                                w.rebuild_layout();
+                                w.sync_copy_sel_btn();
                                 w.invalidate(hwnd);
                             }
                             LRESULT(0)
                         }
                         WM_TIMER => {
-                            if wparam.0 == TIMER_SHIMMER_ID {
+                            if wparam.0 == TIMER_ANIM_ID {
+                                let now = Instant::now();
+                                let dt = w
+                                    .last_anim_tick
+                                    .map(|t| now.saturating_duration_since(t).as_secs_f32())
+                                    .unwrap_or(1.0 / 120.0);
+                                w.last_anim_tick = Some(now);
+                                let vh = (w.layout.editor_rect.h - 24.0).max(40.0);
+                                let vp_more = w.state.viewport.step_smooth(dt);
+                                let ed_more = w.state.editor.step_smooth_scroll(dt, vh);
+                                if !vp_more && !ed_more {
+                                    w.ensure_anim_timer(hwnd);
+                                }
+                                w.invalidate(hwnd);
+                            } else if wparam.0 == TIMER_SHIMMER_ID {
                                 if w.state.loading_ocr {
                                     w.state.shimmer_phase = (w.state.shimmer_phase + 0.035) % 1.0;
                                     w.invalidate(hwnd);
@@ -12245,6 +12890,9 @@ mod glass_windows {
         pending: VecDeque<DeferredTrAction>,
         closed: bool,
         tracking_mouse: bool,
+        anim_active: bool,
+        last_anim_tick: Option<Instant>,
+        last_stream_paint: Option<Instant>,
         cur_arrow: HCURSOR,
         cur_hand: HCURSOR,
         cur_ibeam: HCURSOR,
@@ -12254,6 +12902,25 @@ mod glass_windows {
     impl LiveTrWindow {
         fn rebuild_layout(&mut self) {
             self.layout = self.state.compute_layout(self.w_dip, self.h_dip);
+        }
+
+        fn ensure_anim_timer(&mut self, hwnd: HWND) {
+            let need = self.state.viewport.is_animating()
+                || self.state.src_editor.is_scroll_animating()
+                || self.state.dst_editor.is_scroll_animating();
+            if need && !self.anim_active {
+                self.anim_active = true;
+                self.last_anim_tick = Some(Instant::now());
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_ANIM_ID, 8, None);
+                }
+            } else if !need && self.anim_active {
+                self.anim_active = false;
+                self.last_anim_tick = None;
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
+                }
+            }
         }
 
         fn invalidate(&self, hwnd: HWND) {
@@ -12430,6 +13097,9 @@ mod glass_windows {
                 pending: VecDeque::new(),
                 closed: false,
                 tracking_mouse: false,
+                anim_active: false,
+                last_anim_tick: None,
+                last_stream_paint: None,
                 cur_arrow: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 cur_hand: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
                 cur_ibeam: LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
@@ -12470,6 +13140,7 @@ mod glass_windows {
                 if ret < 0 {
                     break;
                 }
+                coalesce_mousemove_msg(hwnd, &mut msg);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
 
@@ -12553,6 +13224,7 @@ mod glass_windows {
             let _ = KillTimer(Some(hwnd), TIMER_SHIMMER_ID);
             let _ = KillTimer(Some(hwnd), TIMER_CARET_ID);
             let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+            let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
             {
                 let mut w = cell.borrow_mut();
                 w.state.active_gen.fetch_add(1, Ordering::AcqRel);
@@ -12676,17 +13348,34 @@ mod glass_windows {
                     LRESULT(0)
                 }
                 WM_APP_TR_CHUNK => {
-                    let chunk = if lparam.0 != 0 {
+                    let mut latest_gen = wparam.0 as u64;
+                    let mut latest_chunk = if lparam.0 != 0 {
                         Some(Box::from_raw(lparam.0 as *mut String))
                     } else {
                         None
                     };
-                    if let (Some(acc), Ok(mut w)) = (chunk, cell.try_borrow_mut())
-                        && wparam.0 as u64 == w.state.active_gen.load(Ordering::Acquire)
+                    // Coalesce burst streaming SSE chunks so rapid tokens don't re-layout the entire
+                    // DirectWrite paragraph per token, while always reclaiming intermediate Box allocations.
+                    let mut extra = MSG::default();
+                    while PeekMessageW(&mut extra, Some(hwnd), WM_APP_TR_CHUNK, WM_APP_TR_CHUNK, PM_REMOVE).as_bool() {
+                        latest_gen = extra.wParam.0 as u64;
+                        if extra.lParam.0 != 0 {
+                            latest_chunk = Some(Box::from_raw(extra.lParam.0 as *mut String));
+                        }
+                    }
+                    if let (Some(acc), Ok(mut w)) = (latest_chunk, cell.try_borrow_mut())
+                        && latest_gen == w.state.active_gen.load(Ordering::Acquire)
                     {
                         w.state.streaming_active = true;
                         w.state.dst_editor.set_text_reset(*acc);
-                        w.invalidate(hwnd);
+                        let now = Instant::now();
+                        let should_paint = w
+                            .last_stream_paint
+                            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(16));
+                        if should_paint {
+                            w.last_stream_paint = Some(now);
+                            w.invalidate(hwnd);
+                        }
                     }
                     LRESULT(0)
                 }
@@ -12954,12 +13643,17 @@ mod glass_windows {
                             }
                             Some(TrHit::ZoomOut) => {
                                 let c = w.layout.single_canvas.or(w.layout.left_canvas).unwrap_or(w.layout.body_rect);
-                                w.state.viewport.zoom_at(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 0.8);
+                                w.state.viewport.zoom_at_smooth(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 0.8);
+                                w.ensure_anim_timer(hwnd);
                             }
-                            Some(TrHit::ZoomReset) => w.state.viewport.reset(),
+                            Some(TrHit::ZoomReset) => {
+                                w.state.viewport.reset_smooth();
+                                w.ensure_anim_timer(hwnd);
+                            }
                             Some(TrHit::ZoomIn) => {
                                 let c = w.layout.single_canvas.or(w.layout.left_canvas).unwrap_or(w.layout.body_rect);
-                                w.state.viewport.zoom_at(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 1.25);
+                                w.state.viewport.zoom_at_smooth(c, w.state.frame.width, w.state.frame.height, c.x + c.w * 0.5, c.y + c.h * 0.5, 1.25);
+                                w.ensure_anim_timer(hwnd);
                             }
                             Some(TrHit::PinToDesktop) => {
                                 let img = w
@@ -13108,8 +13802,8 @@ mod glass_windows {
                             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
 
                             if let Some((sx, sy, spx, spy)) = w.state.dragging_pan {
-                                w.state.viewport.pan_x = spx + (px - sx);
-                                w.state.viewport.pan_y = spy + (py - sy);
+                                w.state.viewport.pan_immediate(spx + (px - sx), spy + (py - sy));
+                                w.ensure_anim_timer(hwnd);
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
                             }
@@ -13191,7 +13885,7 @@ mod glass_windows {
                         }
                         WM_MOUSEWHEEL => {
                             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                            let steps = delta / 120.0;
+                            let steps = coalesce_wheel_steps(hwnd, delta);
                             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
                             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                             let mut pt = POINT { x: sx, y: sy };
@@ -13202,10 +13896,11 @@ mod glass_windows {
 
                             if let Some(ref mut dd) = w.state.dropdown {
                                 let max_off = dd.options.len().saturating_sub(dd.max_vis());
+                                let step_rows = steps.abs().round().max(1.0) as usize;
                                 if steps < 0.0 {
-                                    dd.scroll_idx = (dd.scroll_idx + 1).min(max_off);
+                                    dd.scroll_idx = (dd.scroll_idx + step_rows).min(max_off);
                                 } else if steps > 0.0 {
-                                    dd.scroll_idx = dd.scroll_idx.saturating_sub(1);
+                                    dd.scroll_idx = dd.scroll_idx.saturating_sub(step_rows);
                                 }
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
@@ -13216,17 +13911,20 @@ mod glass_windows {
                                 .find(|r| r.contains(px, py))
                             {
                                 let factor = if steps > 0.0 { 1.15f32.powf(steps) } else { (1.0 / 1.15f32).powf(-steps) };
-                                w.state.viewport.zoom_at(c, w.state.frame.width, w.state.frame.height, px, py, factor);
+                                w.state.viewport.zoom_at_smooth(c, w.state.frame.width, w.state.frame.height, px, py, factor);
+                                w.ensure_anim_timer(hwnd);
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
                             }
                             if let Some(sr) = w.layout.src_editor_rect && sr.contains(px, py) {
-                                w.state.src_editor.scroll_by(-steps * 48.0, (sr.h - 24.0).max(40.0));
+                                w.state.src_editor.scroll_by_smooth(-steps * 52.0, (sr.h - 24.0).max(40.0));
+                                w.ensure_anim_timer(hwnd);
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
                             }
                             if let Some(dr) = w.layout.dst_editor_rect && dr.contains(px, py) {
-                                w.state.dst_editor.scroll_by(-steps * 48.0, (dr.h - 24.0).max(40.0));
+                                w.state.dst_editor.scroll_by_smooth(-steps * 52.0, (dr.h - 24.0).max(40.0));
+                                w.ensure_anim_timer(hwnd);
                                 w.invalidate(hwnd);
                                 return LRESULT(0);
                             }
@@ -13350,7 +14048,31 @@ mod glass_windows {
                             LRESULT(0)
                         }
                         WM_TIMER => {
-                            if wparam.0 == TIMER_SHIMMER_ID {
+                            if wparam.0 == TIMER_ANIM_ID {
+                                let now = Instant::now();
+                                let dt = w
+                                    .last_anim_tick
+                                    .map(|t| now.saturating_duration_since(t).as_secs_f32())
+                                    .unwrap_or(1.0 / 120.0);
+                                w.last_anim_tick = Some(now);
+                                let vp_more = w.state.viewport.step_smooth(dt);
+                                let src_vh = w
+                                    .layout
+                                    .src_editor_rect
+                                    .map(|r| (r.h - 24.0).max(40.0))
+                                    .unwrap_or(200.0);
+                                let dst_vh = w
+                                    .layout
+                                    .dst_editor_rect
+                                    .map(|r| (r.h - 24.0).max(40.0))
+                                    .unwrap_or(200.0);
+                                let src_more = w.state.src_editor.step_smooth_scroll(dt, src_vh);
+                                let dst_more = w.state.dst_editor.step_smooth_scroll(dt, dst_vh);
+                                if !vp_more && !src_more && !dst_more {
+                                    w.ensure_anim_timer(hwnd);
+                                }
+                                w.invalidate(hwnd);
+                            } else if wparam.0 == TIMER_SHIMMER_ID {
                                 if w.state.loading_stage.is_some() {
                                     w.state.shimmer_phase = (w.state.shimmer_phase + 0.035) % 1.0;
                                     w.invalidate(hwnd);
@@ -13795,6 +14517,51 @@ mod glass_windows {
         assert!(st.editor.selected_text().contains("Direct2D"));
         let b1 = span_bounds_f(&st.spans[1]);
         assert_eq!(st.hit_test_span(b1.x + 12.0, b1.y + 8.0), Some(1));
+
+        // 4. GlassTextEditor caches IDWriteTextFormat across text edits & width changes!
+        let dwrite: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.expect("DWrite factory");
+        let mut cached_ed = GlassTextEditor::new("Hello Smooth Glass".into(), false);
+        assert!(cached_ed.ensure_layout(&dwrite, "Microsoft YaHei UI", 13.5, 320.0).is_some());
+        assert_eq!(cached_ed.format_builds, 1);
+        assert_eq!(cached_ed.layout_builds, 1);
+        // Same text/width/size -> 0 format rebuilds, 0 layout rebuilds
+        assert!(cached_ed.ensure_layout(&dwrite, "Microsoft YaHei UI", 13.5, 320.0).is_some());
+        assert_eq!(cached_ed.format_builds, 1);
+        assert_eq!(cached_ed.layout_builds, 1);
+        // Width change + text edit at same font size -> STILL only 1 format build!
+        assert!(cached_ed.ensure_layout(&dwrite, "Microsoft YaHei UI", 13.5, 420.0).is_some());
+        cached_ed.set_text_preserve_undo("Hello Smooth Glass Updated!".into());
+        assert!(cached_ed.ensure_layout(&dwrite, "Microsoft YaHei UI", 13.5, 420.0).is_some());
+        assert_eq!(cached_ed.format_builds, 1, "IDWriteTextFormat must be cached across edits/resizes");
+        assert_eq!(cached_ed.layout_builds, 3);
+        // Font size change rebuilds format once
+        assert!(cached_ed.ensure_layout(&dwrite, "Microsoft YaHei UI", 16.0, 420.0).is_some());
+        assert_eq!(cached_ed.format_builds, 2);
+        cached_ed.clear_com();
+
+        // 5. Smooth wheel zoom & smooth editor scroll inertia converge cleanly
+        let mut vp = GlassImageViewport::default();
+        let pane = GRect::new(0.0, 0.0, 500.0, 400.0);
+        vp.zoom_at_smooth(pane, 1000, 800, 250.0, 200.0, 1.5);
+        assert!(vp.is_animating());
+        for _ in 0..80 {
+            let _ = vp.step_smooth(1.0 / 120.0);
+        }
+        assert!(!vp.is_animating());
+        assert!((vp.zoom - 1.5).abs() < 0.01);
+        vp.pan_immediate(42.0, -18.0);
+        assert!(!vp.is_animating());
+        assert!((vp.pan_x - 42.0).abs() < 1e-3);
+
+        cached_ed.content_h = 900.0;
+        cached_ed.scroll_by_smooth(180.0, 300.0);
+        assert!(cached_ed.is_scroll_animating());
+        for _ in 0..80 {
+            let _ = cached_ed.step_smooth_scroll(1.0 / 120.0, 300.0);
+        }
+        assert!(!cached_ed.is_scroll_animating());
+        assert!((cached_ed.scroll_y - 180.0).abs() < 0.5);
     }
 }
 
@@ -14324,5 +15091,39 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stitch_free_drag_fast_path_skips_cpu_restitch_and_commits_on_release() {
+        let f1 = RgbaFrame::new_solid(120, 80, RgbaColor::rgb(220, 60, 60));
+        let f2 = RgbaFrame::new_solid(120, 80, RgbaColor::rgb(60, 120, 220));
+        let mut st = StitchWindowState::new(Vec::new());
+        st.add_frame(f1, None);
+        st.add_frame(f2, None);
+        st.config.layout = StitchLayoutMode::Free;
+        st.items[0].0.position = PointF::new(20.0, 20.0);
+        st.items[1].0.position = PointF::new(220.0, 24.0);
+        let _ = st.rebuild_preview().unwrap();
+
+        let origin = st.free_canvas_origin();
+        let rev_before = st.preview_rev;
+
+        // 50 fast-path mouse-move drag steps -> ZERO CPU render_stitch_canvas rebuilds!
+        for step in 0..50 {
+            let x = 20.0 + step as f32 * 1.5;
+            let y = 18.0 + (step as f32 * 0.12);
+            st.move_free_item_with_snap_fast(0, PointF::new(x, y), 10.0, origin);
+        }
+        assert_eq!(
+            st.preview_rev, rev_before,
+            "Active Free-mode drag MUST NOT invoke CPU render_stitch_canvas on every move!"
+        );
+        // Snapped cleanly to item 1's Y = 24.0 edge with active snap guide!
+        assert!((st.items[0].0.position.y - 24.0).abs() < 1e-3);
+        assert!(!st.snap_guides.is_empty());
+
+        // Single commit rebuild on mouse release:
+        let _ = st.rebuild_preview().unwrap();
+        assert_eq!(st.preview_rev, rev_before + 1);
     }
 }

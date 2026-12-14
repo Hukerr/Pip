@@ -525,6 +525,539 @@ impl Default for RecorderPreferences {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ToolbarModuleId {
+    // Annotations (13)
+    RectEllipse,
+    Polyline,
+    Arrow,
+    SerialNumber,
+    Pencil,
+    Highlighter,
+    Mosaic,
+    AutoMosaic,
+    Text,
+    Eraser,
+    Spotlight,
+    Magnifier,
+    Watermark,
+    // History (3)
+    Undo,
+    Redo,
+    ClearAnnotations,
+    // AI & Recognition (6)
+    Ocr,
+    Translate,
+    TableOcr,
+    FormulaOcr,
+    DocumentOcr,
+    QrCode,
+    // Advanced Tools (5)
+    LongShot,
+    ScreenRecord,
+    Stitch,
+    LiveWindowPin,
+    Print,
+    // Output (3)
+    Pin,
+    Save,
+    Copy,
+}
+
+impl ToolbarModuleId {
+    /// Complete canonical list of all capture toolbar modules in clean natural toolbar order.
+    pub const ALL: &'static [ToolbarModuleId] = &[
+        // Annotations (frequent first so MinimalDaily/FullPro sit in natural left-to-right order)
+        Self::RectEllipse,
+        Self::Arrow,
+        Self::Pencil,
+        Self::Highlighter,
+        Self::Text,
+        Self::Mosaic,
+        Self::SerialNumber,
+        Self::Eraser,
+        Self::Polyline,
+        Self::AutoMosaic,
+        Self::Spotlight,
+        Self::Magnifier,
+        Self::Watermark,
+        // History
+        Self::Undo,
+        Self::Redo,
+        Self::ClearAnnotations,
+        // AI & Recognition
+        Self::Ocr,
+        Self::Translate,
+        Self::TableOcr,
+        Self::FormulaOcr,
+        Self::DocumentOcr,
+        Self::QrCode,
+        // Advanced Tools
+        Self::LongShot,
+        Self::ScreenRecord,
+        Self::Stitch,
+        Self::LiveWindowPin,
+        Self::Print,
+        // Output
+        Self::Pin,
+        Self::Save,
+        Self::Copy,
+    ];
+
+    pub const fn display_name_zh(&self) -> &'static str {
+        match self {
+            Self::RectEllipse => "矩形 / 椭圆",
+            Self::Polyline => "折线",
+            Self::Arrow => "箭头",
+            Self::SerialNumber => "序号",
+            Self::Pencil => "画笔",
+            Self::Highlighter => "荧光笔",
+            Self::Mosaic => "马赛克 / 模糊",
+            Self::AutoMosaic => "自动隐私打码",
+            Self::Text => "文字",
+            Self::Eraser => "橡皮擦",
+            Self::Spotlight => "聚光灯",
+            Self::Magnifier => "放大镜标注",
+            Self::Watermark => "水印",
+            Self::Undo => "撤销",
+            Self::Redo => "重做",
+            Self::ClearAnnotations => "清空标注",
+            Self::Ocr => "文字识别 (OCR)",
+            Self::Translate => "截图翻译",
+            Self::TableOcr => "表格识别",
+            Self::FormulaOcr => "公式识别",
+            Self::DocumentOcr => "文档识别",
+            Self::QrCode => "二维码识别",
+            Self::LongShot => "滚动长截图",
+            Self::ScreenRecord => "录屏 / GIF",
+            Self::Stitch => "多图拼图",
+            Self::LiveWindowPin => "窗口实时贴图",
+            Self::Print => "打印",
+            Self::Pin => "贴图到屏幕",
+            Self::Save => "保存图片",
+            Self::Copy => "复制到剪贴板",
+        }
+    }
+
+    /// Compact 2–4 character Chinese label suitable for overflow popover tiles and badges.
+    pub const fn short_label_zh(&self) -> &'static str {
+        match self {
+            Self::RectEllipse => "矩形",
+            Self::Polyline => "折线",
+            Self::Arrow => "箭头",
+            Self::SerialNumber => "序号",
+            Self::Pencil => "画笔",
+            Self::Highlighter => "荧光笔",
+            Self::Mosaic => "马赛克",
+            Self::AutoMosaic => "隐私码",
+            Self::Text => "文字",
+            Self::Eraser => "橡皮擦",
+            Self::Spotlight => "聚光灯",
+            Self::Magnifier => "放大镜",
+            Self::Watermark => "水印",
+            Self::Undo => "撤销",
+            Self::Redo => "重做",
+            Self::ClearAnnotations => "清空",
+            Self::Ocr => "OCR",
+            Self::Translate => "翻译",
+            Self::TableOcr => "表格",
+            Self::FormulaOcr => "公式",
+            Self::DocumentOcr => "文档",
+            Self::QrCode => "扫码",
+            Self::LongShot => "长截图",
+            Self::ScreenRecord => "录屏",
+            Self::Stitch => "拼图",
+            Self::LiveWindowPin => "窗贴",
+            Self::Print => "打印",
+            Self::Pin => "贴图",
+            Self::Save => "保存",
+            Self::Copy => "复制",
+        }
+    }
+
+    pub const fn category_zh(&self) -> &'static str {
+        match self {
+            Self::RectEllipse
+            | Self::Polyline
+            | Self::Arrow
+            | Self::SerialNumber
+            | Self::Pencil
+            | Self::Highlighter
+            | Self::Mosaic
+            | Self::AutoMosaic
+            | Self::Text
+            | Self::Eraser
+            | Self::Spotlight
+            | Self::Magnifier
+            | Self::Watermark => "标注工具",
+            Self::Undo | Self::Redo | Self::ClearAnnotations => "历史操作",
+            Self::Ocr
+            | Self::Translate
+            | Self::TableOcr
+            | Self::FormulaOcr
+            | Self::DocumentOcr
+            | Self::QrCode => "识别与 AI",
+            Self::LongShot
+            | Self::ScreenRecord
+            | Self::Stitch
+            | Self::LiveWindowPin
+            | Self::Print => "进阶工具",
+            Self::Pin | Self::Save | Self::Copy => "输出操作",
+        }
+    }
+
+    /// Logical zone index for visual separator placement:
+    /// `0` = Annotations, `1` = History, `2` = AI & Recognition, `3` = Advanced Tools, `4` = Output.
+    pub const fn zone_index(&self) -> u8 {
+        match self {
+            Self::RectEllipse
+            | Self::Polyline
+            | Self::Arrow
+            | Self::SerialNumber
+            | Self::Pencil
+            | Self::Highlighter
+            | Self::Mosaic
+            | Self::AutoMosaic
+            | Self::Text
+            | Self::Eraser
+            | Self::Spotlight
+            | Self::Magnifier
+            | Self::Watermark => 0,
+            Self::Undo | Self::Redo | Self::ClearAnnotations => 1,
+            Self::Ocr
+            | Self::Translate
+            | Self::TableOcr
+            | Self::FormulaOcr
+            | Self::DocumentOcr
+            | Self::QrCode => 2,
+            Self::LongShot
+            | Self::ScreenRecord
+            | Self::Stitch
+            | Self::LiveWindowPin
+            | Self::Print => 3,
+            Self::Pin | Self::Save | Self::Copy => 4,
+        }
+    }
+
+    pub const fn hotkey_hint(&self) -> &'static str {
+        match self {
+            Self::RectEllipse => "Shift+1",
+            Self::Polyline => "Shift+2",
+            Self::Arrow => "Shift+3",
+            Self::SerialNumber => "Shift+4",
+            Self::Pencil => "Shift+5",
+            Self::Highlighter => "Shift+6",
+            Self::Mosaic => "Shift+7",
+            Self::AutoMosaic => "Shift+[",
+            Self::Text => "Shift+8",
+            Self::Eraser => "Shift+9",
+            Self::Spotlight => "Shift+0",
+            Self::Magnifier => "Shift+=",
+            Self::Watermark => "Shift+-",
+            Self::Undo => "Ctrl+Z",
+            Self::Redo => "Ctrl+Y",
+            Self::ClearAnnotations => "Ctrl+Shift+Z",
+            Self::Ocr => "Shift+C",
+            Self::Translate => "Ctrl+Q",
+            Self::TableOcr => "Shift+Q",
+            Self::FormulaOcr => "Shift+F",
+            Self::DocumentOcr => "Shift+E",
+            Self::QrCode => "Q",
+            Self::LongShot => "L",
+            Self::ScreenRecord => "G",
+            Self::Stitch => "Alt+D",
+            Self::LiveWindowPin => "Alt+W",
+            Self::Print => "Ctrl+P",
+            Self::Pin => "Ctrl+T",
+            Self::Save => "Ctrl+S",
+            Self::Copy => "Enter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ToolbarModuleVisibility {
+    #[default]
+    Visible,
+    InMoreMenu,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ToolbarPreset {
+    #[default]
+    MinimalDaily,
+    UltraClean,
+    FullPro,
+    Custom,
+}
+
+impl ToolbarPreset {
+    pub const fn display_name_zh(&self) -> &'static str {
+        match self {
+            Self::MinimalDaily => "极简日常",
+            Self::UltraClean => "极客精简",
+            Self::FullPro => "全能专业",
+            Self::Custom => "自定义",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ToolbarModuleEntry {
+    pub id: ToolbarModuleId,
+    pub visibility: ToolbarModuleVisibility,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolbarModulesConfig {
+    /// Continuous capture toolbar icon size in DIP (`16..=36`, default `22`).
+    pub icon_size_px: u8,
+    pub preset: ToolbarPreset,
+    pub modules: Vec<ToolbarModuleEntry>,
+}
+
+impl ToolbarModulesConfig {
+    pub const MIN_ICON_SIZE_PX: u8 = 16;
+    pub const MAX_ICON_SIZE_PX: u8 = 36;
+    pub const DEFAULT_ICON_SIZE_PX: u8 = 22;
+
+    const fn default_visibility_for(
+        preset: ToolbarPreset,
+        id: ToolbarModuleId,
+    ) -> ToolbarModuleVisibility {
+        match preset {
+            ToolbarPreset::MinimalDaily | ToolbarPreset::Custom => match id {
+                ToolbarModuleId::RectEllipse
+                | ToolbarModuleId::Arrow
+                | ToolbarModuleId::Pencil
+                | ToolbarModuleId::Text
+                | ToolbarModuleId::Mosaic
+                | ToolbarModuleId::SerialNumber
+                | ToolbarModuleId::Undo
+                | ToolbarModuleId::Redo
+                | ToolbarModuleId::Ocr
+                | ToolbarModuleId::Translate
+                | ToolbarModuleId::Pin
+                | ToolbarModuleId::Save
+                | ToolbarModuleId::Copy => ToolbarModuleVisibility::Visible,
+                _ => ToolbarModuleVisibility::InMoreMenu,
+            },
+            ToolbarPreset::UltraClean => match id {
+                ToolbarModuleId::RectEllipse
+                | ToolbarModuleId::Arrow
+                | ToolbarModuleId::Text
+                | ToolbarModuleId::Mosaic
+                | ToolbarModuleId::Undo
+                | ToolbarModuleId::Ocr
+                | ToolbarModuleId::Translate
+                | ToolbarModuleId::Pin
+                | ToolbarModuleId::Copy => ToolbarModuleVisibility::Visible,
+                _ => ToolbarModuleVisibility::InMoreMenu,
+            },
+            ToolbarPreset::FullPro => match id {
+                ToolbarModuleId::RectEllipse
+                | ToolbarModuleId::Arrow
+                | ToolbarModuleId::Pencil
+                | ToolbarModuleId::Highlighter
+                | ToolbarModuleId::Text
+                | ToolbarModuleId::Mosaic
+                | ToolbarModuleId::SerialNumber
+                | ToolbarModuleId::Eraser
+                | ToolbarModuleId::Undo
+                | ToolbarModuleId::Redo
+                | ToolbarModuleId::Ocr
+                | ToolbarModuleId::Translate
+                | ToolbarModuleId::TableOcr
+                | ToolbarModuleId::FormulaOcr
+                | ToolbarModuleId::DocumentOcr
+                | ToolbarModuleId::LongShot
+                | ToolbarModuleId::ScreenRecord
+                | ToolbarModuleId::Stitch
+                | ToolbarModuleId::Pin
+                | ToolbarModuleId::Save
+                | ToolbarModuleId::Copy => ToolbarModuleVisibility::Visible,
+                _ => ToolbarModuleVisibility::InMoreMenu,
+            },
+        }
+    }
+
+    pub fn for_preset(preset: ToolbarPreset) -> Self {
+        let modules = ToolbarModuleId::ALL
+            .iter()
+            .map(|&id| ToolbarModuleEntry {
+                id,
+                visibility: Self::default_visibility_for(preset, id),
+            })
+            .collect();
+        Self {
+            icon_size_px: Self::DEFAULT_ICON_SIZE_PX,
+            preset,
+            modules,
+        }
+    }
+
+    /// Returns a normalized module list guaranteeing every `ToolbarModuleId` appears
+    /// exactly once (preserving custom order/visibility and filling missing IDs cleanly).
+    pub fn normalized_modules(&self) -> Vec<ToolbarModuleEntry> {
+        let mut out = Vec::with_capacity(ToolbarModuleId::ALL.len());
+        let mut seen = [false; ToolbarModuleId::ALL.len()];
+        for &entry in &self.modules {
+            if let Some(pos) = ToolbarModuleId::ALL.iter().position(|&x| x == entry.id) {
+                if !seen[pos] {
+                    seen[pos] = true;
+                    out.push(entry);
+                }
+            }
+        }
+        for (idx, &id) in ToolbarModuleId::ALL.iter().enumerate() {
+            if !seen[idx] {
+                out.push(ToolbarModuleEntry {
+                    id,
+                    visibility: Self::default_visibility_for(self.preset, id),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn visibility_of(&self, id: ToolbarModuleId) -> ToolbarModuleVisibility {
+        self.modules
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.visibility)
+            .unwrap_or_else(|| Self::default_visibility_for(self.preset, id))
+    }
+
+    pub fn visible_modules(&self) -> Vec<ToolbarModuleId> {
+        self.normalized_modules()
+            .into_iter()
+            .filter(|e| e.visibility == ToolbarModuleVisibility::Visible)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    pub fn more_menu_modules(&self) -> Vec<ToolbarModuleId> {
+        self.normalized_modules()
+            .into_iter()
+            .filter(|e| e.visibility == ToolbarModuleVisibility::InMoreMenu)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    pub fn set_visibility(&mut self, id: ToolbarModuleId, vis: ToolbarModuleVisibility) {
+        self.modules = self.normalized_modules();
+        if let Some(entry) = self.modules.iter_mut().find(|e| e.id == id) {
+            entry.visibility = vis;
+        }
+        self.preset = ToolbarPreset::Custom;
+    }
+
+    pub fn move_module(&mut self, id: ToolbarModuleId, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        self.modules = self.normalized_modules();
+        let Some(idx) = self.modules.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        let max_idx = self.modules.len().saturating_sub(1) as isize;
+        let target = (idx as isize + delta).clamp(0, max_idx) as usize;
+        if target == idx {
+            return false;
+        }
+        let entry = self.modules.remove(idx);
+        self.modules.insert(target, entry);
+        self.preset = ToolbarPreset::Custom;
+        true
+    }
+
+    /// Reorders `id` by `delta` relative to sibling modules sharing the same `zone_index()`.
+    pub fn move_module_within_category(&mut self, id: ToolbarModuleId, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        self.modules = self.normalized_modules();
+        let zone = id.zone_index();
+        let group_positions: Vec<usize> = self
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.id.zone_index() == zone)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(pos_in_group) = group_positions
+            .iter()
+            .position(|&i| self.modules[i].id == id)
+        else {
+            return false;
+        };
+        let target_in_group = (pos_in_group as isize + delta)
+            .clamp(0, group_positions.len().saturating_sub(1) as isize)
+            as usize;
+        if target_in_group == pos_in_group {
+            return false;
+        }
+        self.modules
+            .swap(group_positions[pos_in_group], group_positions[target_in_group]);
+        self.preset = ToolbarPreset::Custom;
+        true
+    }
+
+    pub fn apply_preset(&mut self, preset: ToolbarPreset) {
+        self.preset = preset;
+        if preset == ToolbarPreset::Custom {
+            self.modules = self.normalized_modules();
+        } else {
+            self.modules = Self::for_preset(preset).modules;
+        }
+        self.icon_size_px = self
+            .icon_size_px
+            .clamp(Self::MIN_ICON_SIZE_PX, Self::MAX_ICON_SIZE_PX);
+    }
+
+    pub fn clamped_icon_size(&self) -> f32 {
+        self.icon_size_px
+            .clamp(Self::MIN_ICON_SIZE_PX, Self::MAX_ICON_SIZE_PX) as f32
+    }
+
+    pub fn set_icon_size_px(&mut self, px: u8) {
+        self.icon_size_px = px.clamp(Self::MIN_ICON_SIZE_PX, Self::MAX_ICON_SIZE_PX);
+    }
+
+    pub const fn icon_size_px_for_tier(tier: SizeTier) -> u8 {
+        match tier {
+            SizeTier::Small => 18,
+            SizeTier::Medium => Self::DEFAULT_ICON_SIZE_PX,
+            SizeTier::Large => 26,
+        }
+    }
+
+    pub const fn nearest_size_tier(&self) -> SizeTier {
+        let px = if self.icon_size_px < Self::MIN_ICON_SIZE_PX {
+            Self::MIN_ICON_SIZE_PX
+        } else if self.icon_size_px > Self::MAX_ICON_SIZE_PX {
+            Self::MAX_ICON_SIZE_PX
+        } else {
+            self.icon_size_px
+        };
+        if px <= 19 {
+            SizeTier::Small
+        } else if px <= 24 {
+            SizeTier::Medium
+        } else {
+            SizeTier::Large
+        }
+    }
+}
+
+impl Default for ToolbarModulesConfig {
+    fn default() -> Self {
+        Self::for_preset(ToolbarPreset::MinimalDaily)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScreenshotSettings {
@@ -561,6 +1094,8 @@ pub struct ScreenshotSettings {
     pub long_shot: LongShotConfig,
     pub recorder: RecorderPreferences,
     pub custom_presets: Vec<CustomCapturePreset>,
+    #[serde(default)]
+    pub toolbar_modules: ToolbarModulesConfig,
 }
 
 impl Default for ScreenshotSettings {
@@ -588,13 +1123,14 @@ impl Default for ScreenshotSettings {
             middle_click_action: ShotAction::Pin,
             wheel_action: CaptureWheelAction::SwitchElementHierarchy,
             hdpi_copy_downscale_percent: None,
-            show_secondary_toolbar: true,
+            show_secondary_toolbar: false,
             capture_engine: CaptureEngineMode::Auto,
             hdr_filter: HdrFilterMode::Standard,
             polyline_corner_radius: 5,
             long_shot: LongShotConfig::default(),
             recorder: RecorderPreferences::default(),
             custom_presets: CustomCapturePreset::built_in_presets(),
+            toolbar_modules: ToolbarModulesConfig::default(),
         }
     }
 }
@@ -2309,6 +2845,17 @@ impl AppConfig {
         toml::from_str(s)
     }
 
+    /// Keep `appearance.toolbar_icon_size` aligned with `screenshot.toolbar_modules.icon_size_px`.
+    pub fn sync_toolbar_icon_size_from_px(&mut self) {
+        self.appearance.toolbar_icon_size = self.screenshot.toolbar_modules.nearest_size_tier();
+    }
+
+    /// Keep `screenshot.toolbar_modules.icon_size_px` aligned when `appearance.toolbar_icon_size` changes.
+    pub fn sync_toolbar_icon_size_from_tier(&mut self) {
+        let px = ToolbarModulesConfig::icon_size_px_for_tier(self.appearance.toolbar_icon_size);
+        self.screenshot.toolbar_modules.set_icon_size_px(px);
+    }
+
     /// Export ONLY portable keys that differ from `AppConfig::default()` as a JSON patch
     /// (`.swiftconf` / `.pixconf` incremental export semantics).
     pub fn export_portable_diff_json(&self) -> Result<String, serde_json::Error> {
@@ -2646,5 +3193,161 @@ disable_in_fullscreen_games = false
         assert_eq!(t.provider_kind(), TranslationProviderKind::CustomHttp);
         assert_eq!(t.api_endpoint(), "https://example.com/translate");
         assert_eq!(t.api_key(), "secret-tok");
+    }
+
+    #[test]
+    fn toolbar_modules_presets_normalization_reorder_and_size_clamp() {
+        // Default = MinimalDaily, 22px, show_secondary_toolbar = false
+        let cfg = AppConfig::default();
+        assert!(!cfg.screenshot.show_secondary_toolbar);
+        let tm = &cfg.screenshot.toolbar_modules;
+        assert_eq!(tm.preset, ToolbarPreset::MinimalDaily);
+        assert_eq!(tm.icon_size_px, 22);
+        assert_eq!(tm.clamped_icon_size(), 22.0);
+        assert_eq!(ToolbarModuleId::ALL.len(), 30);
+
+        let minimal_visible = tm.visible_modules();
+        assert_eq!(
+            minimal_visible,
+            vec![
+                ToolbarModuleId::RectEllipse,
+                ToolbarModuleId::Arrow,
+                ToolbarModuleId::Pencil,
+                ToolbarModuleId::Text,
+                ToolbarModuleId::Mosaic,
+                ToolbarModuleId::SerialNumber,
+                ToolbarModuleId::Undo,
+                ToolbarModuleId::Redo,
+                ToolbarModuleId::Ocr,
+                ToolbarModuleId::Translate,
+                ToolbarModuleId::Pin,
+                ToolbarModuleId::Save,
+                ToolbarModuleId::Copy,
+            ]
+        );
+        assert_eq!(tm.more_menu_modules().len(), 17);
+
+        // UltraClean preset
+        let ultra = ToolbarModulesConfig::for_preset(ToolbarPreset::UltraClean);
+        assert_eq!(
+            ultra.visible_modules(),
+            vec![
+                ToolbarModuleId::RectEllipse,
+                ToolbarModuleId::Arrow,
+                ToolbarModuleId::Text,
+                ToolbarModuleId::Mosaic,
+                ToolbarModuleId::Undo,
+                ToolbarModuleId::Ocr,
+                ToolbarModuleId::Translate,
+                ToolbarModuleId::Pin,
+                ToolbarModuleId::Copy,
+            ]
+        );
+        assert_eq!(ultra.more_menu_modules().len(), 21);
+
+        // FullPro preset
+        let pro = ToolbarModulesConfig::for_preset(ToolbarPreset::FullPro);
+        assert_eq!(pro.visible_modules().len(), 21);
+        assert_eq!(pro.more_menu_modules().len(), 9);
+        assert!(pro.visible_modules().contains(&ToolbarModuleId::LongShot));
+        assert!(pro.visible_modules().contains(&ToolbarModuleId::ScreenRecord));
+        assert!(pro.visible_modules().contains(&ToolbarModuleId::TableOcr));
+        assert!(pro.visible_modules().contains(&ToolbarModuleId::Stitch));
+
+        // Normalization guarantees every ToolbarModuleId appears exactly once
+        let partial = ToolbarModulesConfig {
+            icon_size_px: 50,
+            preset: ToolbarPreset::MinimalDaily,
+            modules: vec![
+                ToolbarModuleEntry {
+                    id: ToolbarModuleId::Copy,
+                    visibility: ToolbarModuleVisibility::Hidden,
+                },
+                ToolbarModuleEntry {
+                    id: ToolbarModuleId::Copy,
+                    visibility: ToolbarModuleVisibility::Visible,
+                },
+            ],
+        };
+        let norm = partial.normalized_modules();
+        assert_eq!(norm.len(), ToolbarModuleId::ALL.len());
+        assert_eq!(norm[0].id, ToolbarModuleId::Copy);
+        assert_eq!(norm[0].visibility, ToolbarModuleVisibility::Hidden);
+        assert_eq!(
+            norm.iter().filter(|e| e.id == ToolbarModuleId::Copy).count(),
+            1
+        );
+        for &id in ToolbarModuleId::ALL {
+            assert_eq!(norm.iter().filter(|e| e.id == id).count(), 1);
+            assert!(!id.display_name_zh().is_empty());
+            assert!(!id.short_label_zh().is_empty());
+            assert!(!id.category_zh().is_empty());
+            assert!(!id.hotkey_hint().is_empty());
+        }
+
+        // Clamping icon size to 16..=36
+        assert_eq!(partial.clamped_icon_size(), 36.0);
+        let mut sized = ToolbarModulesConfig::default();
+        sized.icon_size_px = 4;
+        assert_eq!(sized.clamped_icon_size(), 16.0);
+        sized.set_icon_size_px(99);
+        assert_eq!(sized.icon_size_px, 36);
+        sized.set_icon_size_px(8);
+        assert_eq!(sized.icon_size_px, 16);
+
+        // Visibility edits, reorder, and apply_preset (preserving icon size)
+        let mut custom = ToolbarModulesConfig::default();
+        custom.set_icon_size_px(28);
+        custom.set_visibility(ToolbarModuleId::Watermark, ToolbarModuleVisibility::Visible);
+        assert_eq!(custom.preset, ToolbarPreset::Custom);
+        assert_eq!(
+            custom.visibility_of(ToolbarModuleId::Watermark),
+            ToolbarModuleVisibility::Visible
+        );
+        let old_idx = custom
+            .modules
+            .iter()
+            .position(|e| e.id == ToolbarModuleId::Arrow)
+            .unwrap();
+        assert!(custom.move_module(ToolbarModuleId::Arrow, -1));
+        let new_idx = custom
+            .modules
+            .iter()
+            .position(|e| e.id == ToolbarModuleId::Arrow)
+            .unwrap();
+        assert_eq!(new_idx, old_idx - 1);
+
+        custom.apply_preset(ToolbarPreset::UltraClean);
+        assert_eq!(custom.preset, ToolbarPreset::UltraClean);
+        assert_eq!(custom.icon_size_px, 28);
+        assert_eq!(
+            custom.visibility_of(ToolbarModuleId::Watermark),
+            ToolbarModuleVisibility::InMoreMenu
+        );
+
+        // Full TOML roundtrip & backward-compat legacy TOML
+        let mut full_cfg = AppConfig::default();
+        full_cfg.screenshot.toolbar_modules.set_icon_size_px(26);
+        full_cfg.sync_toolbar_icon_size_from_px();
+        assert_eq!(full_cfg.appearance.toolbar_icon_size, SizeTier::Large);
+        let toml_text = full_cfg.to_toml_string().unwrap();
+        let reparsed = AppConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(
+            reparsed.screenshot.toolbar_modules,
+            full_cfg.screenshot.toolbar_modules
+        );
+
+        let legacy_no_toolbar = r#"
+[screenshot]
+show_info_bar = false
+"#;
+        let legacy_parsed = AppConfig::from_toml_str(legacy_no_toolbar).unwrap();
+        assert!(!legacy_parsed.screenshot.show_info_bar);
+        assert!(!legacy_parsed.screenshot.show_secondary_toolbar);
+        assert_eq!(legacy_parsed.screenshot.toolbar_modules.icon_size_px, 22);
+        assert_eq!(
+            legacy_parsed.screenshot.toolbar_modules.preset,
+            ToolbarPreset::MinimalDaily
+        );
     }
 }

@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6, DXGI_ERROR_NOT_FOUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS,
-    HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromRect, DEVMODEW,
+    ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
@@ -297,6 +297,40 @@ pub fn enumerate_virtual_desktop() -> Result<VirtualDesktop, CaptureError> {
 /// Resolve the live Win32 `HMONITOR` handle matching a `MonitorInfo` (for WGC monitor fallback).
 pub(crate) fn find_hmonitor_for_monitor(target: &MonitorInfo) -> Option<HMONITOR> {
     let _dpi_guard = DpiAwarenessGuard::per_monitor_v2();
+
+    // O(1) fast path (< 0.01 ms): resolve HMONITOR directly from physical bounds without
+    // re-enumerating all monitors, DPIs, and display settings.
+    let rect = RECT {
+        left: target.bounds.left(),
+        top: target.bounds.top(),
+        right: target.bounds.right(),
+        bottom: target.bounds.bottom(),
+    };
+    let fast_hmon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+    if !fast_hmon.is_invalid() {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe {
+            GetMonitorInfoW(
+                fast_hmon,
+                &mut info.monitorInfo as *mut windows::Win32::Graphics::Gdi::MONITORINFO,
+            )
+            .as_bool()
+        } {
+            let name_len = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let dev_name = String::from_utf16_lossy(&info.szDevice[..name_len]);
+            let rc = info.monitorInfo.rcMonitor;
+            let bounds = PhysicalRect::from_ltrb(rc.left, rc.top, rc.right, rc.bottom);
+            if dev_name.eq_ignore_ascii_case(&target.device_name) || bounds == target.bounds {
+                return Some(fast_hmon);
+            }
+        }
+    }
+
     let mut raw_monitors: Vec<RawWin32Monitor> = Vec::with_capacity(8);
     let ok = unsafe {
         EnumDisplayMonitors(

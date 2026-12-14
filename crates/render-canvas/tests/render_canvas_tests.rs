@@ -1968,7 +1968,16 @@ fn standalone_shift_guard_builtin_shortcuts_stitch_and_outcome_effects() {
     fx_st.handle_mouse_down(effect_btn, KeyMods::default()); // None -> Shadow
     assert!(matches!(fx_st.frame_effect, Some(CaptureFrameEffect::Shadow { .. })));
 
-    // Click toolbar "拼图" button -> ShotAction::Stitch + corner_radius + frame_effect in OverlayOutcome!
+    // Open `···` Liquid Glass overflow popover and click "拼图" tile -> ShotAction::Stitch + corner_radius + frame_effect!
+    let more_btn = fx_st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::ToggleSecondaryDrawer)
+        .unwrap()
+        .bounds
+        .center();
+    fx_st.handle_mouse_down(more_btn, KeyMods::default());
     let stitch_btn = fx_st
         .toolbar_layout
         .buttons
@@ -3540,4 +3549,594 @@ fn esc_aborts_inflight_drag_without_leaving_stray_rect_or_exiting() {
     );
     assert!(!ann_st.cancelled);
     assert_eq!(ann_st.scene.items.iter().find(|i| i.id == geo_id).unwrap(), &geo_before);
+}
+
+// ============================================================================
+// 20. Modular Resizable Toolbar, `···` Popover Hit-Testing & Live Icon Sizing
+// ============================================================================
+
+#[test]
+fn modular_toolbar_presets_custom_visibility_and_reordering() {
+    use core_types::config::{ToolbarModuleId, ToolbarModuleVisibility, ToolbarPreset};
+
+    let (_, desktop, _) = make_single_hd_desktop();
+    let sel = CaptureRegion::from_rect(PhysicalRect::new(240, 140, 900, 320));
+
+    // 1. MinimalDaily default: 13 visible modules + `···` = 14 primary buttons, 3 zone dividers, 17 `InMoreMenu` tiles
+    let mut cfg = AppConfig::default();
+    assert_eq!(cfg.screenshot.toolbar_modules.preset, ToolbarPreset::MinimalDaily);
+    assert_eq!(cfg.screenshot.toolbar_modules.icon_size_px, 22);
+    let mut st = OverlayState::new(cfg.clone(), desktop.clone(), Some(sel.clone()), None);
+    assert!(!st.show_secondary_drawer, "··· popover must start collapsed by default");
+    assert_eq!(st.toolbar_layout.buttons.len(), 14, "MinimalDaily = 13 visible + ···");
+    assert_eq!(st.toolbar_layout.primary_dividers.len(), 3);
+    assert_eq!(st.toolbar_layout.primary_bar.height, 48, "22px icon -> 38px cell + 10px = 48 DIP");
+    let first_btn = &st.toolbar_layout.buttons[0];
+    assert_eq!(first_btn.bounds.width, 38);
+    assert_eq!(first_btn.bounds.height, 38);
+
+    // Open `···` popover -> 17 InMoreMenu tiles + [−] + [+] + [⚙ 定制模块] = 20 extra buttons
+    st.execute_toolbar_command(ToolbarCommand::ToggleSecondaryDrawer);
+    assert!(st.toolbar_layout.more_popover.is_some());
+    assert!(st.toolbar_layout.more_popover_caret_x.is_some());
+    let tile_count = st.toolbar_layout.buttons.iter().filter(|b| b.is_tile_button).count();
+    assert_eq!(tile_count, 17, "MinimalDaily must tuck 17 modules cleanly inside ··· popover");
+
+    // 2. UltraClean preset: 9 visible + `···` = 10 primary buttons, 21 InMoreMenu tiles
+    cfg.screenshot.toolbar_modules.apply_preset(ToolbarPreset::UltraClean);
+    let mut ultra = OverlayState::new(cfg.clone(), desktop.clone(), Some(sel.clone()), None);
+    assert_eq!(ultra.toolbar_layout.buttons.len(), 10);
+    ultra.execute_toolbar_command(ToolbarCommand::ToggleSecondaryDrawer);
+    assert_eq!(
+        ultra.toolbar_layout.buttons.iter().filter(|b| b.is_tile_button).count(),
+        21
+    );
+
+    // 3. FullPro preset: 21 visible + `···` = 22 primary buttons, 9 InMoreMenu tiles
+    cfg.screenshot.toolbar_modules.apply_preset(ToolbarPreset::FullPro);
+    let mut full = OverlayState::new(cfg.clone(), desktop.clone(), Some(sel.clone()), None);
+    assert_eq!(full.toolbar_layout.buttons.len(), 22);
+    full.execute_toolbar_command(ToolbarCommand::ToggleSecondaryDrawer);
+    assert_eq!(
+        full.toolbar_layout.buttons.iter().filter(|b| b.is_tile_button).count(),
+        9
+    );
+
+    // 4. Custom visibility (`Hidden`) & custom module reordering
+    let mut custom_cfg = AppConfig::default();
+    custom_cfg
+        .screenshot
+        .toolbar_modules
+        .set_visibility(ToolbarModuleId::Translate, ToolbarModuleVisibility::Hidden);
+    custom_cfg
+        .screenshot
+        .toolbar_modules
+        .set_visibility(ToolbarModuleId::Print, ToolbarModuleVisibility::Hidden);
+    // Move Arrow ahead of RectEllipse
+    assert!(custom_cfg
+        .screenshot
+        .toolbar_modules
+        .move_module(ToolbarModuleId::Arrow, -1));
+    let mut cst = OverlayState::new(custom_cfg, desktop, Some(sel), None);
+    cst.execute_toolbar_command(ToolbarCommand::ToggleSecondaryDrawer);
+    assert!(
+        !cst.toolbar_layout
+            .buttons
+            .iter()
+            .any(|b| b.module_id == Some(ToolbarModuleId::Translate)),
+        "Hidden module must be absent from primary bar AND ··· popover"
+    );
+    assert!(
+        !cst.toolbar_layout
+            .buttons
+            .iter()
+            .any(|b| b.module_id == Some(ToolbarModuleId::Print)),
+        "Hidden overflow module must be absent from ··· popover"
+    );
+    let arrow_x = cst
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.module_id == Some(ToolbarModuleId::Arrow))
+        .unwrap()
+        .bounds
+        .left();
+    let rect_x = cst
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.module_id == Some(ToolbarModuleId::RectEllipse))
+        .unwrap()
+        .bounds
+        .left();
+    assert!(
+        arrow_x < rect_x,
+        "Custom module order must reflect directly in primary toolbar X layout"
+    );
+}
+
+#[test]
+fn more_popover_hit_testing_live_icon_sizing_and_open_toolbar_settings() {
+    let (_, desktop, _) = make_single_hd_desktop();
+    let sel = CaptureRegion::from_rect(PhysicalRect::new(200, 120, 960, 280));
+    let mut st = OverlayState::new(AppConfig::default(), desktop, Some(sel), None);
+
+    // 1. Click `···` button to open Liquid Glass overflow popover
+    let more_pt = st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::ToggleSecondaryDrawer)
+        .unwrap()
+        .bounds
+        .center();
+    st.handle_mouse_down(more_pt, KeyMods::default());
+    assert!(st.show_secondary_drawer);
+    assert!(st.toolbar_layout.more_popover.is_some());
+
+    // 2. Click `[+]` repeatedly to reach 36px max (keeps popover OPEN, scales cell_w = icon_px + 16!)
+    for expected in (24u8..=36u8).step_by(2) {
+        let plus_pt = st
+            .toolbar_layout
+            .buttons
+            .iter()
+            .find(|b| b.command == ToolbarCommand::AdjustToolbarIconSize(2))
+            .unwrap()
+            .bounds
+            .center();
+        st.handle_mouse_down(plus_pt, KeyMods::default());
+        assert!(st.show_secondary_drawer, "[+] must keep ··· popover open for rapid sizing");
+        assert_eq!(st.config.screenshot.toolbar_modules.icon_size_px, expected);
+        assert_eq!(st.updated_toolbar_icon_size, Some(expected));
+        assert_eq!(
+            st.toolbar_layout.buttons[0].bounds.width,
+            (expected as u32) + 16
+        );
+        assert_eq!(
+            st.toolbar_layout.primary_bar.height,
+            (expected as u32) + 16 + 10
+        );
+    }
+    // At 36px, `[+]` button must be disabled
+    let plus_at_max = st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::AdjustToolbarIconSize(2))
+        .unwrap();
+    assert!(!plus_at_max.enabled);
+
+    // 3. Click `[−]` down to 16px min
+    for expected in (16u8..=34u8).rev().step_by(2) {
+        let minus_pt = st
+            .toolbar_layout
+            .buttons
+            .iter()
+            .find(|b| b.command == ToolbarCommand::AdjustToolbarIconSize(-2))
+            .unwrap()
+            .bounds
+            .center();
+        st.handle_mouse_down(minus_pt, KeyMods::default());
+        assert_eq!(st.config.screenshot.toolbar_modules.icon_size_px, expected);
+        assert_eq!(st.toolbar_layout.buttons[0].bounds.width, (expected as u32) + 16);
+    }
+    let minus_at_min = st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::AdjustToolbarIconSize(-2))
+        .unwrap();
+    assert!(!minus_at_min.enabled);
+
+    // Bump back to 28px and click an `InMoreMenu` annotation tile (Highlighter) -> activates & closes popover!
+    for _ in 0..6 {
+        let plus_pt = st
+            .toolbar_layout
+            .buttons
+            .iter()
+            .find(|b| b.command == ToolbarCommand::AdjustToolbarIconSize(2))
+            .unwrap()
+            .bounds
+            .center();
+        st.handle_mouse_down(plus_pt, KeyMods::default());
+    }
+    assert_eq!(st.updated_toolbar_icon_size, Some(28));
+
+    let hl_tile_pt = st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::SelectTool(AnnotationToolKind::Highlighter))
+        .unwrap()
+        .bounds
+        .center();
+    st.handle_mouse_down(hl_tile_pt, KeyMods::default());
+    assert_eq!(st.tool_style.active_tool, Some(AnnotationToolKind::Highlighter));
+    assert!(
+        !st.show_secondary_drawer,
+        "Clicking a tool tile inside ··· popover must auto-close the popover!"
+    );
+
+    // 4. Re-open `···` popover and click `⚙ 定制模块` -> exits with ShotAction::OpenToolbarSettings + persisted icon size!
+    let more_pt2 = st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::ToggleSecondaryDrawer)
+        .unwrap()
+        .bounds
+        .center();
+    st.handle_mouse_down(more_pt2, KeyMods::default());
+    let cfg_pt = st
+        .toolbar_layout
+        .buttons
+        .iter()
+        .find(|b| b.command == ToolbarCommand::OpenToolbarSettings)
+        .unwrap()
+        .bounds
+        .center();
+    st.handle_mouse_down(cfg_pt, KeyMods::default());
+    let outcome = st
+        .outcome
+        .expect("Clicking ⚙ 定制模块 must emit OverlayOutcome");
+    assert_eq!(outcome.action, ShotAction::OpenToolbarSettings);
+    assert_eq!(outcome.updated_toolbar_icon_size, Some(28));
+}
+
+// ============================================================================
+// 21. Ship-Grade Zero-Lag Invariants: Zero-Clone Live Preview, 0ms Layer-1 Hover,
+//     Async Auto-Mosaic, Reusable GPU Blur/Multiply Scratch Bitmaps & Preview PNG
+// ============================================================================
+
+#[test]
+fn zero_clone_live_preview_zero_ema_tip_lag_and_deferred_single_toolbar_recompute() {
+    use render_canvas::LivePreviewRef;
+
+    let (_, desktop, _) = make_single_hd_desktop();
+    let sel = PhysicalRect::new(100, 100, 800, 500);
+    let mut st = OverlayState::new(
+        AppConfig::default(),
+        desktop,
+        Some(CaptureRegion::from_rect(sel)),
+        None,
+    );
+    st.select_tool(AnnotationToolKind::Pencil);
+    assert!(!st.has_active_draw_preview());
+
+    // Begin Pencil drag and trace rapid zigzag points
+    st.handle_mouse_down(PhysicalPoint::new(150, 150), KeyMods::default());
+    for i in 1..=25 {
+        st.handle_mouse_move(
+            PhysicalPoint::new(150 + i * 12, 150 + (i % 3) * 14),
+            KeyMods::default(),
+        );
+    }
+    let final_mouse = PhysicalPoint::new(520, 260);
+    st.handle_mouse_move(final_mouse, KeyMods::default());
+    assert!(st.has_active_draw_preview());
+
+    // Zero-copy LivePreviewRef must borrow the internal slice directly (pointer stability across calls!)
+    // AND expose exact cursor pixel as `live_tip` (ZERO EMA tip lag!)
+    let (ptr1, len1, tip1, last_ema) = match st.live_preview_ref() {
+        Some(LivePreviewRef::Pencil {
+            points, live_tip, ..
+        }) => (points.as_ptr(), points.len(), live_tip, *points.last().unwrap()),
+        _ => panic!("Expected borrowed LivePreviewRef::Pencil"),
+    };
+    let ptr2 = match st.live_preview_ref() {
+        Some(LivePreviewRef::Pencil { points, .. }) => points.as_ptr(),
+        _ => panic!("Expected borrowed LivePreviewRef::Pencil"),
+    };
+    assert_eq!(ptr1, ptr2, "live_preview_ref() must borrow internal Vec without cloning!");
+    assert!(len1 >= 10);
+    assert_eq!(tip1, PointF::new((final_mouse.x - sel.x) as f32, (final_mouse.y - sel.y) as f32));
+    assert!(
+        last_ema.distance_to(tip1) > 1.0,
+        "EMA interior point lags during rapid sweep, proving live_tip eliminates visual tip lag!"
+    );
+
+    // Releasing finishes the stroke at the exact cursor pixel
+    st.handle_mouse_up(final_mouse, KeyMods::default());
+    assert!(!st.has_active_draw_preview());
+
+    // Deferred toolbar recompute inside high-frequency selection drag burst
+    st.select_tool(AnnotationToolKind::Pencil); // toggle tool off so dragging moves selection
+    st.defer_toolbar_recompute = true;
+    let initial_bar = st.toolbar_layout.primary_bar;
+    st.handle_mouse_down(PhysicalPoint::new(300, 300), KeyMods::default());
+    for step in 1..=64 {
+        st.handle_mouse_move(PhysicalPoint::new(300 + step * 2, 300 + step), KeyMods::default());
+    }
+    // Toolbar layout stayed untouched during the 64-message burst (0 wasted layouts!)
+    assert_eq!(st.toolbar_layout.primary_bar, initial_bar);
+    // Single flush updates toolbar ONCE for the latest exact selection!
+    assert!(st.flush_toolbar_if_dirty());
+    assert_ne!(st.toolbar_layout.primary_bar, initial_bar);
+    assert!(!st.flush_toolbar_if_dirty());
+}
+
+#[test]
+fn zero_ms_layer1_hover_responsiveness_and_async_auto_mosaic_nonblocking() {
+    struct CountingAsyncHost {
+        hover_calls: usize,
+        sync_auto_mosaic_calls: usize,
+        async_auto_mosaic_calls: usize,
+        last_seq: u64,
+    }
+    impl OverlayHost for CountingAsyncHost {
+        fn detect_ui_element(
+            &mut self,
+            pt: PhysicalPoint,
+            _mode: UiDetectionMode,
+        ) -> Option<Vec<PhysicalRect>> {
+            self.hover_calls += 1;
+            Some(vec![PhysicalRect::new(pt.x - 40, pt.y - 30, 180, 120)])
+        }
+        fn detect_auto_mosaic(&mut self, _crop: &RgbaFrame) -> Vec<PrivacyDetection> {
+            self.sync_auto_mosaic_calls += 1;
+            Vec::new()
+        }
+        fn request_async_auto_mosaic(
+            &mut self,
+            seq: u64,
+            _crop: RgbaFrame,
+            _notify_hwnd: isize,
+        ) -> bool {
+            self.async_auto_mosaic_calls += 1;
+            self.last_seq = seq;
+            true
+        }
+    }
+
+    let (_, desktop, frames) = make_single_hd_desktop();
+    let mut cfg = AppConfig::default();
+    cfg.appearance.selection_switch_animation = false; // instant 0ms snap mode
+    let mut st = OverlayState::new(cfg, desktop, None, None);
+    let mut host = CountingAsyncHost {
+        hover_calls: 0,
+        sync_auto_mosaic_calls: 0,
+        async_auto_mosaic_calls: 0,
+        last_seq: 0,
+    };
+
+    // Rapid 20-move sweep in < 1 ms with `throttle = true`: MUST run all 20 Layer-1 queries (0 ms cap!)
+    for i in 0..20 {
+        let pt = PhysicalPoint::new(200 + i * 15, 220 + i * 5);
+        assert!(st.update_hover_detection_with_host(pt, &mut host, true));
+        assert_eq!(st.hover_rect, Some(PhysicalRect::new(pt.x - 40, pt.y - 30, 180, 120)));
+        assert_eq!(
+            st.visual_hover_rect,
+            Some(RectF::new((pt.x - 40) as f32, (pt.y - 30) as f32, 180.0, 120.0))
+        );
+    }
+    assert_eq!(host.hover_calls, 20, "Layer-1 hover must respond at full native rate (0 ms throttle)!");
+
+    // Identical stationary pixel with `throttle = true` is cleanly skipped
+    let same_pt = PhysicalPoint::new(200 + 19 * 15, 220 + 19 * 5);
+    assert!(!st.update_hover_detection_with_host(same_pt, &mut host, true));
+    assert_eq!(host.hover_calls, 20);
+
+    // Async Auto-Mosaic (`WM_APP_AUTOMOSAIC_READY`): NEVER blocks on sync `detect_auto_mosaic` when notify_hwnd != 0!
+    let sel = PhysicalRect::new(100, 100, 320, 200);
+    st.region = CaptureRegion::from_rect(sel);
+    st.notify_hwnd = 0x1234;
+    assert!(st.run_auto_mosaic_with_host(&mut host, &frames));
+    assert_eq!(host.async_auto_mosaic_calls, 1);
+    assert_eq!(host.sync_auto_mosaic_calls, 0);
+
+    // Stale seq ignored; matching seq applied cleanly!
+    let fake_det = vec![PrivacyDetection {
+        id: 1,
+        kind: PrivacyKind::Phone,
+        bounds: RectF::new(12.0, 12.0, 96.0, 24.0),
+        group_key: Some("phone".into()),
+        masked: true,
+    }];
+    assert!(!st.apply_async_auto_mosaic(host.last_seq + 99, fake_det.clone()));
+    assert!(st.scene.items.is_empty());
+    assert!(st.apply_async_auto_mosaic(host.last_seq, fake_det));
+    assert_eq!(st.scene.items.len(), 1);
+    assert!(matches!(st.scene.items[0].kind, AnnotationKind::AutoMosaic(_)));
+}
+
+#[test]
+fn gpu_scratch_bitmap_reuse_for_live_blur_and_multiply_plus_toolbar_preview_png() {
+    use render_canvas::gpu_annot::{prepare_scene_gpu_caches, render_scene_gpu, LivePreviewRef};
+    use render_canvas::{render_toolbar_preview_png, MonitorRenderCache};
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
+    };
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    // 1. Verify zero per-move GPU bitmap reallocations during 20 live GaussianBlur & Multiply drags!
+    let mut gpu = GpuContext::new_lazy();
+    gpu.ensure_initialized().expect("GpuContext init");
+    let d2d = gpu.d2d1_context().unwrap().clone();
+    let factory = gpu.d2d1_factory().unwrap().clone();
+    let dwrite = gpu.dwrite_factory().unwrap().clone();
+
+    let w = 640u32;
+    let h = 480u32;
+    let mon = MonitorInfo {
+        id: 1,
+        device_name: r"\\.\DISPLAY1".into(),
+        adapter_index: 0,
+        output_index: 0,
+        bounds: PhysicalRect::new(0, 0, w, h),
+        work_area: PhysicalRect::new(0, 0, w, h),
+        dpi_x: 96,
+        dpi_y: 96,
+        is_primary: true,
+        is_hdr: false,
+        refresh_hz: 60,
+    };
+    let sel = PhysicalRect::new(20, 20, 560, 400);
+    let scene = AnnotationScene::default();
+    let bgra = vec![128u8; (w * h * 4) as usize];
+    let src_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    let tgt_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    let frozen_bmp = unsafe {
+        d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr().cast()), w * 4, &src_props)
+            .unwrap()
+    };
+    let target_bmp = unsafe {
+        d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &tgt_props)
+            .unwrap()
+    };
+    let mut cache = MonitorRenderCache::new(&d2d).unwrap();
+
+    let mut allocs_after_first = 0u32;
+    for step in 0..20 {
+        let end_x = 120.0 + (step as f32) * 4.0; // stays within initial 256px scratch bucket!
+        let blur_prev = LivePreviewRef::Owned(AnnotationKind::Mosaic(MosaicAnnotation {
+            region: MosaicRegion::Rect {
+                bounds: RectF::new(20.0, 20.0, end_x, 120.0),
+                corner_radius: 4.0,
+                rotation_deg: 0.0,
+            },
+            effect: MosaicEffect::GaussianBlur,
+            strength: 45,
+        }));
+        prepare_scene_gpu_caches(
+            &d2d, &target_bmp, &dwrite, &mut cache, &frozen_bmp, &mon, sel, &scene, Some(&blur_prev), None,
+        );
+        unsafe {
+            d2d.SetTarget(&target_bmp);
+            d2d.BeginDraw();
+            render_scene_gpu(
+                &d2d, &factory, &dwrite, &mut cache, &frozen_bmp, &mon, sel, None, &scene, Some(&blur_prev), false, None,
+            );
+            d2d.EndDraw(None, None).unwrap();
+        }
+
+        let hl_prev = LivePreviewRef::Owned(AnnotationKind::Highlighter(HighlighterAnnotation {
+            geometry: HighlighterGeometry::Line {
+                start: PointF::new(40.0, 220.0),
+                end: PointF::new(100.0 + (step as f32) * 4.0, 220.0),
+            },
+            blend: HighlighterBlend::Multiply,
+            stroke_width: 22.0,
+            color: RgbaColor::rgb(255, 241, 118),
+            opacity: 0.6,
+        }));
+        prepare_scene_gpu_caches(
+            &d2d, &target_bmp, &dwrite, &mut cache, &frozen_bmp, &mon, sel, &scene, Some(&hl_prev), None,
+        );
+        unsafe {
+            d2d.SetTarget(&target_bmp);
+            d2d.BeginDraw();
+            render_scene_gpu(
+                &d2d, &factory, &dwrite, &mut cache, &frozen_bmp, &mon, sel, None, &scene, Some(&hl_prev), false, None,
+            );
+            d2d.EndDraw(None, None).unwrap();
+        }
+
+        if step == 0 {
+            allocs_after_first = cache.scratch_alloc_count;
+            assert!(allocs_after_first >= 4, "Initial scratch warmup allocates blur + 3 multiply scratch bitmaps");
+        } else {
+            assert_eq!(
+                cache.scratch_alloc_count, allocs_after_first,
+                "Step {step} must perform ZERO per-move GPU bitmap reallocations!"
+            );
+        }
+    }
+
+    drop(cache);
+    drop(frozen_bmp);
+    drop(target_bmp);
+    drop(dwrite);
+    drop(factory);
+    drop(d2d);
+    gpu.release_resources();
+
+    // 2. Verify real hidden HWND + DXGI_ALPHA_MODE_IGNORE swapchain + deferred DComp::Commit()
+    {
+        use windows::core::w;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HMENU, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+            WS_POPUP,
+        };
+        let mut gpu_sc = GpuContext::new_lazy();
+        gpu_sc.ensure_initialized().expect("GpuContext init for swapchain test");
+        let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP, // Strictly WITHOUT WS_VISIBLE (Zero Blank Flash!)
+                0,
+                0,
+                320,
+                200,
+                None,
+                Some(HMENU::default()),
+                Some(hinst.into()),
+                None,
+            )
+            .expect("hidden overlay test HWND")
+        };
+        let sc = gpu_sc
+            .create_monitor_swapchain_deferred(hwnd, 320, 200, 96.0, 96.0)
+            .expect("create_monitor_swapchain_deferred must succeed");
+        assert!(
+            sc.alpha_mode_opaque,
+            "Opaque capture overlay swapchain must use DXGI_ALPHA_MODE_IGNORE for DirectFlip!"
+        );
+        unsafe {
+            sc.d2d_context.BeginDraw();
+            sc.d2d_context.EndDraw(None, None).expect("Frame 0 EndDraw");
+        }
+        gpu_sc.commit_dcomp().expect("Single batched DComp::Commit()");
+        sc.present_nonblocking();
+        drop(sc);
+        gpu_sc.release_resources();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    // 3. Verify `render_toolbar_preview_png` produces a crisp 150% HiDPI PNG with `···` popover!
+    let tmp_png = std::env::var_os("SWIFTPIN_DUMP_TOOLBAR_PREVIEW")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("swiftpin_v3_toolbar_preview_test.png"));
+    let keep_dump = std::env::var_os("SWIFTPIN_DUMP_TOOLBAR_PREVIEW").is_some();
+    let _ = std::fs::remove_file(&tmp_png);
+    let mut cfg = AppConfig::default();
+    if let Ok(sz) = std::env::var("SWIFTPIN_DUMP_ICON_PX") {
+        if let Ok(px) = sz.parse::<u8>() {
+            cfg.screenshot.toolbar_modules.set_icon_size_px(px);
+        }
+    }
+    render_toolbar_preview_png(&cfg, true, &tmp_png)
+        .expect("render_toolbar_preview_png must succeed headlessly");
+    let bytes = std::fs::read(&tmp_png).expect("preview PNG must exist");
+    assert!(bytes.len() > 8_000, "preview PNG should be rich non-empty image (got {} bytes)", bytes.len());
+    assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10], "valid PNG signature");
+    if !keep_dump {
+        let _ = std::fs::remove_file(&tmp_png);
+    }
 }

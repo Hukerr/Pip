@@ -10,7 +10,8 @@ use app_shell::floating_ball::{
     toolbar_slot_at_x, tooltip_for_state, FloatingBallWindow, TOOLBAR_BUTTONS,
 };
 use app_shell::global_mouse::{
-    global_gesture_action_label, has_any_enabled_gesture, match_global_gesture, GlobalMouseHook,
+    compute_badge_rect, compute_dim_mask_rects, compute_edge_rects, global_gesture_action_label,
+    has_any_enabled_gesture, match_global_gesture, GlobalMouseHook,
 };
 use app_shell::history::{
     cleanup_old_files, maybe_auto_save, resolve_save_path, should_auto_save_for_action, AppPaths,
@@ -30,7 +31,7 @@ use app_shell::ui_contract::{
 };
 use app_shell::recording_ui::{
     build_webcam_config_for_region, compute_recording_hud_rects, draw_ink_segment,
-    format_elapsed_ms, is_recording_hud_active,
+    format_elapsed_ms, is_recording_hud_active, paint_ink_segment_premul_bgra, HighResTimerGuard,
 };
 use app_shell::tray::{
     tray_click_to_command, TrayIcon, DEFAULT_TRAY_TOOLTIP, TOAST_TITLE_DEFAULT,
@@ -476,4 +477,48 @@ fn perf_1000x_lazy_history_heap_compact_fast_png_and_async_ui_contracts() {
     assert_eq!(spec.kind, FeaturePreviewKind::Ocr);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v3_shell_smooth_global_mouse_geometry_and_recording_zero_clone_helpers() {
+    // 1. Global mouse 4-edge + 4-dim-strip + compact badge geometry (0 full-screen DIBs)
+    let vscreen = PhysicalRect::new(-1920, 0, 5760, 2160);
+    let sel = PhysicalRect::new(200, 150, 640, 480);
+    let edges = compute_edge_rects(sel, 2);
+    assert_eq!(edges[0], PhysicalRect::new(200, 150, 640, 2));
+    assert_eq!(edges[1], PhysicalRect::new(200, 628, 640, 2));
+    assert_eq!(edges[2], PhysicalRect::new(200, 152, 2, 476));
+    assert_eq!(edges[3], PhysicalRect::new(838, 152, 2, 476));
+
+    let dims = compute_dim_mask_rects(sel, vscreen);
+    let total_dim_area: u64 = dims.iter().map(|r| r.width as u64 * r.height as u64).sum();
+    assert_eq!(
+        total_dim_area + sel.width as u64 * sel.height as u64,
+        vscreen.width as u64 * vscreen.height as u64
+    );
+    let badge = compute_badge_rect(sel, 160, 24, vscreen);
+    assert_eq!(badge, PhysicalRect::new(200, 122, 160, 24));
+    assert_eq!(
+        global_gesture_action_label(ShotAction::OpenToolbarSettings),
+        "定制工具栏"
+    );
+
+    // 2. Recording RAII 1ms timer guard & incremental dirty-rect BGRA ink painting
+    {
+        let timer = HighResTimerGuard::acquire(1);
+        assert!(timer.is_active());
+    }
+    let mut dib = vec![0u8; 110 * 90 * 4];
+    let dirty = paint_ink_segment_premul_bgra(
+        &mut dib,
+        110,
+        90,
+        5,
+        (12, 12),
+        (24, 18),
+        3,
+        RgbaColor::rgba(239, 68, 68, 255),
+    )
+    .expect("incremental ink returns tight dirty rect");
+    assert!(dirty.right - dirty.left < 30 && dirty.bottom - dirty.top < 20);
 }

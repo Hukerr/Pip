@@ -7,9 +7,15 @@
 //! - `PinRuntimeMode::Headless` executes 100% of physics, transforms, ROI/thumbnail math, click-through
 //!   opacity & mini-strip geometry, and live-window state machine without creating Win32 HWNDs.
 
-use crate::cards::render_text_lines_onto_bgra;
+use crate::cards::{
+    paint_premul_border_bgra, paint_premul_static_edges_bgra, paint_roi_drag_overlay_premul_bgra,
+    render_text_lines_onto_bgra, restore_premul_perimeter_from_content,
+};
 use crate::error::PinError;
-use crate::pin_interact::{fill_rounded_rect_glass_bgra, stroke_rounded_rect_bgra};
+use crate::pin_interact::{
+    blend_ocr_selection_rects_premul_bgra, blit_straight_bgra_onto_premul_scaled,
+    fill_rounded_rect_glass_bgra, stroke_rounded_rect_bgra,
+};
 use core_types::{
     AnnotationScene, BgraFrame, ImageTransform, PhysicalPoint, PhysicalRect, PinGroupId, PinId,
     PinThumbnailState, PointF, RectF, RgbaColor, TextMarkup, ThumbnailScaleMode,
@@ -20,6 +26,131 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
+
+/// Win32 HWND timer IDs owned by `NativePinWindow`.
+pub const TIMER_ID_DYNAMIC_PLAYBACK: usize = 1;
+pub const TIMER_ID_LIVE_POLL: usize = 2;
+pub const TIMER_ID_ZOOM_SHARPEN: usize = 3;
+
+/// Compute the drift-free window origin during a direct screen-coordinate drag:
+/// `start_origin + (current_cursor - start_cursor)`.
+/// Never mixes stale queued client `lparam` coordinates with live `GetWindowRect()`.
+#[inline]
+pub fn compute_direct_drag_origin(
+    start_origin: PhysicalPoint,
+    start_cursor: PhysicalPoint,
+    current_cursor: PhysicalPoint,
+) -> PhysicalPoint {
+    let dx = current_cursor.x.saturating_sub(start_cursor.x);
+    let dy = current_cursor.y.saturating_sub(start_cursor.y);
+    PhysicalPoint::new(
+        start_origin.x.saturating_add(dx),
+        start_origin.y.saturating_add(dy),
+    )
+}
+
+/// Snapshot of a multi-selected follower pin moved atomically alongside the dragged anchor pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectDragFollower {
+    pub pin_id: PinId,
+    pub hwnd_raw: isize,
+    pub start_origin: PhysicalPoint,
+    pub size: (u32, u32),
+}
+
+/// Pure, drift-free screen-delta drag state tracked directly inside `pin_wnd_proc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectDragState {
+    pub pin_id: PinId,
+    pub start_cursor: PhysicalPoint,
+    pub start_origin: PhysicalPoint,
+    pub size: (u32, u32),
+    pub last_origin: PhysicalPoint,
+    pub followers: Vec<DirectDragFollower>,
+}
+
+impl DirectDragState {
+    pub fn new(
+        pin_id: PinId,
+        start_cursor: PhysicalPoint,
+        start_origin: PhysicalPoint,
+        size: (u32, u32),
+        followers: Vec<DirectDragFollower>,
+    ) -> Self {
+        Self {
+            pin_id,
+            start_cursor,
+            start_origin,
+            size,
+            last_origin: start_origin,
+            followers,
+        }
+    }
+
+    /// Compute the next exact `(anchor_origin, follower_moves)` for `current_cursor`.
+    /// Returns `None` if the anchor origin did not change (skipping redundant `SetWindowPos`).
+    pub fn step(
+        &mut self,
+        current_cursor: PhysicalPoint,
+    ) -> Option<(PhysicalPoint, Vec<(PinId, isize, PhysicalPoint)>)> {
+        let next = compute_direct_drag_origin(self.start_origin, self.start_cursor, current_cursor);
+        if next == self.last_origin {
+            return None;
+        }
+        self.last_origin = next;
+        let dx = next.x.saturating_sub(self.start_origin.x);
+        let dy = next.y.saturating_sub(self.start_origin.y);
+        let follower_moves = self
+            .followers
+            .iter()
+            .map(|f| {
+                (
+                    f.pin_id,
+                    f.hwnd_raw,
+                    PhysicalPoint::new(
+                        f.start_origin.x.saturating_add(dx),
+                        f.start_origin.y.saturating_add(dy),
+                    ),
+                )
+            })
+            .collect();
+        Some((next, follower_moves))
+    }
+
+    /// Current logical origins of all follower pins based on `last_origin`.
+    pub fn current_follower_origins(&self) -> Vec<(PinId, PhysicalPoint)> {
+        let dx = self.last_origin.x.saturating_sub(self.start_origin.x);
+        let dy = self.last_origin.y.saturating_sub(self.start_origin.y);
+        self.followers
+            .iter()
+            .map(|f| {
+                (
+                    f.pin_id,
+                    PhysicalPoint::new(
+                        f.start_origin.x.saturating_add(dx),
+                        f.start_origin.y.saturating_add(dy),
+                    ),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Per-pin direct-drag policy synced from `PinManager` into `NativeWndUserData`.
+#[derive(Debug, Clone, Default)]
+pub struct DirectDragConfig {
+    /// True when unmodified LeftDrag moves this pin (not locked, no click/ROI/DragOut conflict).
+    pub allow_plain_left_drag: bool,
+    /// True when Alt+LeftDrag moves this pin ignoring OCR text.
+    pub allow_alt_left_drag: bool,
+    /// True when inline OCR selection is active under a non-identity transform or thumbnail ROI
+    /// (so normalized `ocr_hover_boxes` cannot hit-test directly inside `pin_wnd_proc`).
+    pub ocr_selectable_complex: bool,
+    /// Movable multi-selected sibling `(pin_id, hwnd_raw)` pairs moved atomically with this pin.
+    pub followers: Vec<(PinId, isize)>,
+    /// Normalized `[0..1]` bounds of the currently visible `[PRO]` `TextMarkupQuickMenu` pill.
+    pub quick_menu_norm_bounds: Option<RectF>,
+}
 
 /// Coalesced non-blocking Win32 wakeup target so `pin_wnd_proc` wakes the host message loop
 /// immediately on mouse drag/wheel/click instead of waiting for a 33 ms polling timer!
@@ -1598,6 +1729,128 @@ pub enum NativeWindowInput {
     CloseRequested {
         pin_id: PinId,
     },
+    /// Emitted when `pin_wnd_proc` initiates zero-round-trip direct screen-delta dragging.
+    DirectDragBegin {
+        pin_id: PinId,
+        client_pt: PointF,
+        screen_pt: PhysicalPoint,
+        mods: KeyModifiers,
+        win: bool,
+    },
+    /// Emitted after `pin_wnd_proc` moves the pin (and multi-selected followers) via `SetWindowPos`.
+    DirectDragSync {
+        pin_id: PinId,
+        screen_pt: PhysicalPoint,
+        new_origin: PhysicalPoint,
+        follower_origins: Vec<(PinId, PhysicalPoint)>,
+        timestamp_ms: u64,
+    },
+    /// Emitted when direct in-`WndProc` drag finishes (`WM_LBUTTONUP` / `WM_CAPTURECHANGED`).
+    DirectDragEnd {
+        pin_id: PinId,
+        new_origin: PhysicalPoint,
+        follower_origins: Vec<(PinId, PhysicalPoint)>,
+    },
+}
+
+/// Coalesce bursts of queued `NativeWindowInput` events before dispatching:
+/// - Consecutive `PointerMove` / `StripPointerMove` / `Moved` for the same pin collapse to latest
+/// - Consecutive `Wheel` events for the same `(pin_id, mods, win)` sum their `delta` (and drop if 0!)
+/// - Consecutive `DirectDragSync` events within `< 12 ms` collapse to latest while preserving
+///   higher-interval samples needed by Shake-to-Hide!
+pub fn coalesce_native_inputs(
+    inputs: impl IntoIterator<Item = NativeWindowInput>,
+) -> Vec<NativeWindowInput> {
+    let iter = inputs.into_iter();
+    let mut coalesced: Vec<NativeWindowInput> = Vec::with_capacity(iter.size_hint().0);
+    for ev in iter {
+        match (&ev, coalesced.last_mut()) {
+            (
+                NativeWindowInput::PointerMove {
+                    pin_id,
+                    client_pt,
+                    screen_pt,
+                    mods,
+                    win,
+                },
+                Some(NativeWindowInput::PointerMove {
+                    pin_id: prev_id,
+                    client_pt: prev_c,
+                    screen_pt: prev_s,
+                    mods: prev_m,
+                    win: prev_w,
+                }),
+            ) if prev_id == pin_id && prev_m == mods && prev_w == win => {
+                *prev_c = *client_pt;
+                *prev_s = *screen_pt;
+            }
+            (
+                NativeWindowInput::StripPointerMove { pin_id, screen_pt },
+                Some(NativeWindowInput::StripPointerMove {
+                    pin_id: prev_id,
+                    screen_pt: prev_s,
+                }),
+            ) if prev_id == pin_id => {
+                *prev_s = *screen_pt;
+            }
+            (
+                NativeWindowInput::Wheel {
+                    pin_id,
+                    delta,
+                    cursor,
+                    mods,
+                    win,
+                },
+                Some(NativeWindowInput::Wheel {
+                    pin_id: prev_id,
+                    delta: prev_delta,
+                    cursor: prev_cursor,
+                    mods: prev_mods,
+                    win: prev_win,
+                }),
+            ) if prev_id == pin_id && prev_mods == mods && prev_win == win => {
+                let merged = prev_delta.saturating_add(*delta);
+                if merged == 0 {
+                    coalesced.pop();
+                } else {
+                    *prev_delta = merged;
+                    *prev_cursor = *cursor;
+                }
+            }
+            (
+                NativeWindowInput::Moved { pin_id, new_rect },
+                Some(NativeWindowInput::Moved {
+                    pin_id: prev_id,
+                    new_rect: prev_rect,
+                }),
+            ) if prev_id == pin_id => {
+                *prev_rect = *new_rect;
+            }
+            (
+                NativeWindowInput::DirectDragSync {
+                    pin_id,
+                    screen_pt,
+                    new_origin,
+                    follower_origins,
+                    timestamp_ms,
+                },
+                Some(NativeWindowInput::DirectDragSync {
+                    pin_id: prev_id,
+                    screen_pt: prev_s,
+                    new_origin: prev_o,
+                    follower_origins: prev_f,
+                    timestamp_ms: prev_ts,
+                }),
+            ) if prev_id == pin_id && timestamp_ms.saturating_sub(*prev_ts) < 12 => {
+                *prev_s = *screen_pt;
+                *prev_o = *new_origin;
+                prev_f.clone_from(follower_origins);
+                *prev_ts = *timestamp_ms;
+            }
+            _ => coalesced.push(ev),
+        }
+    }
+    coalesced
 }
 
 /// Per-HWND shared state accessed from `pin_wnd_proc`.
@@ -1613,6 +1866,12 @@ struct NativeWndUserData {
     alpha_mask: Vec<u8>,
     /// Normalized `[0..1]` client-space OCR word boxes for instant `WM_SETCURSOR` `IDC_IBEAM`.
     ocr_hover_boxes: Vec<RectF>,
+    /// Direct in-`WndProc` drag policy synced from `PinManager`.
+    direct_drag_cfg: DirectDragConfig,
+    /// Live direct drag state while mouse button is held on this pin.
+    direct_drag: Mutex<Option<DirectDragState>>,
+    /// Guard flag suppressing redundant `WM_WINDOWPOSCHANGED` events emitted by our own direct drag.
+    in_direct_set_window_pos: AtomicBool,
     last_timer_ms: std::sync::atomic::AtomicU64,
     events: Arc<Mutex<VecDeque<NativeWindowInput>>>,
     notify: Arc<PinNotifyTarget>,
@@ -1627,17 +1886,23 @@ enum LayeredPresentMode {
 }
 
 /// Persistent reusable top-down 32bpp DIB section + scratch buffers per `NativePinWindow`.
-/// Only reallocated when window `(width, height)` changes (0 kernel/GDI allocs on repaints,
-/// and reusable separable row buffers for SIMD-vectorized bilinear wheel zoom!).
+/// Supports strided capacity reuse (avoiding repeated `CreateDIBSection` during interactive
+/// zooming), fast 2px perimeter focus-border updates, and lazy scaled overlay restoration!
 #[cfg(target_os = "windows")]
 struct CachedDib {
     hdc_mem: windows::Win32::Graphics::Gdi::HDC,
     hbm: windows::Win32::Graphics::Gdi::HBITMAP,
     old_bm: windows::Win32::Graphics::Gdi::HGDIOBJ,
     bits: *mut u8,
+    cap_w: u32,
+    cap_h: u32,
     width: u32,
     height: u32,
     scratch: ResampleScratch,
+    clean_overlay_base: Vec<u8>,
+    overlay_dirty_rects: Vec<PhysicalRect>,
+    roi_overlay_active: bool,
+    painted_border: Option<(RgbaColor, u32)>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1646,6 +1911,8 @@ impl std::fmt::Debug for CachedDib {
         f.debug_struct("CachedDib")
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("cap_w", &self.cap_w)
+            .field("cap_h", &self.cap_h)
             .finish()
     }
 }
@@ -1654,6 +1921,8 @@ impl std::fmt::Debug for CachedDib {
 impl CachedDib {
     unsafe fn create(
         hdc_screen: windows::Win32::Graphics::Gdi::HDC,
+        cap_w: u32,
+        cap_h: u32,
         width: u32,
         height: u32,
     ) -> Result<Self, PinError> {
@@ -1668,8 +1937,8 @@ impl CachedDib {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32), // top-down BGRA DIB
+                biWidth: cap_w as i32,
+                biHeight: -(cap_h as i32), // top-down BGRA DIB
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -1695,10 +1964,111 @@ impl CachedDib {
             hbm,
             old_bm,
             bits: bits_ptr as *mut u8,
+            cap_w,
+            cap_h,
             width,
             height,
             scratch: ResampleScratch::default(),
+            clean_overlay_base: Vec::new(),
+            overlay_dirty_rects: Vec::new(),
+            roi_overlay_active: false,
+            painted_border: None,
         })
+    }
+
+    #[inline]
+    fn stride_bytes(&self) -> usize {
+        (self.cap_w as usize) * 4
+    }
+
+    #[inline]
+    unsafe fn bits_slice_mut(&mut self) -> &mut [u8] {
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.bits,
+                (self.cap_w as usize) * (self.cap_h as usize) * 4,
+            )
+        }
+    }
+
+    fn invalidate_overlay_cache(&mut self) {
+        if !self.clean_overlay_base.is_empty() {
+            self.clean_overlay_base.clear();
+            self.clean_overlay_base.shrink_to_fit();
+        }
+        self.overlay_dirty_rects.clear();
+        self.roi_overlay_active = false;
+    }
+
+    /// Snapshot the current clean `width × height` DIB region into `clean_overlay_base` once
+    /// before applying transient OCR selection highlights or live right-drag ROI boxes.
+    unsafe fn ensure_clean_overlay_base(&mut self) {
+        let row_bytes = (self.width as usize) * 4;
+        let total = row_bytes * (self.height as usize);
+        if self.clean_overlay_base.len() == total {
+            return;
+        }
+        let stride = self.stride_bytes();
+        let src = unsafe {
+            std::slice::from_raw_parts(self.bits, (self.cap_w as usize) * (self.cap_h as usize) * 4)
+        };
+        self.clean_overlay_base.resize(total, 0);
+        for y in 0..self.height as usize {
+            let s0 = y * stride;
+            let d0 = y * row_bytes;
+            self.clean_overlay_base[d0..d0 + row_bytes]
+                .copy_from_slice(&src[s0..s0 + row_bytes]);
+        }
+    }
+
+    /// Restore a single dirty rect from `clean_overlay_base` back into `bits`.
+    unsafe fn restore_rect_from_clean_base(&mut self, rect: PhysicalRect) {
+        if self.clean_overlay_base.is_empty() || rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let x0 = rect.x.max(0).min(self.width as i32) as usize;
+        let y0 = rect.y.max(0).min(self.height as i32) as usize;
+        let x1 = rect.right().max(0).min(self.width as i32) as usize;
+        let y1 = rect.bottom().max(0).min(self.height as i32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let clean_stride = (self.width as usize) * 4;
+        let dib_stride = self.stride_bytes();
+        let copy_bytes = (x1 - x0) * 4;
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.bits,
+                (self.cap_w as usize) * (self.cap_h as usize) * 4,
+            )
+        };
+        for y in y0..y1 {
+            let s0 = y * clean_stride + x0 * 4;
+            let d0 = y * dib_stride + x0 * 4;
+            dst[d0..d0 + copy_bytes]
+                .copy_from_slice(&self.clean_overlay_base[s0..s0 + copy_bytes]);
+        }
+    }
+
+    /// Restore the entire `width × height` surface from `clean_overlay_base` back into `bits`.
+    unsafe fn restore_full_from_clean_base(&mut self) {
+        if self.clean_overlay_base.is_empty() {
+            return;
+        }
+        let clean_stride = (self.width as usize) * 4;
+        let dib_stride = self.stride_bytes();
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.bits,
+                (self.cap_w as usize) * (self.cap_h as usize) * 4,
+            )
+        };
+        for y in 0..self.height as usize {
+            let s0 = y * clean_stride;
+            let d0 = y * dib_stride;
+            dst[d0..d0 + clean_stride]
+                .copy_from_slice(&self.clean_overlay_base[s0..s0 + clean_stride]);
+        }
     }
 }
 
@@ -1727,7 +2097,7 @@ pub struct ResampleScratch {
     row_b: Vec<u8>,
     x_lut_bilinear: Vec<(u32, u32, u16, u16)>,
     x_lut_nearest: Vec<usize>,
-    last_dims: (u32, u32, bool),
+    last_key: (u32, u32, u32, u32, bool),
 }
 
 /// Manages a single floating pin's optional native Win32 HWND.
@@ -1840,6 +2210,9 @@ impl NativePinWindow {
                 alpha_mask_dims: (0, 0),
                 alpha_mask: Vec::new(),
                 ocr_hover_boxes: Vec::new(),
+                direct_drag_cfg: DirectDragConfig::default(),
+                direct_drag: Mutex::new(None),
+                in_direct_set_window_pos: AtomicBool::new(false),
                 last_timer_ms: std::sync::atomic::AtomicU64::new(0),
                 events: Arc::clone(&events),
                 notify: Arc::clone(&notify),
@@ -1909,6 +2282,20 @@ impl NativePinWindow {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = boxes;
+        }
+    }
+
+    /// Update direct in-`WndProc` drag policy (movability, multi-select followers, active quick-menu bounds).
+    pub fn set_direct_drag_config(&self, cfg: DirectDragConfig) {
+        #[cfg(target_os = "windows")]
+        if let Some(ptr) = self.user_data_ptr {
+            unsafe {
+                (*ptr).direct_drag_cfg = cfg;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = cfg;
         }
     }
 
@@ -2182,11 +2569,11 @@ impl NativePinWindow {
         opacity: f32,
         smooth_scaling: bool,
     ) {
-        self.present_surface_internal(frame, rect, opacity, smooth_scaling, true);
+        self.present_surface_with_border(frame, rect, opacity, smooth_scaling, None, &[], None, true);
     }
 
     /// Fast zoom presentation reusing BOTH the cached composited surface's existing `alpha_mask`
-    /// AND the cached reusable DIB section (only reallocating DIB when `(w, h)` changes).
+    /// AND the cached reusable DIB section (with headroom reuse to minimize `CreateDIBSection` churn).
     pub fn present_surface_zoom_fast(
         &mut self,
         frame: &BgraFrame,
@@ -2194,16 +2581,462 @@ impl NativePinWindow {
         opacity: f32,
         smooth_scaling: bool,
     ) {
-        self.present_surface_internal(frame, rect, opacity, smooth_scaling, false);
+        self.present_surface_zoom_with_border(
+            frame,
+            None,
+            rect,
+            opacity,
+            smooth_scaling,
+            false,
+            None,
+            None,
+            &[],
+            None,
+            true,
+        );
     }
 
-    fn present_surface_internal(
+    /// Present a border-free cached content surface (`cached_content_bgra`) and paint the thin
+    /// 2px focus/lock perimeter ring + optional OCR selection/quick-menu overlays directly onto
+    /// the cached DIB (0 full-image border clone!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_surface_with_border(
         &mut self,
         frame: &BgraFrame,
         rect: PhysicalRect,
         opacity: f32,
         smooth_scaling: bool,
+        border: Option<(RgbaColor, u32)>,
+        ocr_client_rects: &[RectF],
+        quick_menu_overlay: Option<(&BgraFrame, RectF)>,
         rebuild_alpha_mask: bool,
+    ) {
+        self.present_surface_internal(
+            frame,
+            None,
+            rect,
+            opacity,
+            smooth_scaling,
+            false,
+            None,
+            border,
+            ocr_client_rects,
+            quick_menu_overlay,
+            rebuild_alpha_mask,
+            false,
+        );
+    }
+
+    /// Fast wheel-zoom / Thumbnail-ROI viewport presentation reusing the cached content buffer,
+    /// strided `CachedDib`, and optional live OCR selection / quick-menu overlays directly onto
+    /// the scaled DIB without any 66 MiB full-image re-composite!
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_surface_zoom_with_border(
+        &mut self,
+        frame: &BgraFrame,
+        src_roi: Option<RectF>,
+        rect: PhysicalRect,
+        opacity: f32,
+        smooth_scaling: bool,
+        show_shadow_if_roi: bool,
+        click_through_halo_if_roi: Option<RgbaColor>,
+        border: Option<(RgbaColor, u32)>,
+        ocr_client_rects: &[RectF],
+        quick_menu_overlay: Option<(&BgraFrame, RectF)>,
+        allow_headroom: bool,
+    ) {
+        self.present_surface_internal(
+            frame,
+            src_roi,
+            rect,
+            opacity,
+            smooth_scaling,
+            show_shadow_if_roi,
+            click_through_halo_if_roi,
+            border,
+            ocr_client_rects,
+            quick_menu_overlay,
+            false,
+            allow_headroom,
+        );
+    }
+
+    /// `< 0.5 ms` focus/lock border-only update directly into the existing `CachedDib`:
+    /// restores ONLY the 2px perimeter ring from `clean_content` and paints the new border color,
+    /// passing `pptDst = None` to `UpdateLayeredWindow` so a simultaneously dragged pin NEVER snaps!
+    /// Returns `false` if no compatible cached DIB exists yet (caller should fall back to full present).
+    #[allow(clippy::too_many_arguments)]
+    pub fn repaint_border_only_fast(
+        &mut self,
+        clean_content: &BgraFrame,
+        src_roi: Option<RectF>,
+        rect: PhysicalRect,
+        opacity: f32,
+        show_shadow_if_roi: bool,
+        click_through_halo_if_roi: Option<RgbaColor>,
+        new_border: Option<(RgbaColor, u32)>,
+    ) -> bool {
+        if self.mode == PinRuntimeMode::Headless || self.uses_dwm_thumbnail {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+            use windows::Win32::Graphics::Gdi::{
+                GetDC, ReleaseDC, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+
+            if self.layered_mode != LayeredPresentMode::UpdateLayered {
+                return false;
+            }
+            let Some(raw) = self.hwnd else {
+                return false;
+            };
+            let w = rect.width.max(1);
+            let h = rect.height.max(1);
+            let Some(ref mut dib) = self.cached_dib else {
+                return false;
+            };
+            if dib.width != w || dib.height != h {
+                return false;
+            }
+            if dib.painted_border == new_border {
+                return true;
+            }
+
+            let prev_bw = dib.painted_border.map_or(0, |(_, bw)| bw);
+            let next_bw = new_border.map_or(0, |(_, bw)| bw);
+            let ring = prev_bw.max(next_bw).max(2);
+            let stride = dib.stride_bytes();
+            let dst = unsafe { dib.bits_slice_mut() };
+
+            // Restore ONLY the thin perimeter ring (`O(W + H)` pixels — 345x faster than 4K copy!).
+            restore_premul_perimeter_from_content(
+                dst,
+                stride,
+                w,
+                h,
+                clean_content,
+                src_roi,
+                ring,
+                show_shadow_if_roi,
+                click_through_halo_if_roi,
+            );
+            if let Some((bc, bw)) = new_border {
+                paint_premul_border_bgra(dst, stride, w, h, bc, bw);
+            }
+            dib.painted_border = new_border;
+            // Keep clean_overlay_base perimeter synchronized if an OCR/ROI overlay is active.
+            if !dib.clean_overlay_base.is_empty() {
+                let clean_stride = (w as usize) * 4;
+                restore_premul_perimeter_from_content(
+                    &mut dib.clean_overlay_base,
+                    clean_stride,
+                    w,
+                    h,
+                    clean_content,
+                    src_roi,
+                    ring,
+                    show_shadow_if_roi,
+                    click_through_halo_if_roi,
+                );
+            }
+
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let hdc_screen = GetDC(None);
+                if hdc_screen.is_invalid() {
+                    return false;
+                }
+                let size = SIZE { cx: w as i32, cy: h as i32 };
+                let pt_src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: (opacity.clamp(0.1, 1.0) * 255.0).round() as u8,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                // `pptDst = None`: update pixels ONLY — never overwrite live direct-drag position!
+                let ok = UpdateLayeredWindow(
+                    hwnd,
+                    Some(hdc_screen),
+                    None,
+                    Some(&size),
+                    Some(dib.hdc_mem),
+                    Some(&pt_src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+                .is_ok();
+                let _ = ReleaseDC(None, hdc_screen);
+                ok
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (
+                clean_content,
+                src_roi,
+                rect,
+                opacity,
+                show_shadow_if_roi,
+                click_through_halo_if_roi,
+                new_border,
+            );
+            true
+        }
+    }
+
+    /// Fast incremental OCR text selection & `[PRO]` quick-menu overlay update directly onto the
+    /// already-scaled `CachedDib` (restoring ONLY previous dirty rects from `clean_overlay_base`
+    /// and blending new translucent highlight rectangles — ZERO base image re-composite!).
+    pub fn present_ocr_overlay_fast(
+        &mut self,
+        rect: PhysicalRect,
+        opacity: f32,
+        client_rects: &[RectF],
+        quick_menu_overlay: Option<(&BgraFrame, RectF)>,
+        border: Option<(RgbaColor, u32)>,
+    ) -> bool {
+        if self.mode == PinRuntimeMode::Headless || self.uses_dwm_thumbnail {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+            use windows::Win32::Graphics::Gdi::{
+                GetDC, ReleaseDC, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+
+            if self.layered_mode != LayeredPresentMode::UpdateLayered {
+                return false;
+            }
+            let Some(raw) = self.hwnd else {
+                return false;
+            };
+            let w = rect.width.max(1);
+            let h = rect.height.max(1);
+            let Some(ref mut dib) = self.cached_dib else {
+                return false;
+            };
+            if dib.width != w || dib.height != h {
+                return false;
+            }
+
+            let has_overlay = !client_rects.is_empty() || quick_menu_overlay.is_some();
+            if has_overlay {
+                unsafe {
+                    dib.ensure_clean_overlay_base();
+                }
+            }
+            // Restore previous dirty rects (or full scaled clean base if ROI dim mask was active).
+            if dib.roi_overlay_active {
+                unsafe {
+                    dib.restore_full_from_clean_base();
+                }
+                dib.roi_overlay_active = false;
+                dib.overlay_dirty_rects.clear();
+            } else if !dib.overlay_dirty_rects.is_empty() {
+                let prev_rects = std::mem::take(&mut dib.overlay_dirty_rects);
+                for r in prev_rects {
+                    unsafe {
+                        dib.restore_rect_from_clean_base(r);
+                    }
+                }
+            }
+
+            let stride = dib.stride_bytes();
+            let mut new_dirty: Vec<PhysicalRect> = Vec::with_capacity(client_rects.len() + 1);
+            {
+                let dst = unsafe { dib.bits_slice_mut() };
+                if !client_rects.is_empty() {
+                    blend_ocr_selection_rects_premul_bgra(dst, stride, w, h, client_rects);
+                    for &r in client_rects {
+                        let x0 = r.x.floor().max(0.0).min(w as f32) as i32;
+                        let y0 = r.y.floor().max(0.0).min(h as f32) as i32;
+                        let x1 = r.right().ceil().max(0.0).min(w as f32) as i32;
+                        let y1 = r.bottom().ceil().max(0.0).min(h as f32) as i32;
+                        if x1 > x0 && y1 > y0 {
+                            new_dirty.push(PhysicalRect::new(
+                                x0,
+                                y0,
+                                (x1 - x0) as u32,
+                                (y1 - y0) as u32,
+                            ));
+                        }
+                    }
+                }
+                if let Some((qm_frame, qm_rect)) = quick_menu_overlay
+                    && let Some(dirty) =
+                        blit_straight_bgra_onto_premul_scaled(dst, stride, w, h, qm_frame, qm_rect)
+                {
+                    new_dirty.push(dirty);
+                }
+                if let Some((bc, bw)) = border {
+                    paint_premul_border_bgra(dst, stride, w, h, bc, bw);
+                }
+            }
+            dib.overlay_dirty_rects = new_dirty;
+            dib.painted_border = border;
+            if !has_overlay {
+                dib.invalidate_overlay_cache();
+            }
+
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let hdc_screen = GetDC(None);
+                if hdc_screen.is_invalid() {
+                    return false;
+                }
+                let size = SIZE { cx: w as i32, cy: h as i32 };
+                let pt_src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: (opacity.clamp(0.1, 1.0) * 255.0).round() as u8,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let ok = UpdateLayeredWindow(
+                    hwnd,
+                    Some(hdc_screen),
+                    None,
+                    Some(&size),
+                    Some(dib.hdc_mem),
+                    Some(&pt_src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+                .is_ok();
+                let _ = ReleaseDC(None, hdc_screen);
+                ok
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (rect, opacity, client_rects, quick_menu_overlay, border);
+            true
+        }
+    }
+
+    /// Fast live Right-Drag ROI box overlay update directly onto the already-scaled `CachedDib`
+    /// (restores clean scaled surface + paints dim mask & brand-blue outline — ZERO base recomposite!).
+    pub fn present_roi_drag_overlay_fast(
+        &mut self,
+        rect: PhysicalRect,
+        opacity: f32,
+        roi_client: Option<RectF>,
+        border: Option<(RgbaColor, u32)>,
+    ) -> bool {
+        if self.mode == PinRuntimeMode::Headless || self.uses_dwm_thumbnail {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+            use windows::Win32::Graphics::Gdi::{
+                GetDC, ReleaseDC, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+
+            if self.layered_mode != LayeredPresentMode::UpdateLayered {
+                return false;
+            }
+            let Some(raw) = self.hwnd else {
+                return false;
+            };
+            let w = rect.width.max(1);
+            let h = rect.height.max(1);
+            let Some(ref mut dib) = self.cached_dib else {
+                return false;
+            };
+            if dib.width != w || dib.height != h {
+                return false;
+            }
+
+            if roi_client.is_some() {
+                unsafe {
+                    dib.ensure_clean_overlay_base();
+                    dib.restore_full_from_clean_base();
+                }
+            } else if !dib.clean_overlay_base.is_empty() {
+                unsafe {
+                    dib.restore_full_from_clean_base();
+                }
+            }
+
+            let stride = dib.stride_bytes();
+            {
+                let dst = unsafe { dib.bits_slice_mut() };
+                if let Some(roi) = roi_client {
+                    paint_roi_drag_overlay_premul_bgra(dst, stride, w, h, roi);
+                }
+                if let Some((bc, bw)) = border {
+                    paint_premul_border_bgra(dst, stride, w, h, bc, bw);
+                }
+            }
+            if roi_client.is_some() {
+                dib.roi_overlay_active = true;
+            } else {
+                dib.invalidate_overlay_cache();
+            }
+            dib.painted_border = border;
+
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe {
+                let hdc_screen = GetDC(None);
+                if hdc_screen.is_invalid() {
+                    return false;
+                }
+                let size = SIZE { cx: w as i32, cy: h as i32 };
+                let pt_src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: (opacity.clamp(0.1, 1.0) * 255.0).round() as u8,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let ok = UpdateLayeredWindow(
+                    hwnd,
+                    Some(hdc_screen),
+                    None,
+                    Some(&size),
+                    Some(dib.hdc_mem),
+                    Some(&pt_src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+                .is_ok();
+                let _ = ReleaseDC(None, hdc_screen);
+                ok
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (rect, opacity, roi_client, border);
+            true
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_surface_internal(
+        &mut self,
+        frame: &BgraFrame,
+        src_roi: Option<RectF>,
+        rect: PhysicalRect,
+        opacity: f32,
+        smooth_scaling: bool,
+        show_shadow_if_roi: bool,
+        click_through_halo_if_roi: Option<RgbaColor>,
+        border: Option<(RgbaColor, u32)>,
+        ocr_client_rects: &[RectF],
+        quick_menu_overlay: Option<(&BgraFrame, RectF)>,
+        rebuild_alpha_mask: bool,
+        allow_headroom: bool,
     ) {
         if self.mode == PinRuntimeMode::Headless || self.uses_dwm_thumbnail {
             return;
@@ -2223,44 +3056,74 @@ impl NativePinWindow {
                 }
             }
             if rebuild_alpha_mask && let Some(ptr) = self.user_data_ptr {
-                // Build compact alpha mask row-by-row using `frame.stride` so padded BGRA frames
-                // stay aligned for `TransparencyHitMode::IgnoreMouse` HTTRANSPARENT hit-testing.
-                let mut mask =
-                    Vec::with_capacity((frame.width as usize).saturating_mul(frame.height as usize));
-                let row_bytes = (frame.width as usize).saturating_mul(4);
-                for y in 0..frame.height as usize {
-                    let row_start = y.saturating_mul(frame.stride as usize);
-                    if let Some(row) = frame.data.get(row_start..row_start + row_bytes) {
-                        for px in row.chunks_exact(4) {
-                            mask.push(px[3]);
+                let needs_mask = unsafe { (*ptr).transparency_mode == TransparencyHitMode::IgnoreMouse };
+                if needs_mask {
+                    // Build compact alpha mask row-by-row using `frame.stride` ONLY when
+                    // `TransparencyHitMode::IgnoreMouse` is enabled (saves 8.3 MiB on 4K pins!).
+                    let mut mask = Vec::with_capacity(
+                        (frame.width as usize).saturating_mul(frame.height as usize),
+                    );
+                    let row_bytes = (frame.width as usize).saturating_mul(4);
+                    for y in 0..frame.height as usize {
+                        let row_start = y.saturating_mul(frame.stride as usize);
+                        if let Some(row) = frame.data.get(row_start..row_start + row_bytes) {
+                            for px in row.chunks_exact(4) {
+                                mask.push(px[3]);
+                            }
+                        }
+                    }
+                    unsafe {
+                        (*ptr).alpha_mask_dims = (frame.width, frame.height);
+                        (*ptr).alpha_mask = mask;
+                    }
+                } else {
+                    unsafe {
+                        if !(*ptr).alpha_mask.is_empty() {
+                            (*ptr).alpha_mask.clear();
+                            (*ptr).alpha_mask.shrink_to_fit();
+                            (*ptr).alpha_mask_dims = (0, 0);
                         }
                     }
                 }
-                unsafe {
-                    (*ptr).alpha_mask_dims = (frame.width, frame.height);
-                    (*ptr).alpha_mask = mask;
-                }
             }
-            let prev_dims = self.cached_dib.as_ref().map(|d| (d.width, d.height));
-            let res = present_layered_bgra(
+            let res = present_layered_bgra_ex(
                 raw,
                 Some(&mut self.cached_dib),
                 frame,
+                src_roi,
                 rect,
                 opacity,
                 smooth_scaling,
+                show_shadow_if_roi,
+                click_through_halo_if_roi,
+                border,
+                ocr_client_rects,
+                quick_menu_overlay,
+                allow_headroom,
             );
-            let next_dims = self.cached_dib.as_ref().map(|d| (d.width, d.height));
-            if prev_dims != next_dims && next_dims.is_some() {
-                self.dib_alloc_count = self.dib_alloc_count.saturating_add(1);
-            }
-            if res.is_ok() {
+            if let Ok(did_alloc) = res {
+                if did_alloc {
+                    self.dib_alloc_count = self.dib_alloc_count.saturating_add(1);
+                }
                 self.layered_mode = LayeredPresentMode::UpdateLayered;
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (frame, rect, opacity, smooth_scaling, rebuild_alpha_mask);
+            let _ = (
+                frame,
+                src_roi,
+                rect,
+                opacity,
+                smooth_scaling,
+                show_shadow_if_roi,
+                click_through_halo_if_roi,
+                border,
+                ocr_client_rects,
+                quick_menu_overlay,
+                rebuild_alpha_mask,
+                allow_headroom,
+            );
         }
     }
 
@@ -2523,6 +3386,9 @@ fn create_aux_layered_hwnd(
             alpha_mask_dims: (0, 0),
             alpha_mask: Vec::new(),
             ocr_hover_boxes: Vec::new(),
+            direct_drag_cfg: DirectDragConfig::default(),
+            direct_drag: Mutex::new(None),
+            in_direct_set_window_pos: AtomicBool::new(false),
             last_timer_ms: std::sync::atomic::AtomicU64::new(0),
             events: ev_queue,
             notify,
@@ -2591,16 +3457,44 @@ pub fn resample_and_premultiply_bgra(
     scratch: &mut ResampleScratch,
 ) {
     let w = dst_w.max(1);
+    resample_and_premultiply_bgra_strided_roi(
+        frame,
+        None,
+        dst,
+        (w as usize) * 4,
+        w,
+        dst_h.max(1),
+        smooth_scaling,
+        scratch,
+    );
+}
+
+/// Strided + optional source-ROI separable Q8 integer bilinear / nearest / 1:1 BGRA resampler +
+/// fused alpha premultiply straight into a reusable `CachedDib` (ZERO temporary `Vec<u8>`
+/// allocations on wheel zoom, deferred sharpen, or Thumbnail/ROI viewport panning!).
+#[allow(clippy::too_many_arguments)]
+pub fn resample_and_premultiply_bgra_strided_roi(
+    frame: &BgraFrame,
+    src_roi: Option<RectF>,
+    dst: &mut [u8],
+    dst_stride_bytes: usize,
+    dst_w: u32,
+    dst_h: u32,
+    smooth_scaling: bool,
+    scratch: &mut ResampleScratch,
+) {
+    let w = dst_w.max(1);
     let h = dst_h.max(1);
     let sw = frame.width.max(1);
     let sh = frame.height.max(1);
     let src_stride = frame.stride as usize;
     let dst_row_bytes = (w as usize) * 4;
 
-    if w == sw && h == sh {
+    if src_roi.is_none() && w == sw && h == sh {
         for dy in 0..h as usize {
             let src_row = &frame.data[dy * src_stride..dy * src_stride + dst_row_bytes];
-            let dst_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+            let dst_off = dy * dst_stride_bytes;
+            let dst_row = &mut dst[dst_off..dst_off + dst_row_bytes];
             for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
                 let a = s[3] as u32;
                 d[0] = div255_round(s[0] as u32 * a);
@@ -2612,22 +3506,35 @@ pub fn resample_and_premultiply_bgra(
         return;
     }
 
+    let (roi_x, roi_y, roi_w, roi_h) = if let Some(r) = src_roi {
+        let rx = r.x.clamp(0.0, (sw.saturating_sub(1)) as f32) as f64;
+        let ry = r.y.clamp(0.0, (sh.saturating_sub(1)) as f32) as f64;
+        let rw = r.width.max(1.0).min((sw as f32 - rx as f32).max(1.0)) as f64;
+        let rh = r.height.max(1.0).min((sh as f32 - ry as f32).max(1.0)) as f64;
+        (rx, ry, rw, rh)
+    } else {
+        (0.0, 0.0, sw as f64, sh as f64)
+    };
+    let rx_key = (roi_x as f32).to_bits();
+    let rw_key = (roi_w as f32).to_bits();
+
     if smooth_scaling && sw > 1 && sh > 1 {
-        // Rebuild X lookup table ONLY when `(sw, w)` changes.
-        if scratch.last_dims != (sw, w, true) || scratch.x_lut_bilinear.len() != w as usize {
+        let lut_key = (sw, w, rx_key, rw_key, true);
+        // Rebuild X lookup table ONLY when source ROI X / width or destination width changes.
+        if scratch.last_key != lut_key || scratch.x_lut_bilinear.len() != w as usize {
             scratch.x_lut_bilinear.clear();
             scratch.x_lut_bilinear.reserve(w as usize);
-            let scale_x = (sw as f64) / (w as f64);
+            let scale_x = roi_w / (w as f64);
             let max_sx = (sw - 1) as f64;
             for dx in 0..w {
-                let fx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+                let fx = (roi_x + (dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
                 let x0 = fx.floor() as u32;
                 let x1 = (x0 + 1).min(sw - 1);
                 let wx1 = ((fx - x0 as f64) * 256.0).round().clamp(0.0, 256.0) as u16;
                 let wx0 = 256 - wx1;
                 scratch.x_lut_bilinear.push((x0 * 4, x1 * 4, wx0, wx1));
             }
-            scratch.last_dims = (sw, w, true);
+            scratch.last_key = lut_key;
         }
 
         if scratch.row_a.len() != dst_row_bytes {
@@ -2637,13 +3544,13 @@ pub fn resample_and_premultiply_bgra(
             scratch.row_b.resize(dst_row_bytes, 0);
         }
 
-        let scale_y = (sh as f64) / (h as f64);
+        let scale_y = roi_h / (h as f64);
         let max_sy = (sh - 1) as f64;
         let mut cached_y_a: usize = usize::MAX;
         let mut cached_y_b: usize = usize::MAX;
 
         for dy in 0..h {
-            let fy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+            let fy = (roi_y + (dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
             let y0 = fy.floor() as usize;
             let y1 = (y0 + 1).min((sh - 1) as usize);
             let wy1 = ((fy - y0 as f64) * 256.0).round().clamp(0.0, 256.0) as u32;
@@ -2666,7 +3573,8 @@ pub fn resample_and_premultiply_bgra(
                 cached_y_b = y1;
             }
 
-            let dst_row = &mut dst[(dy as usize) * dst_row_bytes..(dy as usize + 1) * dst_row_bytes];
+            let dst_off = (dy as usize) * dst_stride_bytes;
+            let dst_row = &mut dst[dst_off..dst_off + dst_row_bytes];
             if y0 == y1 || wy1 == 0 {
                 for (s, d) in scratch
                     .row_a
@@ -2699,20 +3607,38 @@ pub fn resample_and_premultiply_bgra(
             }
         }
     } else {
-        // Nearest-neighbor with precomputed X LUT + branchless premultiply
-        if scratch.last_dims != (sw, w, false) || scratch.x_lut_nearest.len() != w as usize {
+        // Nearest-neighbor stride preview with precomputed X LUT + branchless premultiply
+        let lut_key = (sw, w, rx_key, rw_key, false);
+        if scratch.last_key != lut_key || scratch.x_lut_nearest.len() != w as usize {
             scratch.x_lut_nearest.clear();
             scratch.x_lut_nearest.reserve(w as usize);
-            for dx in 0..w {
-                let sx = ((dx as u64) * (sw as u64) / (w as u64)).min((sw - 1) as u64) as usize;
-                scratch.x_lut_nearest.push(sx * 4);
+            if src_roi.is_none() {
+                for dx in 0..w {
+                    let sx = ((dx as u64) * (sw as u64) / (w as u64)).min((sw - 1) as u64) as usize;
+                    scratch.x_lut_nearest.push(sx * 4);
+                }
+            } else {
+                let scale_x = roi_w / (w as f64);
+                let max_sx = (sw - 1) as isize;
+                for dx in 0..w {
+                    let sx = ((roi_x + (dx as f64 + 0.5) * scale_x).floor() as isize)
+                        .clamp(0, max_sx) as usize;
+                    scratch.x_lut_nearest.push(sx * 4);
+                }
             }
-            scratch.last_dims = (sw, w, false);
+            scratch.last_key = lut_key;
         }
+        let scale_y = roi_h / (h as f64);
+        let max_sy = (sh - 1) as isize;
         for dy in 0..h {
-            let sy = ((dy as u64) * (sh as u64) / (h as u64)).min((sh - 1) as u64) as usize;
+            let sy = if src_roi.is_none() {
+                ((dy as u64) * (sh as u64) / (h as u64)).min((sh - 1) as u64) as usize
+            } else {
+                ((roi_y + (dy as f64 + 0.5) * scale_y).floor() as isize).clamp(0, max_sy) as usize
+            };
             let src_row = &frame.data[sy * src_stride..];
-            let dst_row = &mut dst[(dy as usize) * dst_row_bytes..(dy as usize + 1) * dst_row_bytes];
+            let dst_off = (dy as usize) * dst_stride_bytes;
+            let dst_row = &mut dst[dst_off..dst_off + dst_row_bytes];
             for (&s_off, d) in scratch
                 .x_lut_nearest
                 .iter()
@@ -2737,6 +3663,41 @@ fn present_layered_bgra(
     opacity: f32,
     smooth_scaling: bool,
 ) -> Result<(), PinError> {
+    present_layered_bgra_ex(
+        hwnd_raw,
+        cached_dib_slot,
+        frame,
+        None,
+        rect,
+        opacity,
+        smooth_scaling,
+        false,
+        None,
+        None,
+        &[],
+        None,
+        false,
+    )
+    .map(|_| ())
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn present_layered_bgra_ex(
+    hwnd_raw: isize,
+    cached_dib_slot: Option<&mut Option<CachedDib>>,
+    frame: &BgraFrame,
+    src_roi: Option<RectF>,
+    rect: PhysicalRect,
+    opacity: f32,
+    smooth_scaling: bool,
+    show_shadow_if_roi: bool,
+    click_through_halo_if_roi: Option<RgbaColor>,
+    border: Option<(RgbaColor, u32)>,
+    ocr_client_rects: &[RectF],
+    quick_menu_overlay: Option<(&BgraFrame, RectF)>,
+    allow_headroom: bool,
+) -> Result<bool, PinError> {
     use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
     use windows::Win32::Graphics::Gdi::{
         GetDC, ReleaseDC, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION,
@@ -2756,13 +3717,39 @@ fn present_layered_bgra(
         let mut transient_dib: Option<CachedDib> = None;
         let dib_slot = cached_dib_slot.unwrap_or(&mut transient_dib);
 
-        let needs_alloc = dib_slot
-            .as_ref()
-            .is_none_or(|d| d.width != w || d.height != h);
+        let needs_alloc = match dib_slot.as_ref() {
+            None => true,
+            Some(d) => {
+                if w > d.cap_w || h > d.cap_h {
+                    true
+                } else if allow_headroom {
+                    // Reuse existing DIB across zoom ticks unless shrunk below 1/3 capacity area!
+                    (w as u64).saturating_mul(h as u64).saturating_mul(3)
+                        < (d.cap_w as u64).saturating_mul(d.cap_h as u64)
+                } else {
+                    // Exact present reuses when fitting within 2x area (avoids realloc after zoom).
+                    (w as u64).saturating_mul(h as u64).saturating_mul(2)
+                        < (d.cap_w as u64).saturating_mul(d.cap_h as u64)
+                }
+            }
+        };
+
+        let mut did_alloc = false;
         if needs_alloc {
+            let (cap_w, cap_h) = if allow_headroom && dib_slot.is_some() {
+                (
+                    (w.saturating_mul(5) / 4).max(w).min(8192),
+                    (h.saturating_mul(5) / 4).max(h).min(8192),
+                )
+            } else {
+                (w, h)
+            };
             *dib_slot = None; // Drop old DIB first so peak memory doesn't overlap!
-            match CachedDib::create(hdc_screen, w, h) {
-                Ok(new_dib) => *dib_slot = Some(new_dib),
+            match CachedDib::create(hdc_screen, cap_w, cap_h, w, h) {
+                Ok(new_dib) => {
+                    *dib_slot = Some(new_dib);
+                    did_alloc = true;
+                }
                 Err(e) => {
                     let _ = ReleaseDC(None, hdc_screen);
                     return Err(e);
@@ -2771,9 +3758,68 @@ fn present_layered_bgra(
         }
 
         let dib = dib_slot.as_mut().unwrap();
-        let dst_ptr = dib.bits;
-        let dst = std::slice::from_raw_parts_mut(dst_ptr, (w as usize) * (h as usize) * 4);
-        resample_and_premultiply_bgra(frame, dst, w, h, smooth_scaling, &mut dib.scratch);
+        dib.width = w;
+        dib.height = h;
+        dib.invalidate_overlay_cache();
+
+        let stride = dib.stride_bytes();
+        let dst_len = (dib.cap_w as usize) * (dib.cap_h as usize) * 4;
+        let dst = std::slice::from_raw_parts_mut(dib.bits, dst_len);
+        resample_and_premultiply_bgra_strided_roi(
+            frame,
+            src_roi,
+            dst,
+            stride,
+            w,
+            h,
+            smooth_scaling,
+            &mut dib.scratch,
+        );
+        if src_roi.is_some() {
+            paint_premul_static_edges_bgra(
+                dst,
+                stride,
+                w,
+                h,
+                show_shadow_if_roi,
+                click_through_halo_if_roi,
+            );
+        }
+
+        let has_overlay = !ocr_client_rects.is_empty() || quick_menu_overlay.is_some();
+        if has_overlay {
+            dib.ensure_clean_overlay_base();
+            let dst = std::slice::from_raw_parts_mut(dib.bits, dst_len);
+            if !ocr_client_rects.is_empty() {
+                blend_ocr_selection_rects_premul_bgra(dst, stride, w, h, ocr_client_rects);
+                for &r in ocr_client_rects {
+                    let x0 = r.x.floor().max(0.0).min(w as f32) as i32;
+                    let y0 = r.y.floor().max(0.0).min(h as f32) as i32;
+                    let x1 = r.right().ceil().max(0.0).min(w as f32) as i32;
+                    let y1 = r.bottom().ceil().max(0.0).min(h as f32) as i32;
+                    if x1 > x0 && y1 > y0 {
+                        dib.overlay_dirty_rects.push(PhysicalRect::new(
+                            x0,
+                            y0,
+                            (x1 - x0) as u32,
+                            (y1 - y0) as u32,
+                        ));
+                    }
+                }
+            }
+            if let Some((qm_frame, qm_rect)) = quick_menu_overlay
+                && let Some(dirty) =
+                    blit_straight_bgra_onto_premul_scaled(dst, stride, w, h, qm_frame, qm_rect)
+            {
+                dib.overlay_dirty_rects.push(dirty);
+            }
+        }
+
+        let dst = std::slice::from_raw_parts_mut(dib.bits, dst_len);
+        if let Some((bc, bw)) = border {
+            paint_premul_border_bgra(dst, stride, w, h, bc, bw);
+        }
+        dib.painted_border = border;
 
         let pt_dst = POINT { x: rect.x, y: rect.y };
         let size = SIZE { cx: w as i32, cy: h as i32 };
@@ -2798,7 +3844,8 @@ fn present_layered_bgra(
         );
 
         let _ = ReleaseDC(None, hdc_screen);
-        res.map_err(|e| PinError::Render(format!("UpdateLayeredWindow failed: {e}")))
+        res.map(|()| did_alloc)
+            .map_err(|e| PinError::Render(format!("UpdateLayeredWindow failed: {e}")))
     }
 }
 
@@ -2812,6 +3859,105 @@ fn monotonic_ms() -> u64 {
 }
 
 #[cfg(target_os = "windows")]
+fn cached_cursor_arrow() -> Option<windows::Win32::UI::WindowsAndMessaging::HCURSOR> {
+    static HANDLE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let raw = *HANDLE.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+            None,
+            windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+        )
+        .map_or(0, |h| h.0 as isize)
+    });
+    (raw != 0).then_some(windows::Win32::UI::WindowsAndMessaging::HCURSOR(
+        raw as *mut core::ffi::c_void,
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn cached_cursor_ibeam() -> Option<windows::Win32::UI::WindowsAndMessaging::HCURSOR> {
+    static HANDLE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let raw = *HANDLE.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+            None,
+            windows::Win32::UI::WindowsAndMessaging::IDC_IBEAM,
+        )
+        .map_or(0, |h| h.0 as isize)
+    });
+    (raw != 0).then_some(windows::Win32::UI::WindowsAndMessaging::HCURSOR(
+        raw as *mut core::ffi::c_void,
+    ))
+}
+
+/// Immediately move the dragged pin HWND (and any multi-selected follower HWNDs atomically via
+/// `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos`) right inside `pin_wnd_proc(WM_MOUSEMOVE)`!
+#[cfg(target_os = "windows")]
+unsafe fn apply_direct_drag_move_win32(
+    hwnd: windows::Win32::Foundation::HWND,
+    new_origin: PhysicalPoint,
+    follower_moves: &[(PinId, isize, PhysicalPoint)],
+    in_direct_flag: &AtomicBool,
+) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, IsWindow, SetWindowPos,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+    in_direct_flag.store(true, Ordering::Release);
+
+    if follower_moves.is_empty() {
+        let _ = unsafe { SetWindowPos(hwnd, None, new_origin.x, new_origin.y, 0, 0, flags) };
+    } else {
+        let mut batch_ok = false;
+        if let Ok(mut hdwp) = unsafe { BeginDeferWindowPos((1 + follower_moves.len()) as i32) } {
+            if let Ok(next) =
+                unsafe { DeferWindowPos(hdwp, hwnd, None, new_origin.x, new_origin.y, 0, 0, flags) }
+            {
+                hdwp = next;
+                let mut all_deferred = true;
+                for &(_, fhwnd_raw, forigin) in follower_moves {
+                    if fhwnd_raw == 0 {
+                        continue;
+                    }
+                    let fhwnd = HWND(fhwnd_raw as *mut core::ffi::c_void);
+                    if !unsafe { IsWindow(Some(fhwnd)).as_bool() } {
+                        continue;
+                    }
+                    match unsafe {
+                        DeferWindowPos(hdwp, fhwnd, None, forigin.x, forigin.y, 0, 0, flags)
+                    } {
+                        Ok(nh) => hdwp = nh,
+                        Err(_) => {
+                            all_deferred = false;
+                            break;
+                        }
+                    }
+                }
+                if all_deferred {
+                    batch_ok = unsafe { EndDeferWindowPos(hdwp).is_ok() };
+                }
+            }
+        }
+        if !batch_ok {
+            let _ = unsafe { SetWindowPos(hwnd, None, new_origin.x, new_origin.y, 0, 0, flags) };
+            for &(_, fhwnd_raw, forigin) in follower_moves {
+                if fhwnd_raw == 0 {
+                    continue;
+                }
+                let fhwnd = HWND(fhwnd_raw as *mut core::ffi::c_void);
+                if unsafe { IsWindow(Some(fhwnd)).as_bool() } {
+                    let _ =
+                        unsafe { SetWindowPos(fhwnd, None, forigin.x, forigin.y, 0, 0, flags) };
+                }
+            }
+        }
+    }
+
+    in_direct_flag.store(false, Ordering::Release);
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn pin_wnd_proc(
     hwnd: windows::Win32::Foundation::HWND,
     msg: u32,
@@ -2819,20 +3965,20 @@ unsafe extern "system" fn pin_wnd_proc(
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     use std::sync::atomic::Ordering;
-    use windows::Win32::Foundation::{LRESULT, POINT, RECT};
-    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::Foundation::{HWND, LRESULT, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_F4, VK_LWIN, VK_MENU,
         VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadCursorW, SetCursor,
+        DefWindowProcW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, SetCursor,
         GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-        HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, IDC_ARROW, IDC_IBEAM, WM_CAPTURECHANGED, WM_CLOSE,
-        WM_CONTEXTMENU, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-        WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
-        WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU,
+        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDBLCLK,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED,
+        WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     let ud_raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
@@ -2862,11 +4008,16 @@ unsafe extern "system" fn pin_wnd_proc(
     let decode_client_and_screen = |lp: isize| -> (PointF, PhysicalPoint) {
         let cx = (lp & 0xFFFF) as i16 as i32;
         let cy = ((lp >> 16) & 0xFFFF) as i16 as i32;
-        let mut wr = RECT::default();
-        let (sx, sy) = if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() } {
-            (wr.left + cx, wr.top + cy)
+        let mut pt = POINT { x: cx, y: cy };
+        let (sx, sy) = if unsafe { ClientToScreen(hwnd, &mut pt).as_bool() } {
+            (pt.x, pt.y)
         } else {
-            (cx, cy)
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() } {
+                (wr.left + cx, wr.top + cy)
+            } else {
+                (cx, cy)
+            }
         };
         (PointF::new(cx as f32, cy as f32), PhysicalPoint::new(sx, sy))
     };
@@ -2945,7 +4096,7 @@ unsafe extern "system" fn pin_wnd_proc(
                     let ny = (cur.y - wr.top) as f32 / h;
                     let npt = PointF::new(nx, ny);
                     if ud.ocr_hover_boxes.iter().any(|r| r.contains(npt)) {
-                        if let Ok(ibeam) = unsafe { LoadCursorW(None, IDC_IBEAM) } {
+                        if let Some(ibeam) = cached_cursor_ibeam() {
                             unsafe {
                                 let _ = SetCursor(Some(ibeam));
                             }
@@ -2953,7 +4104,7 @@ unsafe extern "system" fn pin_wnd_proc(
                         }
                     }
                 }
-                if let Ok(arrow) = unsafe { LoadCursorW(None, IDC_ARROW) } {
+                if let Some(arrow) = cached_cursor_arrow() {
                     unsafe {
                         let _ = SetCursor(Some(arrow));
                     }
@@ -3020,14 +4171,40 @@ unsafe extern "system" fn pin_wnd_proc(
             let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let cursor = PhysicalPoint::new(sx, sy);
             let (mods, win) = read_mods();
-            push_and_notify(NativeWindowInput::Wheel {
-                pin_id: ud.pin_id,
-                delta,
-                cursor: PhysicalPoint::new(sx, sy),
-                mods,
-                win,
-            });
+            // Coalesce rapid wheel ticks for the same pin & modifiers before dispatching!
+            {
+                let mut q = ud.events.lock();
+                if let Some(NativeWindowInput::Wheel {
+                    pin_id,
+                    delta: prev_delta,
+                    cursor: prev_cursor,
+                    mods: prev_mods,
+                    win: prev_win,
+                }) = q.back_mut()
+                    && *pin_id == ud.pin_id
+                    && *prev_mods == mods
+                    && *prev_win == win
+                {
+                    let merged = prev_delta.saturating_add(delta);
+                    if merged == 0 {
+                        q.pop_back();
+                    } else {
+                        *prev_delta = merged;
+                        *prev_cursor = cursor;
+                    }
+                } else if delta != 0 {
+                    q.push_back(NativeWindowInput::Wheel {
+                        pin_id: ud.pin_id,
+                        delta,
+                        cursor,
+                        mods,
+                        win,
+                    });
+                }
+            }
+            ud.notify.signal();
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
@@ -3078,18 +4255,156 @@ unsafe extern "system" fn pin_wnd_proc(
             unsafe {
                 SetCapture(hwnd);
             }
-            let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
+            let (client_pt, fallback_screen) = decode_client_and_screen(lparam.0);
             let (mods, win) = read_mods();
+
+            let mut wr = RECT::default();
+            let has_wr = unsafe { GetWindowRect(hwnd, &mut wr).is_ok() };
+            let win_w = if has_wr { (wr.right - wr.left).max(1) as f32 } else { 1.0 };
+            let win_h = if has_wr { (wr.bottom - wr.top).max(1) as f32 } else { 1.0 };
+            let norm_pt = PointF::new(client_pt.x / win_w, client_pt.y / win_h);
+
+            let hit_quick_menu = !mods.alt
+                && ud
+                    .direct_drag_cfg
+                    .quick_menu_norm_bounds
+                    .is_some_and(|r| r.contains(norm_pt));
+            let hit_ocr_word =
+                !mods.alt && ud.ocr_hover_boxes.iter().any(|r| r.contains(norm_pt));
+
+            let plain_direct = !mods.ctrl
+                && !mods.shift
+                && !mods.alt
+                && !win
+                && ud.direct_drag_cfg.allow_plain_left_drag
+                && !ud.direct_drag_cfg.ocr_selectable_complex
+                && !hit_quick_menu
+                && !hit_ocr_word;
+            let alt_direct = !mods.ctrl
+                && !mods.shift
+                && mods.alt
+                && !win
+                && ud.direct_drag_cfg.allow_alt_left_drag;
+
+            if has_wr && (plain_direct || alt_direct) {
+                let mut cur = POINT::default();
+                let start_cursor = if unsafe { GetCursorPos(&mut cur).is_ok() } {
+                    PhysicalPoint::new(cur.x, cur.y)
+                } else {
+                    fallback_screen
+                };
+                let start_origin = PhysicalPoint::new(wr.left, wr.top);
+                let size = ((wr.right - wr.left).max(1) as u32, (wr.bottom - wr.top).max(1) as u32);
+                let mut followers = Vec::with_capacity(ud.direct_drag_cfg.followers.len());
+                for &(fid, fhwnd_raw) in &ud.direct_drag_cfg.followers {
+                    if fhwnd_raw == 0 {
+                        continue;
+                    }
+                    let fhwnd = HWND(fhwnd_raw as *mut core::ffi::c_void);
+                    let mut fwr = RECT::default();
+                    if unsafe { IsWindow(Some(fhwnd)).as_bool() }
+                        && unsafe { GetWindowRect(fhwnd, &mut fwr).is_ok() }
+                    {
+                        followers.push(DirectDragFollower {
+                            pin_id: fid,
+                            hwnd_raw: fhwnd_raw,
+                            start_origin: PhysicalPoint::new(fwr.left, fwr.top),
+                            size: (
+                                (fwr.right - fwr.left).max(1) as u32,
+                                (fwr.bottom - fwr.top).max(1) as u32,
+                            ),
+                        });
+                    }
+                }
+                *ud.direct_drag.lock() = Some(DirectDragState::new(
+                    ud.pin_id,
+                    start_cursor,
+                    start_origin,
+                    size,
+                    followers,
+                ));
+                push_and_notify(NativeWindowInput::DirectDragBegin {
+                    pin_id: ud.pin_id,
+                    client_pt,
+                    screen_pt: start_cursor,
+                    mods,
+                    win,
+                });
+                return LRESULT(0);
+            }
+
             push_and_notify(NativeWindowInput::PointerDown {
                 pin_id: ud.pin_id,
                 client_pt,
-                screen_pt,
+                screen_pt: fallback_screen,
                 mods,
                 win,
             });
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            // Zero-round-trip 1:1 hardware-cursor direct drag path: move window IMMEDIATELY
+            // using absolute `GetCursorPos()` delta from drag start anchor BEFORE returning!
+            let direct_step = {
+                let mut guard = ud.direct_drag.lock();
+                if let Some(ref mut drag) = *guard {
+                    let mut cur = POINT::default();
+                    if unsafe { GetCursorPos(&mut cur).is_ok() } {
+                        let cursor_pt = PhysicalPoint::new(cur.x, cur.y);
+                        Some((cursor_pt, drag.step(cursor_pt)))
+                    } else {
+                        Some((drag.start_cursor, None))
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((cursor_pt, maybe_move)) = direct_step {
+                if let Some((new_origin, follower_moves)) = maybe_move {
+                    unsafe {
+                        apply_direct_drag_move_win32(
+                            hwnd,
+                            new_origin,
+                            &follower_moves,
+                            &ud.in_direct_set_window_pos,
+                        );
+                    }
+                    let follower_origins: Vec<(PinId, PhysicalPoint)> = follower_moves
+                        .into_iter()
+                        .map(|(fid, _, pos)| (fid, pos))
+                        .collect();
+                    let ts = monotonic_ms();
+                    {
+                        let mut q = ud.events.lock();
+                        if let Some(NativeWindowInput::DirectDragSync {
+                            pin_id,
+                            screen_pt: prev_s,
+                            new_origin: prev_o,
+                            follower_origins: prev_f,
+                            timestamp_ms: prev_ts,
+                        }) = q.back_mut()
+                            && *pin_id == ud.pin_id
+                            && ts.saturating_sub(*prev_ts) < 12
+                        {
+                            *prev_s = cursor_pt;
+                            *prev_o = new_origin;
+                            *prev_f = follower_origins;
+                            *prev_ts = ts;
+                        } else {
+                            q.push_back(NativeWindowInput::DirectDragSync {
+                                pin_id: ud.pin_id,
+                                screen_pt: cursor_pt,
+                                new_origin,
+                                follower_origins,
+                                timestamp_ms: ts,
+                            });
+                        }
+                    }
+                    ud.notify.signal();
+                }
+                return LRESULT(0);
+            }
+
             let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
             let (mods, win) = read_mods();
             {
@@ -3126,6 +4441,28 @@ unsafe extern "system" fn pin_wnd_proc(
                 if GetCapture() == hwnd {
                     let _ = ReleaseCapture();
                 }
+            }
+            if let Some(mut drag) = ud.direct_drag.lock().take() {
+                let mut cur = POINT::default();
+                if unsafe { GetCursorPos(&mut cur).is_ok() }
+                    && let Some((new_origin, follower_moves)) =
+                        drag.step(PhysicalPoint::new(cur.x, cur.y))
+                {
+                    unsafe {
+                        apply_direct_drag_move_win32(
+                            hwnd,
+                            new_origin,
+                            &follower_moves,
+                            &ud.in_direct_set_window_pos,
+                        );
+                    }
+                }
+                push_and_notify(NativeWindowInput::DirectDragEnd {
+                    pin_id: ud.pin_id,
+                    new_origin: drag.last_origin,
+                    follower_origins: drag.current_follower_origins(),
+                });
+                return LRESULT(0);
             }
             let (client_pt, screen_pt) = decode_client_and_screen(lparam.0);
             let (mods, win) = read_mods();
@@ -3231,14 +4568,22 @@ unsafe extern "system" fn pin_wnd_proc(
             LRESULT(1)
         }
         WM_CAPTURECHANGED => {
-            push_and_notify(NativeWindowInput::CaptureLost { pin_id: ud.pin_id });
+            if let Some(drag) = ud.direct_drag.lock().take() {
+                push_and_notify(NativeWindowInput::DirectDragEnd {
+                    pin_id: ud.pin_id,
+                    new_origin: drag.last_origin,
+                    follower_origins: drag.current_follower_origins(),
+                });
+            } else {
+                push_and_notify(NativeWindowInput::CaptureLost { pin_id: ud.pin_id });
+            }
             LRESULT(0)
         }
         WM_TIMER => {
             let now = monotonic_ms();
             let prev = ud.last_timer_ms.swap(now, Ordering::AcqRel);
             let dt_ms = if prev == 0 {
-                if wparam.0 == 1 { 16 } else { 100 }
+                if wparam.0 == TIMER_ID_DYNAMIC_PLAYBACK { 16 } else { 100 }
             } else {
                 now.saturating_sub(prev).clamp(1, 100) as u32
             };
@@ -3279,6 +4624,9 @@ unsafe extern "system" fn pin_wnd_proc(
             LRESULT(0)
         }
         WM_WINDOWPOSCHANGED => {
+            if ud.in_direct_set_window_pos.load(Ordering::Acquire) {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
             use windows::Win32::UI::WindowsAndMessaging::{SWP_NOSIZE, WINDOWPOS};
             let mut wr = RECT::default();
             if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() } {
@@ -3289,16 +4637,24 @@ unsafe extern "system" fn pin_wnd_proc(
                 } else {
                     true
                 };
+                {
+                    let mut q = ud.events.lock();
+                    if let Some(NativeWindowInput::Moved {
+                        pin_id,
+                        new_rect: prev_rect,
+                    }) = q.back_mut()
+                        && *pin_id == ud.pin_id
+                    {
+                        *prev_rect = rect;
+                    } else {
+                        q.push_back(NativeWindowInput::Moved {
+                            pin_id: ud.pin_id,
+                            new_rect: rect,
+                        });
+                    }
+                }
                 if size_changed {
-                    push_and_notify(NativeWindowInput::Moved {
-                        pin_id: ud.pin_id,
-                        new_rect: rect,
-                    });
-                } else {
-                    ud.events.lock().push_back(NativeWindowInput::Moved {
-                        pin_id: ud.pin_id,
-                        new_rect: rect,
-                    });
+                    ud.notify.signal();
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

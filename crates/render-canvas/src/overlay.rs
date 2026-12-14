@@ -11,7 +11,7 @@ use crate::error::RenderError;
 use crate::gpu_annot::{
     self, build_text_annotation_layout, compute_smart_erase_roi, query_text_caret_local,
     rdp_simplify, smooth_ink_ema, upload_rgba_to_d2d_bitmap, InlineTextEditRenderInfo,
-    MonitorRenderCache, WheelHudState,
+    LivePreviewRef, MonitorRenderCache, WheelHudState,
 };
 use crate::gpu_ctx::{GpuContext, MonitorSwapChain};
 use crate::inpaint::apply_smart_erase_inpaint;
@@ -33,7 +33,7 @@ use core_types::color::{format_color_template, ColorFormatEntry};
 use core_types::command::{CaptureFrameEffect, ShotAction};
 use core_types::config::{
     AppConfig, CaptureWheelAction, GuideDisplayTrigger, HighlighterAngleMode, QrDetectMode,
-    SecondaryEditMode, UiDetectionMode,
+    SecondaryEditMode, ToolbarModulesConfig, UiDetectionMode,
 };
 use core_types::geometry::{
     hit_test_rect_handles, resize_rect_with_handle, AnchorDisplayMode, CaptureRegion,
@@ -57,6 +57,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_COMBINE_MODE_UNION, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_ROUNDED_RECT,
 };
+use windows::Win32::Graphics::DirectComposition::IDCompositionDevice;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -85,19 +86,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, ShowWindow, TranslateMessage, WaitMessage, CS_DBLCLKS, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, HCURSOR, HMENU, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, PM_REMOVE, SW_SHOWNA, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, PM_NOREMOVE, PM_REMOVE,
+    SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const CF_UNICODETEXT_ID: u32 = 13;
 const ANIM_TICK_TIMER_ID: usize = 1;
 const CARET_TIMER_ID: usize = 2;
 const F5_HOLD_TIMER_ID: usize = 3;
-const UIA_THROTTLE_MS: u64 = 35;
 
 /// Posted by an async UIA worker to wake the overlay when refined hover hierarchy rects are ready.
 pub const WM_APP_UIA_READY: u32 = WM_APP + 41;
@@ -105,6 +105,8 @@ pub const WM_APP_UIA_READY: u32 = WM_APP + 41;
 pub const WM_APP_QR_READY: u32 = WM_APP + 42;
 /// Posted internally when an async tiny-ROI SmartErase inpaint patch finishes.
 pub const WM_APP_INPAINT_READY: u32 = WM_APP + 43;
+/// Posted by an async Auto-Mosaic worker when background OCR/privacy detection completes.
+pub const WM_APP_AUTOMOSAIC_READY: u32 = WM_APP + 44;
 
 /// Per-monitor dirty bitmask tracker eliminating multi-monitor full-screen redraw storms!
 ///
@@ -233,6 +235,26 @@ pub trait OverlayHost {
         Vec::new()
     }
 
+    /// Non-blocking async Auto-Mosaic privacy detection request fired on `Shift+[` or clicking
+    /// Auto-Mosaic, eliminating the 300–1200 ms WinRT OCR UI freeze!
+    ///
+    /// Return `true` when the host accepted the background scan and will post
+    /// `PostMessageW(notify_hwnd, WM_APP_AUTOMOSAIC_READY, WPARAM(seq), 0)` upon completion.
+    fn request_async_auto_mosaic(
+        &mut self,
+        _seq: u64,
+        _crop: RgbaFrame,
+        _notify_hwnd: isize,
+    ) -> bool {
+        false
+    }
+
+    /// Poll completed async Auto-Mosaic detections `(seq, detections)` when
+    /// [`WM_APP_AUTOMOSAIC_READY`] arrives.
+    fn poll_async_auto_mosaic(&mut self) -> Option<(u64, Vec<PrivacyDetection>)> {
+        None
+    }
+
     /// Synchronous QR / barcode detection fallback (used in headless unit tests and explicit sync fallback).
     fn detect_barcodes(&mut self, _crop: &RgbaFrame) -> Vec<BarcodeResult> {
         Vec::new()
@@ -289,6 +311,9 @@ pub struct OverlayOutcome {
     pub base_override: Option<RgbaFrame>,
     /// Populated when the user copied/opened a QR or barcode payload from the live QR banner.
     pub qr_text: Option<String>,
+    /// Populated when the user scaled toolbar icons via `[−]`/`[+]` inside the `···` popover
+    /// (`16..=36` DIP) so `app-shell` persists it automatically to `config.toml`.
+    pub updated_toolbar_icon_size: Option<u8>,
 }
 
 /// Keyboard modifier flags used by [`OverlayState`].
@@ -486,7 +511,14 @@ pub struct OverlayState {
     pub notify_hwnd: isize,
     pub qr_scan_seq: u64,
     pending_qr_show_empty: bool,
+    pub auto_mosaic_scan_seq: u64,
+    auto_mosaic_pending_rect: PhysicalRect,
     pending_smart_erase_ids: Vec<AnnotationId>,
+    /// Populated when the user clicks `[−]`/`[+]` inside the `···` popover (`16..=36` DIP).
+    pub updated_toolbar_icon_size: Option<u8>,
+    /// Deferred single-per-frame toolbar layout recompute (enabled in live modal `PeekMessageW` loop).
+    pub defer_toolbar_recompute: bool,
+    toolbar_dirty: bool,
     drag: DragMode,
 }
 
@@ -616,7 +648,12 @@ impl OverlayState {
             notify_hwnd: 0,
             qr_scan_seq: 0,
             pending_qr_show_empty: false,
+            auto_mosaic_scan_seq: 0,
+            auto_mosaic_pending_rect: PhysicalRect::default(),
             pending_smart_erase_ids: Vec::new(),
+            updated_toolbar_icon_size: None,
+            defer_toolbar_recompute: false,
+            toolbar_dirty: false,
             drag: DragMode::None,
         };
         state.recompute_toolbar();
@@ -639,7 +676,32 @@ impl OverlayState {
         self.region.bounding_box()
     }
 
+    /// Mark toolbar layout dirty; when inside the live `PeekMessageW` burst loop
+    /// (`defer_toolbar_recompute == true`), defers layout calculation so `recompute_toolbar()`
+    /// runs AT MOST ONCE per rendered frame instead of up to 64× per mouse burst!
+    #[inline]
+    pub fn mark_toolbar_dirty(&mut self) {
+        if self.defer_toolbar_recompute {
+            self.toolbar_dirty = true;
+        } else {
+            self.recompute_toolbar();
+        }
+    }
+
+    /// Flush any deferred toolbar layout recomputation (at most once per frame, or right before click hit-test).
+    #[inline]
+    pub fn flush_toolbar_if_dirty(&mut self) -> bool {
+        if self.toolbar_dirty {
+            self.toolbar_dirty = false;
+            self.recompute_toolbar();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn recompute_toolbar(&mut self) {
+        self.toolbar_dirty = false;
         let sel = self.selection_rect();
         let dpi = self
             .desktop
@@ -658,6 +720,7 @@ impl OverlayState {
                 can_redo: self.scene.can_redo(),
                 dpi_scale: dpi,
                 icon_size: self.config.appearance.toolbar_icon_size,
+                toolbar_modules: self.config.screenshot.toolbar_modules.clone(),
                 capture_mode: self.region.mode,
                 bool_op: self.region_bool_op,
                 display_unit: self.display_unit,
@@ -876,9 +939,17 @@ impl OverlayState {
         self.last_anim_tick_at = Some(now);
         let mut changed = false;
 
-        // 1. Hover rect critically-damped spring (snap if jump > 400 DIP or settled < 0.35 DIP)
+        // 1. Hover rect fast critically-damped snap (λ=45, or instant snap when animation disabled
+        //    or during active selection drag — ZERO sluggish 15.6ms spring lag!)
         if let Some(tgt) = self.hover_rect {
             let tr = RectF::new(tgt.x as f32, tgt.y as f32, tgt.width as f32, tgt.height as f32);
+            let instant_snap = !self.config.appearance.selection_switch_animation
+                || matches!(
+                    self.drag,
+                    DragMode::CreatingRect { .. }
+                        | DragMode::MovingSelection { .. }
+                        | DragMode::ResizingSelection { .. }
+                );
             let dpi = self
                 .desktop
                 .monitor_for_rect(tgt)
@@ -886,11 +957,13 @@ impl OverlayState {
                 .unwrap_or(1.0);
             if let Some(vis) = self.visual_hover_rect {
                 let c_dist = vis.center().distance_to(tr.center());
-                if c_dist > 400.0 * dpi {
-                    self.visual_hover_rect = Some(tr);
-                    changed = true;
+                if instant_snap || c_dist > 400.0 * dpi {
+                    if vis != tr {
+                        self.visual_hover_rect = Some(tr);
+                        changed = true;
+                    }
                 } else {
-                    let k = 1.0 - (-24.0 * dt).exp();
+                    let k = 1.0 - (-45.0 * dt).exp();
                     let nx = vis.x + (tr.x - vis.x) * k;
                     let ny = vis.y + (tr.y - vis.y) * k;
                     let nw = vis.width + (tr.width - vis.width) * k;
@@ -1051,7 +1124,7 @@ impl OverlayState {
             corner_radius: self.corner_radius,
         };
         self.selected_from_hover = false;
-        self.recompute_toolbar();
+        self.mark_toolbar_dirty();
     }
 
     fn apply_element_margin(&self, rect: PhysicalRect) -> PhysicalRect {
@@ -1061,7 +1134,8 @@ impl OverlayState {
     }
 
     /// Query `host.detect_ui_element` to refresh hovered window/UI element hierarchy (`P0-01`).
-    /// When `throttle` is true (live `WM_MOUSEMOVE`), rate-limits queries to ~35ms.
+    /// Layer-1 cached `EnumWindows` hit-testing runs at **0 ms throttle** (full native 144–240 Hz!),
+    /// while async STA UIA polling stays strictly non-blocking on its background worker thread.
     pub fn update_hover_detection_with_host(
         &mut self,
         pt: PhysicalPoint,
@@ -1090,24 +1164,16 @@ impl OverlayState {
             self.hover_hierarchy.clear();
             self.hover_hierarchy_depth = 0;
             self.hover_rect = None;
+            self.visual_hover_rect = None;
             return had;
         }
         // Only run live hover detection before selection is made OR in MultiWindow mode
         if !self.selection_rect().is_empty() && !is_multi_win {
             return false;
         }
-        if throttle {
-            if let Some(last) = self.last_uia_query_at {
-                if last.elapsed() < Duration::from_millis(UIA_THROTTLE_MS)
-                    && (pt.x - self.last_uia_query_pt.x).abs() <= 2
-                    && (pt.y - self.last_uia_query_pt.y).abs() <= 2
-                {
-                    return false;
-                }
-                if last.elapsed() < Duration::from_millis(UIA_THROTTLE_MS) {
-                    return false;
-                }
-            }
+        // 0 ms time cap: only skip duplicate identical pixel queries when `throttle == true`!
+        if throttle && pt == self.last_uia_query_pt {
+            return false;
         }
         self.last_uia_query_at = Some(Instant::now());
         self.last_uia_query_pt = pt;
@@ -1123,13 +1189,25 @@ impl OverlayState {
             if !cleaned.is_empty() {
                 self.hover_hierarchy = cleaned;
                 self.hover_hierarchy_depth = 0;
-                self.hover_rect = Some(self.hover_hierarchy[0]);
+                let first = self.hover_hierarchy[0];
+                self.hover_rect = Some(first);
+                if self.visual_hover_rect.is_none()
+                    || !self.config.appearance.selection_switch_animation
+                {
+                    self.visual_hover_rect = Some(RectF::new(
+                        first.x as f32,
+                        first.y as f32,
+                        first.width as f32,
+                        first.height as f32,
+                    ));
+                }
                 return self.hover_rect != prev;
             }
         }
         self.hover_hierarchy.clear();
         self.hover_hierarchy_depth = 0;
         self.hover_rect = None;
+        self.visual_hover_rect = None;
         self.hover_rect != prev
     }
 
@@ -1175,7 +1253,9 @@ impl OverlayState {
         crop_selection_from_monitors(monitor_frames, sel).map(|b| b.to_rgba())
     }
 
-    /// Run offline Auto-Mosaic privacy detection via `host.detect_auto_mosaic` (`P0-03`).
+    /// Run offline Auto-Mosaic privacy detection via `host` (`P0-03`).
+    /// When `self.notify_hwnd != 0` (live Win32 overlay), prefers non-blocking
+    /// `host.request_async_auto_mosaic` so WinRT OCR NEVER freezes the UI thread for 300–1200 ms!
     pub fn run_auto_mosaic_with_host(
         &mut self,
         host: &mut dyn OverlayHost,
@@ -1188,7 +1268,44 @@ impl OverlayState {
         let Some(crop) = self.current_selection_crop(monitor_frames) else {
             return false;
         };
-        let mut detections = host.detect_auto_mosaic(&crop);
+        if self.notify_hwnd != 0 {
+            self.auto_mosaic_scan_seq = self.auto_mosaic_scan_seq.wrapping_add(1);
+            self.auto_mosaic_pending_rect = sel;
+            if host.request_async_auto_mosaic(
+                self.auto_mosaic_scan_seq,
+                crop.clone(),
+                self.notify_hwnd,
+            ) {
+                self.auto_mosaic_scanned_rect = sel;
+                return true;
+            }
+        }
+        let detections = host.detect_auto_mosaic(&crop);
+        self.apply_auto_mosaic_detections(sel, detections)
+    }
+
+    /// Apply completed async Auto-Mosaic privacy detections pushed via [`WM_APP_AUTOMOSAIC_READY`].
+    /// Ignores stale sequence numbers cleanly.
+    pub fn apply_async_auto_mosaic(
+        &mut self,
+        seq: u64,
+        detections: Vec<PrivacyDetection>,
+    ) -> bool {
+        if seq != self.auto_mosaic_scan_seq {
+            return false;
+        }
+        let sel = self.selection_rect();
+        if sel.is_empty() || sel != self.auto_mosaic_pending_rect {
+            return false;
+        }
+        self.apply_auto_mosaic_detections(sel, detections)
+    }
+
+    fn apply_auto_mosaic_detections(
+        &mut self,
+        sel: PhysicalRect,
+        mut detections: Vec<PrivacyDetection>,
+    ) -> bool {
         for (idx, d) in detections.iter_mut().enumerate() {
             if d.id == 0 {
                 d.id = (idx as u64) + 1;
@@ -1458,6 +1575,7 @@ impl OverlayState {
             frame_effect: self.frame_effect,
             base_override,
             qr_text,
+            updated_toolbar_icon_size: self.updated_toolbar_icon_size,
         });
     }
 
@@ -3297,6 +3415,26 @@ impl OverlayState {
                 self.scene_rev = self.scene_rev.wrapping_add(1);
                 self.recompute_toolbar();
             }
+            ToolbarCommand::AdjustToolbarIconSize(delta) => {
+                let cur = self.config.screenshot.toolbar_modules.icon_size_px as i16;
+                let next = (cur + delta as i16).clamp(
+                    ToolbarModulesConfig::MIN_ICON_SIZE_PX as i16,
+                    ToolbarModulesConfig::MAX_ICON_SIZE_PX as i16,
+                ) as u8;
+                self.config.screenshot.toolbar_modules.set_icon_size_px(next);
+                self.config.sync_toolbar_icon_size_from_px();
+                self.updated_toolbar_icon_size = Some(next);
+                self.recompute_toolbar();
+            }
+            ToolbarCommand::OpenToolbarSettings => {
+                self.show_secondary_drawer = false;
+                self.finalize_action_with_frames(
+                    ShotAction::OpenToolbarSettings,
+                    None,
+                    None,
+                    frames_ro,
+                );
+            }
         }
     }
 
@@ -3359,18 +3497,35 @@ impl OverlayState {
             return true;
         }
 
-        // 1. Check interactive InfoBar + Liquid Glass Toolbar + Style Popover hit-test
-        //    (Skip toolbar hit-test when proximity auto-dodge faded it to pass-through!)
+        // 1. Check interactive InfoBar + Liquid Glass Toolbar + Style Popover + `···` Popover hit-test
+        //    (Flush deferred layout first so click hit-testing always sees exact button rects!)
+        self.flush_toolbar_if_dirty();
         let dodge_pass_through = self.is_toolbar_dodging()
             && self.toolbar_layout.docked_inside_selection
             && !self.toolbar_layout.info_bar.contains(pt);
         if !dodge_pass_through {
-            if let Some(cmd) = self.toolbar_layout.hit_test(pt) {
+            if let Some((cmd, close_more)) = self
+                .toolbar_layout
+                .hit_test_button(pt)
+                .map(|b| (b.command, b.closes_more_popover))
+            {
+                if close_more {
+                    self.show_secondary_drawer = false;
+                }
                 self.execute_toolbar_command_with_host(cmd, host, monitor_frames, use_rw);
+                if close_more && !self.is_done() {
+                    self.recompute_toolbar();
+                }
                 return true;
             }
             if self.toolbar_layout.contains_point(pt) {
                 return true;
+            }
+            // Clicking outside an open `···` popover cleanly dismisses it before continuing?
+            // Keep smooth UX: clicking canvas dismisses the `···` popover while proceeding cleanly.
+            if self.show_secondary_drawer {
+                self.show_secondary_drawer = false;
+                self.recompute_toolbar();
             }
         }
 
@@ -4099,7 +4254,7 @@ impl OverlayState {
                 tool,
                 start_local,
                 current_local,
-                points,
+                mut points,
             } => {
                 if tool == AnnotationToolKind::AutoMosaic {
                     let rect = RectF::from_points(start_local, current_local);
@@ -4117,6 +4272,16 @@ impl OverlayState {
                     self.config.annotation.pencil_shift_snap,
                     self.config.annotation.highlighter_angle_mode,
                 );
+                // Append exact release cursor pixel so EMA-damped strokes terminate precisely under cursor!
+                if matches!(
+                    tool,
+                    AnnotationToolKind::Pencil
+                        | AnnotationToolKind::Mosaic
+                        | AnnotationToolKind::Eraser
+                ) && points.last().is_none_or(|p| p.distance_to(final_end) > 0.5)
+                {
+                    points.push(final_end);
+                }
                 // Stage-3 Ink Commit: RDP simplification on Pencil strokes removes 60-75% redundant points!
                 let committed_pts = if tool == AnnotationToolKind::Pencil && self.tool_style.pencil_smoothed {
                     rdp_simplify(&points, 0.75)
@@ -4137,7 +4302,8 @@ impl OverlayState {
                         self.pending_smart_erase_ids.push(id);
                     }
                 }
-                self.toolbar_dodge_alpha = 1.0;
+                // Let `step_animations` smoothly fade `toolbar_dodge_alpha` back to 1.0 (~120ms)
+                // instead of snapping abruptly, so rapid consecutive strokes pass cleanly underneath!
                 self.recompute_toolbar();
                 true
             }
@@ -5559,6 +5725,89 @@ impl OverlayState {
         }
     }
 
+    /// Fast O(1) check whether an active annotation drag preview exists (ZERO `Vec<PointF>` cloning!).
+    #[inline]
+    pub fn has_active_draw_preview(&self) -> bool {
+        matches!(self.drag, DragMode::DrawingAnnotation { .. })
+    }
+
+    /// True when the active drag records every intermediate cursor sample (multi-point freehand strokes).
+    #[inline]
+    pub fn is_freehand_stroke_drag(&self) -> bool {
+        matches!(
+            self.drag,
+            DragMode::CreatingFreehand { .. }
+                | DragMode::DrawingAnnotation {
+                    tool: AnnotationToolKind::Pencil
+                        | AnnotationToolKind::Mosaic
+                        | AnnotationToolKind::Eraser,
+                    ..
+                }
+        )
+    }
+
+    /// Zero-copy borrowed preview for the live GPU renderer: borrows `&[PointF]` directly from
+    /// `DragMode::DrawingAnnotation` with ZERO `Vec<PointF>` heap cloning AND connects directly to
+    /// the exact `current_local` cursor pixel (zero EMA tip lag!).
+    pub fn live_preview_ref(&self) -> Option<LivePreviewRef<'_>> {
+        let DragMode::DrawingAnnotation {
+            tool,
+            start_local,
+            current_local,
+            points,
+        } = &self.drag
+        else {
+            return None;
+        };
+        let s = &self.tool_style;
+        let col = s.current_color();
+        match *tool {
+            AnnotationToolKind::Pencil => Some(LivePreviewRef::Pencil {
+                points: points.as_slice(),
+                live_tip: *current_local,
+                smoothed: s.pencil_smoothed,
+                dash: s.dash,
+                stroke_width: s.stroke_width,
+                color: col,
+                opacity: s.opacity,
+            }),
+            AnnotationToolKind::Polyline => {
+                if points.is_empty() {
+                    return None;
+                }
+                Some(LivePreviewRef::Polyline {
+                    points: points.as_slice(),
+                    live_tip: *current_local,
+                    smooth_curve: s.polyline_smooth,
+                    filled_polygon: s.polyline_filled,
+                    dash: s.dash,
+                    join: s.polyline_join,
+                    cap: s.polyline_cap,
+                    start_marker: s.polyline_start_marker,
+                    end_marker: s.polyline_end_marker,
+                    stroke_width: s.stroke_width,
+                    color: col,
+                    opacity: s.opacity,
+                })
+            }
+            AnnotationToolKind::Mosaic if !s.mosaic_is_rect => Some(LivePreviewRef::MosaicBrush {
+                points: points.as_slice(),
+                live_tip: *current_local,
+                width: s.mosaic_brush_width,
+                effect: s.mosaic_effect,
+                strength: s.mosaic_strength,
+            }),
+            AnnotationToolKind::Eraser if !s.eraser_is_rect => Some(LivePreviewRef::EraserBrush {
+                points: points.as_slice(),
+                live_tip: *current_local,
+                width: s.eraser_width,
+            }),
+            other => self
+                .build_annotation_from_drag(other, *start_local, *current_local, Vec::new())
+                .map(LivePreviewRef::Owned),
+        }
+    }
+
     pub fn preview_item(&self) -> Option<AnnotationKind> {
         if let DragMode::DrawingAnnotation {
             tool,
@@ -5902,11 +6151,13 @@ struct ActiveModalSession<'a> {
     windows: Vec<MonitorOverlayWindow>,
     d2d_factory: ID2D1Factory1,
     dwrite_factory: IDWriteFactory,
+    dcomp_device: IDCompositionDevice,
     dirty: DirtyMonitorTracker,
     focus_hwnd: HWND,
     anim_timer_armed: bool,
     caret_timer_armed: bool,
     f5_timer_armed: bool,
+    pending_input_sync: bool,
     last_f5_hold_refresh: Instant,
     prev_cursor_pos: PhysicalPoint,
     prev_hover_rect: Option<PhysicalRect>,
@@ -5985,6 +6236,10 @@ impl CaptureOverlay {
             .dwrite_factory()
             .ok_or_else(|| RenderError::DWrite("Missing IDWriteFactory".into()))?
             .clone();
+        let dcomp_device = gpu
+            .dcomp_device()
+            .ok_or_else(|| RenderError::DComp("Missing IDCompositionDevice".into()))?
+            .clone();
 
         register_overlay_window_class()?;
 
@@ -6017,11 +6272,13 @@ impl CaptureOverlay {
             windows: Vec::with_capacity(monitor_frames.len()),
             d2d_factory,
             dwrite_factory,
+            dcomp_device,
             dirty: DirtyMonitorTracker::new(),
             focus_hwnd: HWND::default(),
             anim_timer_armed: false,
             caret_timer_armed: false,
             f5_timer_armed: false,
+            pending_input_sync: false,
             last_f5_hold_refresh: Instant::now(),
             prev_cursor_pos: init_cursor,
             prev_hover_rect: None,
@@ -6053,12 +6310,14 @@ impl CaptureOverlay {
         let mut overlay_hwnds: Vec<isize> = Vec::with_capacity(session.monitor_frames.len());
 
         for (idx, (mon, frame)) in session.monitor_frames.iter().enumerate() {
+            // Zero Blank Flash on Open: create WITHOUT `WS_VISIBLE`! We render Frame 0 + ONE
+            // batched `DComp::Commit()` + `Present(0, 0)` strictly BEFORE calling `ShowWindow`!
             let hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                     PCWSTR(class_wide.as_ptr()),
                     PCWSTR::null(),
-                    WS_POPUP | WS_VISIBLE,
+                    WS_POPUP,
                     mon.bounds.x,
                     mon.bounds.y,
                     mon.bounds.width as i32,
@@ -6081,7 +6340,8 @@ impl CaptureOverlay {
                 cursor_hwnd = hwnd;
             }
 
-            let swapchain = gpu.create_monitor_swapchain(
+            // Defer DComp::Commit() so ALL monitors share ONE single batched DComp::Commit()!
+            let swapchain = gpu.create_monitor_swapchain_deferred(
                 hwnd,
                 mon.bounds.width,
                 mon.bounds.height,
@@ -6095,7 +6355,6 @@ impl CaptureOverlay {
 
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, session_ptr as isize);
-                let _ = ShowWindow(hwnd, SW_SHOWNA);
             }
 
             session.windows.push(MonitorOverlayWindow {
@@ -6133,7 +6392,15 @@ impl CaptureOverlay {
         }
         snapshot_session_prev_state(&mut session);
 
+        // ZERO BLANK FLASH: Render Frame 0 onto EVERY monitor swapchain + ONE single batched
+        // `DComp::Commit()` + `Present(0, 0)` STRICTLY BEFORE calling `ShowWindow(SW_SHOWNOACTIVATE)`!
+        session.dirty.mark_all(session.windows.len());
+        render_dirty_monitors(&mut session);
+
         unsafe {
+            for win in &session.windows {
+                let _ = ShowWindow(win.hwnd_guard.hwnd(), SW_SHOWNOACTIVATE);
+            }
             if !focus_hwnd.is_invalid() {
                 let _ = BringWindowToTop(focus_hwnd);
                 let _ = SetForegroundWindow(focus_hwnd);
@@ -6141,19 +6408,20 @@ impl CaptureOverlay {
             }
         }
 
-        // Initial render across all monitors (ZERO permanent 33ms timer!)
-        session.dirty.mark_all(session.windows.len());
-        render_dirty_monitors(&mut session);
+        // Enable single-per-frame deferred toolbar recompute for the high-frequency modal input loop!
+        session.state.defer_toolbar_recompute = true;
         sync_on_demand_timers(&mut session);
 
-        // Coalesced high-frequency Win32 message loop:
-        // - Drains micro-bursts of pending messages (e.g. 1000 Hz mouse moves) before rendering ONCE!
-        // - Renders ONLY dirty monitors via non-blocking Present(0)!
+        // Ship-grade zero-lag Win32 message loop:
+        // - Drains full queued `WM_MOUSEMOVE` bursts (up to 512 msgs) coalescing intermediate moves
+        //   when not tracing freehand strokes, computing exact latest cursor state ONCE per frame!
+        // - Recomputes toolbar AT MOST ONCE per frame, renders dirty monitors with ZERO `Vec<PointF>`
+        //   cloning -> ONE batched `DComp::Commit()` -> non-blocking `Present(0, 0)`!
         // - Sleeps in WaitMessage() with ALL timers killed when settled -> 0% GPU & 0% CPU at rest!
         unsafe {
             while !session.state.is_done() {
                 let mut processed_any = false;
-                for _ in 0..64 {
+                for _ in 0..512 {
                     let mut msg = MSG::default();
                     if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                         break;
@@ -6163,6 +6431,16 @@ impl CaptureOverlay {
                         PostQuitMessage(msg.wParam.0 as i32);
                         session.state.cancelled = true;
                         break;
+                    }
+                    // Coalesce consecutive FIFO WM_MOUSEMOVE events for non-freehand drags / hover
+                    // so high-polling 1000-8000 Hz mice jump straight to the latest exact cursor pixel!
+                    if msg.message == WM_MOUSEMOVE && !session.state.is_freehand_stroke_drag() {
+                        let mut next_msg = MSG::default();
+                        if PeekMessageW(&mut next_msg, None, 0, 0, PM_NOREMOVE).as_bool()
+                            && next_msg.message == WM_MOUSEMOVE
+                        {
+                            continue;
+                        }
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -6174,13 +6452,27 @@ impl CaptureOverlay {
                     break;
                 }
 
+                // Single per-frame toolbar layout recompute + frame-locked animation step + delta sync
+                session.state.flush_toolbar_if_dirty();
+                let now = Instant::now();
+                let anim_stepped = if session.state.needs_anim_tick(now) {
+                    session.state.step_animations(now)
+                } else {
+                    false
+                };
+                if session.pending_input_sync || anim_stepped {
+                    session.pending_input_sync = false;
+                    update_overlay_cursor(&mut session);
+                    mark_dirty_monitors_from_state_delta(&mut session, true);
+                }
+
                 // Launch any newly committed tiny-ROI SmartErase background jobs
                 spawn_pending_smart_erase_jobs(&mut session);
 
                 // Arm / disarm on-demand timers (0 timers active at rest!)
                 sync_on_demand_timers(&mut session);
 
-                // Present ONLY dirty monitors once per coalesced message burst!
+                // Render dirty monitors -> ONE batched DComp::Commit() -> Present(0, 0)!
                 if session.dirty.is_any_dirty() {
                     render_dirty_monitors(&mut session);
                 }
@@ -6477,7 +6769,7 @@ fn mark_dirty_monitors_from_state_delta(session: &mut ActiveModalSession<'_>, fo
     }
 
     if cur_scene_rev != session.prev_scene_rev
-        || session.state.preview_item().is_some()
+        || session.state.has_active_draw_preview()
         || !session.state.active_polyline_verts.is_empty()
         || !session.state.active_ann_polyline_verts.is_empty()
     {
@@ -6532,7 +6824,7 @@ fn sync_on_demand_timers(session: &mut ActiveModalSession<'_>) {
 
     unsafe {
         if need_anim && !session.anim_timer_armed {
-            let _ = SetTimer(Some(session.focus_hwnd), ANIM_TICK_TIMER_ID, 16, None);
+            let _ = SetTimer(Some(session.focus_hwnd), ANIM_TICK_TIMER_ID, 8, None);
             session.anim_timer_armed = true;
         } else if !need_anim && session.anim_timer_armed {
             let _ = KillTimer(Some(session.focus_hwnd), ANIM_TICK_TIMER_ID);
@@ -6909,12 +7201,17 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             {
                 let session = unsafe { &mut *ptr };
+                session.state.flush_toolbar_if_dirty();
                 if let Some(idx) = session
                     .windows
                     .iter()
                     .position(|w| w.hwnd_guard.hwnd() == hwnd)
                 {
                     render_monitor_by_index(session, idx);
+                    unsafe {
+                        let _ = session.dcomp_device.Commit();
+                    }
+                    session.windows[idx].swapchain.present_nonblocking();
                 }
             }
             unsafe {
@@ -6982,6 +7279,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                 need_redraw = session.state.apply_async_barcodes(seq, results);
             }
         }
+        WM_APP_AUTOMOSAIC_READY => {
+            let session = unsafe { &mut *ptr };
+            if let Some((seq, detections)) = session.host.poll_async_auto_mosaic() {
+                need_redraw = session.state.apply_async_auto_mosaic(seq, detections);
+            }
+        }
         WM_APP_INPAINT_READY => {
             let session = unsafe { &mut *ptr };
             let patches: Vec<_> = {
@@ -7008,10 +7311,15 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_MOUSEMOVE => {
             let session = unsafe { &mut *ptr };
             let pt = virtual_point_from_lparam(hwnd, lparam, session);
-            need_redraw = session
+            let moved = session
                 .state
                 .handle_mouse_move_with_host(pt, query_current_mods(), session.host, true);
-            update_overlay_cursor(session);
+            if moved {
+                // Defer cursor update + toolbar layout + dirty delta sync until the end of the
+                // `PeekMessageW` burst so they execute ONCE per frame instead of 64×!
+                session.pending_input_sync = true;
+            }
+            return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             unsafe {
@@ -7299,9 +7607,22 @@ fn render_dirty_monitors(session: &mut ActiveModalSession<'_>) {
     if mask == 0 {
         return;
     }
-    for idx in 0..session.windows.len().min(32) {
+    session.state.flush_toolbar_if_dirty();
+    let count = session.windows.len().min(32);
+    // 1. Render all dirty monitors onto their DXGI flip-discard backbuffers (0ms wait stall!)
+    for idx in 0..count {
         if (mask & (1u32 << idx)) != 0 {
             render_monitor_by_index(session, idx);
+        }
+    }
+    // 2. ONE single batched `DComp::Commit()` across all dirty monitors!
+    unsafe {
+        let _ = session.dcomp_device.Commit();
+    }
+    // 3. Non-blocking flip-model `Present(0, 0)` across all dirty monitors!
+    for idx in 0..count {
+        if (mask & (1u32 << idx)) != 0 {
+            session.windows[idx].swapchain.present_nonblocking();
         }
     }
 }
@@ -7310,45 +7631,47 @@ fn render_monitor_by_index(session: &mut ActiveModalSession<'_>, idx: usize) {
     if idx >= session.windows.len() {
         return;
     }
-    let preview_item = session.state.preview_item();
-    let history_override = history_override_signature(&session.state);
     let now = Instant::now();
-
-    let win = &mut session.windows[idx];
-    // Brief 1-frame latency pacing on waitable swapchain (capped at 4ms so UI never stalls!)
-    win.swapchain.wait_frame_latency(4);
-
-    // 1. Pre-BeginDraw GPU offscreen cache prep (pixelate tile, blur ROI, multiply ROI, watermark, history)
     let sel = session.state.selection_rect();
-    gpu_annot::prepare_scene_gpu_caches(
-        &win.swapchain.d2d_context,
-        &win.swapchain.target_bitmap,
-        &session.dwrite_factory,
-        &mut win.cache,
-        &win.frozen_bitmap,
-        &win.monitor,
-        sel,
-        &session.state.scene,
-        preview_item.as_ref(),
-        history_override,
-    );
+    let mut loupe_quad = session.state.loupe_quadrant;
 
-    // 2. Pure GPU single-monitor render pass (ZERO CPU composite_annotations, ZERO per-frame COM allocs!)
-    render_single_monitor(
-        &win.swapchain.d2d_context,
-        &session.d2d_factory,
-        &session.dwrite_factory,
-        &mut win.cache,
-        &win.monitor,
-        &win.frozen_bitmap,
-        &mut session.state,
-        preview_item.as_ref(),
-        &session.monitor_frames,
-        now,
-    );
+    {
+        // Zero-copy live preview borrow directly from `DragMode::DrawingAnnotation` (0 Vec<PointF> clone!)
+        let preview_ref = session.state.live_preview_ref();
+        let history_override = history_override_signature(&session.state);
+        let win = &mut session.windows[idx];
 
-    // 3. Non-blocking flip-model Present(0, 0) — ZERO cross-monitor VBlank serialization!
-    win.swapchain.present_nonblocking();
+        // 1. Pre-BeginDraw GPU offscreen cache prep (reuses scratch bitmaps for live Blur/Multiply!)
+        gpu_annot::prepare_scene_gpu_caches(
+            &win.swapchain.d2d_context,
+            &win.swapchain.target_bitmap,
+            &session.dwrite_factory,
+            &mut win.cache,
+            &win.frozen_bitmap,
+            &win.monitor,
+            sel,
+            &session.state.scene,
+            preview_ref.as_ref(),
+            history_override,
+        );
+
+        // 2. Pure GPU single-monitor render pass (ZERO CPU composite, ZERO stale-cursor wait!)
+        render_single_monitor(
+            &win.swapchain.d2d_context,
+            &session.d2d_factory,
+            &session.dwrite_factory,
+            &mut win.cache,
+            &win.monitor,
+            &win.frozen_bitmap,
+            &session.state,
+            &mut loupe_quad,
+            preview_ref.as_ref(),
+            &session.monitor_frames,
+            now,
+        );
+    }
+
+    session.state.loupe_quadrant = loupe_quad;
 }
 
 pub(crate) fn crop_selection_from_monitors(
@@ -7383,6 +7706,36 @@ pub(crate) fn crop_selection_from_monitors(
     Some(frame)
 }
 
+/// Zero-allocation 4-rectangle dark dim mask around a rectangular hole (`hole`) on a monitor
+/// of size `(mw, mh)` — eliminates 3 COM `ID2D1Geometry` allocations & polygon tessellation/frame!
+#[inline]
+unsafe fn fill_dim_mask_around_rect(
+    d2d: &ID2D1DeviceContext,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    mw: f32,
+    mh: f32,
+    hole: D2D_RECT_F,
+) {
+    let l = hole.left.clamp(0.0, mw);
+    let t = hole.top.clamp(0.0, mh);
+    let r = hole.right.clamp(l, mw);
+    let b = hole.bottom.clamp(t, mh);
+    unsafe {
+        if t > 0.0 {
+            d2d.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: mw, bottom: t }, brush);
+        }
+        if b < mh {
+            d2d.FillRectangle(&D2D_RECT_F { left: 0.0, top: b, right: mw, bottom: mh }, brush);
+        }
+        if l > 0.0 && b > t {
+            d2d.FillRectangle(&D2D_RECT_F { left: 0.0, top: t, right: l, bottom: b }, brush);
+        }
+        if r < mw && b > t {
+            d2d.FillRectangle(&D2D_RECT_F { left: r, top: t, right: mw, bottom: b }, brush);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_single_monitor(
     d2d: &ID2D1DeviceContext,
@@ -7391,8 +7744,9 @@ fn render_single_monitor(
     cache: &mut MonitorRenderCache,
     monitor: &MonitorInfo,
     frozen_bitmap: &ID2D1Bitmap1,
-    state: &mut OverlayState,
-    preview_item: Option<&AnnotationKind>,
+    state: &OverlayState,
+    loupe_quadrant: &mut LoupeQuadrant,
+    preview_item: Option<&LivePreviewRef<'_>>,
     all_frames: &[(MonitorInfo, BgraFrame)],
     now: Instant,
 ) {
@@ -7493,25 +7847,15 @@ fn render_single_monitor(
                 .is_some_and(|hr| hr.right > 0.0 && hr.bottom > 0.0 && hr.left < mw && hr.top < mh);
             if hover_intersects {
                 let hr = vis_hover_d2d.unwrap();
-                if let (Ok(full_geo), Ok(hole_geo)) = (
-                    factory.CreateRectangleGeometry(&full_rc),
-                    factory.CreateRectangleGeometry(&hr),
-                ) {
-                    let geoms = [
-                        Some(windows::core::Interface::cast::<ID2D1Geometry>(&full_geo).unwrap()),
-                        Some(windows::core::Interface::cast::<ID2D1Geometry>(&hole_geo).unwrap()),
-                    ];
-                    if let Ok(group) =
-                        factory.CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &geoms)
-                    {
-                        d2d.FillGeometry(&group, cache.brush(mask_col, 1.0), None);
-                    }
-                } else {
-                    d2d.FillRectangle(&full_rc, cache.brush(mask_col, 1.0));
-                }
+                // Zero-alloc 4-rect dim mask around rectangular hover cutout (0 COM geometries!)
+                fill_dim_mask_around_rect(d2d, cache.brush(mask_col, 1.0), mw, mh, hr);
             } else {
                 d2d.FillRectangle(&full_rc, cache.brush(mask_col, 1.0));
             }
+        } else if !needs_complex_clip && sel.intersects(monitor.bounds) {
+            // Fast path for standard rectangular selection: 4 zero-alloc FillRectangle calls!
+            let local_sel = crate::toolbar::to_local_rect(sel, mon_origin);
+            fill_dim_mask_around_rect(d2d, cache.brush(mask_col, 1.0), mw, mh, local_sel);
         } else if let Some(ref hole) = sel_geo_opt {
             if let Ok(full_geo) = factory.CreateRectangleGeometry(&full_rc) {
                 let geoms = [
@@ -7889,6 +8233,11 @@ fn render_single_monitor(
                         avoid.push(crate::toolbar::to_local_rect(pop, mon_origin));
                     }
                 }
+                if let Some(more) = state.toolbar_layout.secondary_bar {
+                    if !more.is_empty() {
+                        avoid.push(crate::toolbar::to_local_rect(more, mon_origin));
+                    }
+                }
             }
             if state.qr_banner_visible && !state.qr_banner_rect.is_empty() {
                 avoid.push(crate::toolbar::to_local_rect(state.qr_banner_rect, mon_origin));
@@ -7914,7 +8263,7 @@ fn render_single_monitor(
                 center_col,
                 &coords,
                 monitor.scale_factor(),
-                &mut state.loupe_quadrant,
+                loupe_quadrant,
                 &avoid,
             );
         }

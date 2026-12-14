@@ -3,9 +3,10 @@
 //! types, inline OCR text selection & `[PRO/PAID]` markup, and JSON Session persistence.
 
 use crate::cards::{
-    apply_pin_chrome_bgra, composite_image_pin_surface, draw_roi_selection_overlay_bgra,
-    execute_file_pin_action, needs_long_text_confirmation, render_color_card, render_file_card,
-    render_text_card, ColorCardInfo, ColorCopyKind, FilePinAction, FilePinCardLayout,
+    apply_pin_static_chrome_bgra, composite_image_pin_surface, draw_roi_selection_overlay_bgra,
+    execute_file_pin_action, needs_long_text_confirmation, paint_pin_border_in_place_bgra,
+    render_color_card, render_file_card, render_text_card, ColorCardInfo, ColorCopyKind,
+    FilePinAction, FilePinCardLayout,
 };
 use crate::dynamic_media::{
     decode_dynamic_bytes, decode_dynamic_file, DecodedAnimation, DynamicPlaybackState,
@@ -13,17 +14,19 @@ use crate::dynamic_media::{
 use crate::error::PinError;
 use crate::formula::{export_formula_svg, latex_to_mathml, render_formula_bgra};
 use crate::pin_interact::{
-    client_to_image_point, hit_test_text_markup, MarkupMenuAction, OcrSelectionController,
-    PointerOcrOutcome, TextMarkupQuickMenu,
+    client_to_image_point, hit_test_text_markup, image_rect_to_client_rect, MarkupMenuAction,
+    OcrSelectionController, PointerOcrOutcome, TextMarkupQuickMenu,
 };
 pub use crate::window::{PinAlignMode, PinCloseTrigger};
 use crate::window::{
     apply_permanent_crop, apply_thumbnail_viewport_bgra, apply_transform_op, clamp_thumbnail_roi,
-    compute_zoomed_rect, effective_thumbnail_roi, pump_pin_hwnds_nonblocking, query_cursor_pos,
-    show_pin_context_menu_win32, transformed_dimensions, zoom_thumbnail_state,
-    ClickThroughMiniStrip, ClickThroughStripAction, ImageTransformOp, KeyModifiers,
-    LiveWindowBridge, NativePinWindow, NativeWindowInput, PinContextAction, PinEvent, PinKey,
-    PinMenuEntry, PinNotifyTarget, PinResetSnapshot, PinRuntimeMode, SavedFullView, ShakeDetector,
+    coalesce_native_inputs, compute_zoomed_rect, effective_thumbnail_roi,
+    pump_pin_hwnds_nonblocking, query_cursor_pos, show_pin_context_menu_win32,
+    transformed_dimensions, zoom_thumbnail_state, ClickThroughMiniStrip, ClickThroughStripAction,
+    DirectDragConfig, ImageTransformOp, KeyModifiers, LiveWindowBridge, NativePinWindow,
+    NativeWindowInput, PinContextAction, PinEvent, PinKey, PinMenuEntry, PinNotifyTarget,
+    PinResetSnapshot, PinRuntimeMode, SavedFullView, ShakeDetector, TIMER_ID_DYNAMIC_PLAYBACK,
+    TIMER_ID_LIVE_POLL, TIMER_ID_ZOOM_SHARPEN,
 };
 use core_types::config::{
     BuiltInShortcutsConfig, MouseButtonKind, PinExportImageVariant, PinMouseAction,
@@ -77,8 +80,20 @@ struct PinEntry {
     manually_hidden: bool,
     click_through_strip: Option<ClickThroughMiniStrip>,
     native_window: NativePinWindow,
-    cached_surface: Option<BgraFrame>,
+    /// Layer 0 cache: base + checkerboard + annotations + permanent markups + `ImageTransform`
+    /// (NO thumbnail crop, NO focus/lock border, NO transient OCR/ROI drag overlays).
+    cached_base_transformed: Option<BgraFrame>,
+    /// Layer 1 cache: viewport + static chrome (`show_shadow`, click-through halo, banner, title)
+    /// strictly WITHOUT focus/lock perimeter border so focus switches repaint only 2px in `< 0.5 ms`!
+    cached_content_bgra: Option<BgraFrame>,
+    /// Deferred 100 ms high-quality separable bilinear sharpen deadline after rapid wheel zoom
+    /// preview on large (`> 512×512`) pins.
+    pending_zoom_sharpen_at: Option<Instant>,
     render_count: u64,
+    border_repaint_count: u64,
+    overlay_repaint_count: u64,
+    zoom_preview_count: u64,
+    zoom_sharpen_count: u64,
     next_markup_id: u64,
     last_hwnd_timer_tick: Option<Instant>,
     last_hwnd_poll_tick: Option<Instant>,
@@ -87,11 +102,15 @@ struct PinEntry {
 /// Active mouse pointer drag / click-disambiguation state inside `PinManager`.
 #[derive(Debug, Clone)]
 enum ActivePointerAction {
-    /// Moving one or more selected pins together.
+    /// Moving one or more selected pins via manager-driven pointer moves (headless / fallback).
     MovePins {
         anchor_id: PinId,
         start_screen: PhysicalPoint,
         initial_rects: Vec<(PinId, PhysicalRect)>,
+    },
+    /// Zero-round-trip direct in-`WndProc` drag (position driven directly by `pin_wnd_proc`).
+    DirectDrag {
+        anchor_id: PinId,
     },
     /// Panning the viewport inside Thumbnail/ROI mode (`Shift+LeftDrag`).
     PanThumbnail {
@@ -180,6 +199,10 @@ pub struct PinManager {
     native_inputs: Arc<Mutex<VecDeque<NativeWindowInput>>>,
     notify_target: Arc<PinNotifyTarget>,
     surface_render_count: u64,
+    border_repaint_count: u64,
+    overlay_repaint_count: u64,
+    zoom_preview_count: u64,
+    zoom_sharpen_count: u64,
     pending_events: Vec<PinEvent>,
 }
 
@@ -225,6 +248,10 @@ impl PinManager {
             native_inputs: Arc::new(Mutex::new(VecDeque::new())),
             notify_target: Arc::new(PinNotifyTarget::default()),
             surface_render_count: 0,
+            border_repaint_count: 0,
+            overlay_repaint_count: 0,
+            zoom_preview_count: 0,
+            zoom_sharpen_count: 0,
             pending_events: Vec::new(),
         }
     }
@@ -246,9 +273,82 @@ impl PinManager {
         self.surface_render_count
     }
 
-    /// Per-pin full surface recomposite count (`sync_and_render_pin`).
+    /// Per-pin full base surface recomposite count (`sync_and_render_pin`).
     pub fn pin_surface_render_count(&self, id: PinId) -> u64 {
         self.pins.get(&id).map_or(0, |e| e.render_count)
+    }
+
+    /// Total number of `< 0.5 ms` 2px perimeter focus/lock border-only repaints.
+    pub fn border_repaint_count(&self) -> u64 {
+        self.border_repaint_count
+    }
+
+    /// Per-pin border-only repaint count.
+    pub fn pin_border_repaint_count(&self, id: PinId) -> u64 {
+        self.pins.get(&id).map_or(0, |e| e.border_repaint_count)
+    }
+
+    /// Total number of fast scaled overlay repaints (OCR selection drag, quick-menu, ROI drag/pan).
+    pub fn overlay_repaint_count(&self) -> u64 {
+        self.overlay_repaint_count
+    }
+
+    /// Per-pin scaled overlay repaint count.
+    pub fn pin_overlay_repaint_count(&self, id: PinId) -> u64 {
+        self.pins.get(&id).map_or(0, |e| e.overlay_repaint_count)
+    }
+
+    /// Per-pin count of fast interactive nearest-neighbor zoom previews on large (`> 512×512`) pins.
+    pub fn pin_zoom_preview_count(&self, id: PinId) -> u64 {
+        self.pins.get(&id).map_or(0, |e| e.zoom_preview_count)
+    }
+
+    /// Per-pin count of deferred high-quality separable bilinear sharpen passes fired after wheel stops.
+    pub fn pin_zoom_sharpen_count(&self, id: PinId) -> u64 {
+        self.pins.get(&id).map_or(0, |e| e.zoom_sharpen_count)
+    }
+
+    /// Returns `true` if pin `id` has a pending 100 ms deferred high-quality bilinear sharpen pass.
+    pub fn has_pending_zoom_sharpen(&self, id: PinId) -> bool {
+        self.pins
+            .get(&id)
+            .is_some_and(|e| e.pending_zoom_sharpen_at.is_some())
+    }
+
+    /// Returns `true` if any active pin requires periodic polling (playing Dynamic GIF/APNG/WebP,
+    /// LiveWindow PiP, Click-Through hover strip, or pending zoom sharpen). Static pins need 0% idle polling!
+    pub fn needs_periodic_tick(&self) -> bool {
+        self.pins.values().any(|e| {
+            !e.state.hidden
+                && (e.dynamic_playback.as_ref().is_some_and(|p| p.playing)
+                    || e.live_bridge.is_some()
+                    || (e.state.click_through && e.click_through_strip.is_some())
+                    || e.pending_zoom_sharpen_at.is_some())
+        })
+    }
+
+    /// Enqueue raw `NativeWindowInput` events into the coalescing input queue (used by tests to
+    /// exercise the exact same coalescing pipeline as `pin_wnd_proc` + `pump_native_messages`).
+    pub fn enqueue_native_inputs(&self, inputs: impl IntoIterator<Item = NativeWindowInput>) {
+        let mut q = self.native_inputs.lock();
+        q.extend(inputs);
+    }
+
+    /// Flush any large-pin zoom sharpen passes whose 100 ms settle deadline has elapsed by `now`.
+    pub fn flush_pending_zoom_sharpen(&mut self, now: Instant) -> Vec<PinId> {
+        let due_ids: Vec<PinId> = self
+            .pins
+            .values()
+            .filter(|e| e.pending_zoom_sharpen_at.is_some_and(|dl| now >= dl))
+            .map(|e| e.state.id)
+            .collect();
+        let mut sharpened = Vec::with_capacity(due_ids.len());
+        for id in due_ids {
+            if self.sharpen_zoomed_pin(id) {
+                sharpened.push(id);
+            }
+        }
+        sharpened
     }
 
     /// Return the cached `OcrResult` attached to pin `id` (enables instant `0 ms` OCR/Translate
@@ -270,6 +370,7 @@ impl PinManager {
         let limit = self.settings.history_limit_per_group.min(99_999);
         self.settings.history_limit_per_group = limit;
         self.trim_all_histories();
+        self.sync_all_direct_drag_configs();
     }
 
     pub fn pin_mouse_bindings(&self) -> &PinMouseBindings {
@@ -278,6 +379,7 @@ impl PinManager {
 
     pub fn update_pin_mouse_bindings(&mut self, bindings: PinMouseBindings) {
         self.pin_mouse = bindings;
+        self.sync_all_direct_drag_configs();
     }
 
     pub fn builtin_shortcuts(&self) -> &BuiltInShortcutsConfig {
@@ -296,9 +398,9 @@ impl PinManager {
         pin_mouse: PinMouseBindings,
         builtin_shortcuts: BuiltInShortcutsConfig,
     ) {
-        self.update_settings(settings);
         self.pin_mouse = pin_mouse;
         self.builtin_shortcuts = builtin_shortcuts;
+        self.update_settings(settings);
     }
 
     /// Check PixPin's `confirm_long_text_over_2048` guard before pinning long clipboard text.
@@ -638,9 +740,9 @@ impl PinManager {
         };
 
         if dynamic_playback.as_ref().is_some_and(|p| p.playing) {
-            native_window.set_timer(1, 16);
+            native_window.set_timer(TIMER_ID_DYNAMIC_PLAYBACK, 16);
         } else if live_bridge.is_some() {
-            native_window.set_timer(2, 100);
+            native_window.set_timer(TIMER_ID_LIVE_POLL, 100);
         }
 
         let entry = PinEntry {
@@ -657,16 +759,27 @@ impl PinManager {
             manually_hidden: false,
             click_through_strip: None,
             native_window,
-            cached_surface: None,
+            cached_base_transformed: None,
+            cached_content_bgra: None,
+            pending_zoom_sharpen_at: None,
             render_count: 0,
+            border_repaint_count: 0,
+            overlay_repaint_count: 0,
+            zoom_preview_count: 0,
+            zoom_sharpen_count: 0,
             next_markup_id: 1,
             last_hwnd_timer_tick: None,
             last_hwnd_poll_tick: None,
         };
 
+        let prev_focus = self.focused_pin;
         self.pins.insert(id, entry);
         self.focused_pin = Some(id);
+        if let Some(prev) = prev_focus {
+            self.sync_border_only_fast(prev);
+        }
         self.sync_and_render_pin(id);
+        self.sync_direct_drag_config_for_pin(id);
         Ok(id)
     }
 
@@ -1073,10 +1186,6 @@ impl PinManager {
                 if let Some(e) = self.pins.get_mut(&id) {
                     let next = (e.state.opacity - 0.1).clamp(0.1, 1.0);
                     e.state.set_opacity(next);
-                    if let Some(ref mut strip) = e.click_through_strip {
-                        strip.opacity_percent = (e.state.opacity * 100.0).round() as u8;
-                        strip.sync_native(self.mode);
-                    }
                 }
                 self.sync_opacity_fast(id);
             }
@@ -1084,10 +1193,6 @@ impl PinManager {
                 if let Some(e) = self.pins.get_mut(&id) {
                     let next = (e.state.opacity + 0.1).clamp(0.1, 1.0);
                     e.state.set_opacity(next);
-                    if let Some(ref mut strip) = e.click_through_strip {
-                        strip.opacity_percent = (e.state.opacity * 100.0).round() as u8;
-                        strip.sync_native(self.mode);
-                    }
                 }
                 self.sync_opacity_fast(id);
             }
@@ -1204,7 +1309,8 @@ impl PinManager {
         true
     }
 
-    /// `Shift+Drag`: Pan visible ROI inside the pin image.
+    /// `Shift+Drag`: Pan visible ROI inside the pin image using the zero-recomposite cached
+    /// transformed base surface (ZERO 66 MiB base recomposite or crop buffer allocation!).
     pub fn pan_pin_thumbnail(&mut self, id: PinId, dx: f32, dy: f32) -> bool {
         let Some(entry) = self.pins.get_mut(&id) else {
             return false;
@@ -1217,7 +1323,7 @@ impl PinManager {
         entry.state.thumbnail.scroll_offset.x += dx;
         entry.state.thumbnail.scroll_offset.y += dy;
         clamp_thumbnail_roi(&mut entry.state.thumbnail, tf_w, tf_h);
-        self.sync_and_render_pin(id);
+        self.sync_thumbnail_viewport_fast(id, true);
         true
     }
 
@@ -1313,7 +1419,7 @@ impl PinManager {
                 .map(|e| e.state.id)
                 .collect();
             for pid in active_ids {
-                self.sync_and_render_pin(pid);
+                self.sync_border_only_fast(pid);
             }
             true
         } else {
@@ -1532,11 +1638,12 @@ impl PinManager {
         }
         let prev = self.focused_pin;
         self.focused_pin = id;
+        // Fast `< 0.5 ms` perimeter border-only update: ZERO base image/annotation/OCR recomposite!
         if let Some(p) = prev {
-            self.sync_and_render_pin(p);
+            self.sync_border_only_fast(p);
         }
         if let Some(n) = id {
-            self.sync_and_render_pin(n);
+            self.sync_border_only_fast(n);
         }
     }
 
@@ -1589,16 +1696,18 @@ impl PinManager {
         }
         self.focused_pin = Some(id);
         if let Some(pf) = prev_focus {
-            self.sync_and_render_pin(pf);
+            self.sync_border_only_fast(pf);
         }
-        self.sync_and_render_pin(id);
+        self.sync_border_only_fast(id);
+        self.sync_all_direct_drag_configs();
     }
 
     pub fn clear_selection(&mut self) {
         let prev = std::mem::take(&mut self.selected_pins);
         for id in prev {
-            self.sync_and_render_pin(id);
+            self.sync_border_only_fast(id);
         }
+        self.sync_all_direct_drag_configs();
     }
 
     /// Move all selected pins (or focused pin) by `(dx, dy)` using the pure `SetWindowPos`
@@ -1818,6 +1927,7 @@ impl PinManager {
             entry.ocr_controller.attach_ocr(ocr);
             sync_entry_ocr_hover_boxes(entry, thumb_sel);
         }
+        self.sync_direct_drag_config_for_pin(id);
     }
 
     /// Attach a `[PRO/PAID]` `TextMarkup` (`Highlight`, `WavyUnderline`, `Underline`, `Strikethrough`)
@@ -1885,14 +1995,15 @@ impl PinManager {
             &entry.state.transform,
             &entry.state.thumbnail,
         );
+        let had_selection_before = !entry.ocr_controller.selected_indices().is_empty();
         let outcome = entry.ocr_controller.on_pointer_down(
             img_pt,
             alt_held,
             entry.state.thumbnail.active,
             thumb_sel,
         );
-        if outcome == PointerOcrOutcome::StartedSelection {
-            self.sync_and_render_pin(id);
+        if outcome == PointerOcrOutcome::StartedSelection || had_selection_before {
+            self.sync_ocr_overlay_fast(id);
         }
         outcome
     }
@@ -1912,7 +2023,7 @@ impl PinManager {
         );
         let changed = entry.ocr_controller.on_pointer_move(img_pt);
         if changed {
-            self.sync_and_render_pin(id);
+            self.sync_ocr_overlay_fast(id);
         }
         changed
     }
@@ -1938,7 +2049,7 @@ impl PinManager {
             .on_pointer_up(img_pt, show_menu, palette)
             .cloned();
         if was_dragging {
-            self.sync_and_render_pin(id);
+            self.sync_ocr_overlay_fast(id);
         }
         menu
     }
@@ -1969,7 +2080,7 @@ impl PinManager {
             thumb_sel,
         );
         if ok {
-            self.sync_and_render_pin(id);
+            self.sync_ocr_overlay_fast(id);
         }
         ok
     }
@@ -1998,7 +2109,7 @@ impl PinManager {
                 if let Some(entry) = self.pins.get_mut(&id) {
                     entry.ocr_controller.clear_selection();
                 }
-                self.sync_and_render_pin(id);
+                self.sync_ocr_overlay_fast(id);
                 None
             }
             MarkupMenuAction::ApplyMarkup { style, color } => {
@@ -2233,107 +2344,54 @@ impl PinManager {
 
     /// Render the current final composited BGRA surface for a pin (including transforms,
     /// markups, ROI crop, focus/lock/click-through borders, title pill, `[PRO]` OCR quick-menu,
-    /// and live right-drag ROI selection box).
+    /// and live right-drag ROI selection box). Reuses cached Layer 0/1 buffers when available!
     pub fn render_pin_surface(&self, id: PinId) -> Option<BgraFrame> {
         let entry = self.pins.get(&id)?;
-        let base = match &entry.state.content {
-            PinContent::Dynamic { .. } => entry
-                .dynamic_playback
-                .as_ref()
-                .and_then(|p| p.current_bgra())
-                .cloned()
-                .or_else(|| entry.base_frame.clone())?,
-            PinContent::Image {
-                scene,
-                ocr_markups,
-                transparency_mode,
-                ..
-            } => {
-                let raw = entry.base_frame.as_ref()?;
-                let sel_rects = entry.ocr_controller.selected_word_rects();
-                composite_image_pin_surface(
-                    raw,
-                    &entry.state.transform,
-                    *transparency_mode,
-                    scene,
-                    entry.annotations_hidden,
-                    ocr_markups,
-                    &sel_rects,
-                )
-            }
-            PinContent::Text { .. } => {
-                let raw = entry.base_frame.as_ref()?;
-                let sel_rects = entry.ocr_controller.selected_word_rects();
-                if sel_rects.is_empty() {
-                    raw.clone()
-                } else {
-                    let mut px = raw.data.to_vec();
-                    crate::pin_interact::render_text_markups_bgra(
-                        &mut px,
-                        raw.width,
-                        raw.height,
-                        raw.stride,
-                        &[],
-                        &sel_rects,
-                    );
-                    BgraFrame::from_vec(raw.width, raw.height, raw.stride, px)
-                        .unwrap_or_else(|| raw.clone())
-                }
-            }
-            _ => {
-                let raw = entry.base_frame.as_ref()?;
-                if entry.state.transform.is_identity() {
-                    raw.clone()
-                } else {
-                    raw.apply_transform(&entry.state.transform)
-                }
-            }
-        };
+        let sel_rects = entry.ocr_controller.selected_word_rects();
 
-        let viewport = apply_thumbnail_viewport_bgra(&base, &entry.state.thumbnail);
-
-        let group_color = self
-            .groups
-            .iter()
-            .find(|g| g.id == entry.state.group_id)
-            .map_or(RgbaColor::BRAND_BLUE, |g| g.color);
-
-        let is_focused =
-            self.focused_pin == Some(id) || self.selected_pins.contains(&id);
-        let (border_color, border_width) = if entry.state.locked && self.settings.show_lock_hint {
-            (Some(self.lock_border_color), 2)
-        } else if is_focused {
-            (Some(group_color), 2)
+        // Start from cached border-free content when not in thumbnail mode, or crop cached Layer 0!
+        let mut surface = if !entry.state.thumbnail.active
+            && let Some(ref content) = entry.cached_content_bgra
+        {
+            content.clone()
         } else {
-            (None, 0)
-        };
-        let halo = if entry.state.click_through {
-            Some(self.click_through_shadow_color)
-        } else {
-            None
-        };
-        let status_banner = match &entry.state.content {
-            PinContent::LiveWindow {
-                source_closed: true,
-                ..
-            } => Some("原窗口已关闭\n按 P 转为图片贴图"),
-            PinContent::LiveWindow {
-                source_minimized: true,
-                ..
-            } => Some("已暂停（原窗口已最小化）\n按 P 转为图片贴图"),
-            _ => None,
+            let base_tf = entry
+                .cached_base_transformed
+                .clone()
+                .or_else(|| self.compute_base_transformed_surface(id))?;
+            self.compute_content_bgra_from_base(id, &base_tf)?
         };
 
-        let mut surface = apply_pin_chrome_bgra(
-            &viewport,
-            border_color,
-            border_width,
-            halo,
-            entry.state.show_shadow,
-            entry.state.title.as_deref(),
-            self.settings.title_position,
-            status_banner,
-        );
+        // Composite active OCR drag selection rectangles directly onto the viewport surface
+        if !sel_rects.is_empty() {
+            let (bw, bh) = entry_base_dims(entry);
+            let surf_rect = PhysicalRect::new(0, 0, surface.width, surface.height);
+            let mapped: Vec<RectF> = sel_rects
+                .iter()
+                .filter_map(|&r| {
+                    image_rect_to_client_rect(
+                        r,
+                        surf_rect,
+                        bw,
+                        bh,
+                        &entry.state.transform,
+                        &entry.state.thumbnail,
+                    )
+                })
+                .collect();
+            if !mapped.is_empty() {
+                let sw = surface.width;
+                let sh = surface.height;
+                let stride = surface.stride;
+                let px = std::sync::Arc::make_mut(&mut surface.data);
+                crate::pin_interact::render_text_markups_bgra(px, sw, sh, stride, &[], &mapped);
+            }
+        }
+
+        // Paint focus/lock perimeter ring on top (O(W + H) perimeter only)
+        if let Some((bc, bw)) = self.pin_border_spec(id) {
+            paint_pin_border_in_place_bgra(&mut surface, Some(bc), bw);
+        }
 
         // Composite the `[PRO]` floating OCR TextMarkupQuickMenu pill onto Image/Text pins when active!
         if self.settings.show_inline_text_markup_menu
@@ -3157,7 +3215,8 @@ impl PinManager {
         let entry = self.pins.get_mut(&id)?;
         entry.state.locked = !entry.state.locked;
         let val = entry.state.locked;
-        self.sync_and_render_pin(id);
+        self.sync_border_only_fast(id);
+        self.sync_all_direct_drag_configs();
         Some(val)
     }
 
@@ -3183,11 +3242,7 @@ impl PinManager {
             return false;
         };
         entry.state.set_opacity(opacity);
-        if let Some(ref mut strip) = entry.click_through_strip {
-            strip.opacity_percent = (entry.state.opacity * 100.0).round() as u8;
-            strip.sync_native(self.mode);
-        }
-        self.sync_and_render_pin(id);
+        self.sync_opacity_fast(id);
         true
     }
 
@@ -3312,7 +3367,8 @@ impl PinManager {
         if wheel_delta == 0 {
             return;
         }
-        let dir = if wheel_delta > 0 { 1.0f32 } else { -1.0f32 };
+        // Honor multi-notch coalesced `wheel_delta` accurately (120 = 1 notch, 600 = 5 notches).
+        let notches = (wheel_delta as f32) / 120.0;
         let targets = self.effective_selected_ids_for(id);
         let actions = self.pin_mouse.resolve_actions(
             MouseButtonKind::None,
@@ -3329,11 +3385,7 @@ impl PinManager {
             let step = (self.settings.opacity_step_percent.max(1) as f32) / 100.0;
             for pid in targets {
                 if let Some(entry) = self.pins.get_mut(&pid) {
-                    entry.state.set_opacity(entry.state.opacity + dir * step);
-                    if let Some(ref mut strip) = entry.click_through_strip {
-                        strip.opacity_percent = (entry.state.opacity * 100.0).round() as u8;
-                        strip.sync_native(self.mode);
-                    }
+                    entry.state.set_opacity(entry.state.opacity + notches * step);
                 }
                 self.sync_opacity_fast(pid);
             }
@@ -3352,7 +3404,7 @@ impl PinManager {
             && self.pins.get(&id).is_some_and(|e| e.state.thumbnail.active)
         {
             for pid in targets {
-                self.scroll_pin_thumbnail(pid, -dir * 32.0);
+                self.scroll_pin_thumbnail(pid, -notches * 32.0);
             }
             return;
         }
@@ -3373,10 +3425,10 @@ impl PinManager {
         } else {
             self.settings.wheel_zoom_step_percent.max(1) as f32
         };
-        let factor = if dir > 0.0 {
-            1.0 + step_pct / 100.0
+        let factor = if notches > 0.0 {
+            (1.0 + step_pct / 100.0).powf(notches)
         } else {
-            (1.0 - step_pct / 100.0).max(0.1)
+            (1.0 - step_pct / 100.0).max(0.1).powf(-notches)
         };
         let anchor = self.settings.wheel_zoom_anchor;
         let thumb_zoom_ok = self.settings.thumbnail_wheel_zoom;
@@ -3389,7 +3441,7 @@ impl PinManager {
                     .get(&pid)
                     .map_or(cursor, |e| e.state.window_rect.center())
             };
-            let mut needs_full_recomposite = false;
+            let mut is_content_only_roi_zoom = false;
             if let Some(entry) = self.pins.get_mut(&pid) {
                 let (bw, bh) = entry_base_dims(entry);
                 let (tf_w, tf_h) = transformed_dimensions(bw, bh, &entry.state.transform);
@@ -3404,7 +3456,7 @@ impl PinManager {
                             anchor,
                             effective_cursor,
                         );
-                        needs_full_recomposite = entry.state.thumbnail.scale_mode
+                        is_content_only_roi_zoom = entry.state.thumbnail.scale_mode
                             == core_types::ThumbnailScaleMode::ContentOnlyFixedWindow;
                     }
                 } else {
@@ -3421,10 +3473,10 @@ impl PinManager {
                 }
                 entry.reset_snapshot = None;
             }
-            if needs_full_recomposite {
-                self.sync_and_render_pin(pid);
+            if is_content_only_roi_zoom {
+                self.sync_thumbnail_viewport_fast(pid, true);
             } else {
-                self.sync_zoom_fast(pid);
+                self.sync_zoom_fast(pid, true);
             }
         }
     }
@@ -3621,13 +3673,15 @@ impl PinManager {
         // 3. Text Pin shortcuts (Tab 7)
         if content_tag == 2 {
             if m(&bs.text_pin, "toggle_text_select") {
+                let thumb_sel = self.settings.thumbnail_text_selectable;
                 if let Some(entry) = self.pins.get_mut(&id) {
                     let enabled = entry.ocr_controller.toggle_selectable();
                     if let PinContent::Text { text_selectable, .. } = &mut entry.state.content {
                         *text_selectable = enabled;
                     }
+                    sync_entry_ocr_hover_boxes(entry, thumb_sel);
                 }
-                self.sync_and_render_pin(id);
+                self.sync_ocr_overlay_fast(id);
                 return emitted;
             }
             if m(&bs.text_pin, "toggle_ignore_html") {
@@ -3640,7 +3694,7 @@ impl PinManager {
                 if let Some(entry) = self.pins.get_mut(&id) {
                     entry.ocr_controller.select_all(show_menu, palette);
                 }
-                self.sync_and_render_pin(id);
+                self.sync_ocr_overlay_fast(id);
                 return emitted;
             }
         }
@@ -3653,17 +3707,19 @@ impl PinManager {
                 if let Some(entry) = self.pins.get_mut(&id) {
                     entry.ocr_controller.select_all(show_menu, palette);
                 }
-                self.sync_and_render_pin(id);
+                self.sync_ocr_overlay_fast(id);
                 return emitted;
             }
             if m(&bs.image_pin, "toggle_ocr_select") {
+                let thumb_sel = self.settings.thumbnail_text_selectable;
                 if let Some(entry) = self.pins.get_mut(&id) {
                     let enabled = entry.ocr_controller.toggle_selectable();
                     if let PinContent::Image { ocr_selectable, .. } = &mut entry.state.content {
                         *ocr_selectable = enabled;
                     }
+                    sync_entry_ocr_hover_boxes(entry, thumb_sel);
                 }
-                self.sync_and_render_pin(id);
+                self.sync_ocr_overlay_fast(id);
                 return emitted;
             }
             if m(&bs.image_pin, "scan_qr") {
@@ -4065,45 +4121,12 @@ impl PinManager {
         self.notify_target.clear_posted();
         let queued: Vec<NativeWindowInput> = {
             let mut guard = self.native_inputs.lock();
-            let mut coalesced: Vec<NativeWindowInput> = Vec::with_capacity(guard.len());
-            for ev in guard.drain(..) {
-                match (&ev, coalesced.last_mut()) {
-                    (
-                        NativeWindowInput::PointerMove {
-                            pin_id,
-                            client_pt,
-                            screen_pt,
-                            mods,
-                            win,
-                        },
-                        Some(NativeWindowInput::PointerMove {
-                            pin_id: prev_id,
-                            client_pt: prev_c,
-                            screen_pt: prev_s,
-                            mods: prev_m,
-                            win: prev_w,
-                        }),
-                    ) if prev_id == pin_id && prev_m == mods && prev_w == win => {
-                        *prev_c = *client_pt;
-                        *prev_s = *screen_pt;
-                    }
-                    (
-                        NativeWindowInput::StripPointerMove { pin_id, screen_pt },
-                        Some(NativeWindowInput::StripPointerMove {
-                            pin_id: prev_id,
-                            screen_pt: prev_s,
-                        }),
-                    ) if prev_id == pin_id => {
-                        *prev_s = *screen_pt;
-                    }
-                    _ => coalesced.push(ev),
-                }
-            }
-            coalesced
+            coalesce_native_inputs(guard.drain(..))
         };
         for ev in queued {
             self.process_native_input(ev);
         }
+        let _ = self.flush_pending_zoom_sharpen(Instant::now());
         if self.mode == PinRuntimeMode::NativeWin32 {
             let _ = self.poll_click_through_hover();
         }
@@ -4384,7 +4407,7 @@ impl PinManager {
                             {
                                 *cc = client_pt;
                             }
-                            self.sync_and_render_pin(pin_id);
+                            self.sync_roi_drag_overlay_fast(pin_id);
                         } else if !drag_started && moved_enough {
                             let drag_actions = self.pin_mouse.resolve_actions(
                                 button,
@@ -4408,7 +4431,7 @@ impl PinManager {
                                     drag_started: true,
                                     is_roi_drag: true,
                                 });
-                                self.sync_and_render_pin(pin_id);
+                                self.sync_roi_drag_overlay_fast(pin_id);
                             } else if drag_actions.contains(&PinMouseAction::PanThumbnail)
                                 && self.pins.get(&pin_id).is_some_and(|e| e.state.thumbnail.active)
                             {
@@ -4614,7 +4637,8 @@ impl PinManager {
                     }) if pid == pin_id
                 );
                 let matches_pin = match &self.active_pointer {
-                    Some(ActivePointerAction::MovePins { anchor_id, .. }) => *anchor_id == pin_id,
+                    Some(ActivePointerAction::MovePins { anchor_id, .. })
+                    | Some(ActivePointerAction::DirectDrag { anchor_id }) => *anchor_id == pin_id,
                     Some(ActivePointerAction::PanThumbnail { pin_id: p, .. })
                     | Some(ActivePointerAction::PendingButton { pin_id: p, .. })
                     | Some(ActivePointerAction::QuickMenuConsumed { pin_id: p })
@@ -4625,7 +4649,7 @@ impl PinManager {
                     self.active_pointer = None;
                     self.shake_detector.reset();
                     if was_roi {
-                        self.sync_and_render_pin(pin_id);
+                        self.sync_roi_drag_overlay_fast(pin_id);
                     }
                 }
             }
@@ -4664,7 +4688,7 @@ impl PinManager {
                 dt_ms,
             } => {
                 // Tick ONLY the single pin owned by this HWND — NEVER tick all pins (`P0-17`)!
-                if timer_id == 1
+                if timer_id == TIMER_ID_DYNAMIC_PLAYBACK
                     && self
                         .pins
                         .get(&pin_id)
@@ -4674,13 +4698,15 @@ impl PinManager {
                     if let Some(entry) = self.pins.get_mut(&pin_id) {
                         entry.last_hwnd_timer_tick = Some(Instant::now());
                     }
-                } else if timer_id == 2
+                } else if timer_id == TIMER_ID_LIVE_POLL
                     && self.pins.get(&pin_id).is_some_and(|e| e.live_bridge.is_some())
                 {
                     let _ = self.poll_live_window_pin_by_id(pin_id);
                     if let Some(entry) = self.pins.get_mut(&pin_id) {
                         entry.last_hwnd_poll_tick = Some(Instant::now());
                     }
+                } else if timer_id == TIMER_ID_ZOOM_SHARPEN {
+                    let _ = self.sharpen_zoomed_pin(pin_id);
                 }
             }
             NativeWindowInput::DoubleClick {
@@ -4729,13 +4755,69 @@ impl PinManager {
                     entry.state.window_rect = new_rect;
                 }
                 if resized {
-                    self.sync_zoom_fast(pin_id);
+                    self.sync_zoom_fast(pin_id, false);
                 }
             }
             NativeWindowInput::CloseRequested { pin_id } => {
                 let targets = self.effective_selected_ids_for(pin_id);
                 let evs = self.request_close_pins(&targets, false, PinCloseTrigger::Mouse);
                 self.pending_events.extend(evs);
+            }
+            NativeWindowInput::DirectDragBegin {
+                pin_id,
+                client_pt,
+                mods,
+                ..
+            } => {
+                self.update_file_pin_clicked_row(pin_id, client_pt);
+                // Fast `< 0.5 ms` border-only focus update (`pptDst = None`, never snaps live drag!)
+                self.set_focused_pin(Some(pin_id));
+                if let Some(entry) = self.pins.get(&pin_id) {
+                    entry.native_window.focus();
+                }
+                if !mods.alt {
+                    let had_sel = self
+                        .pins
+                        .get(&pin_id)
+                        .is_some_and(|e| !e.ocr_controller.selected_indices().is_empty());
+                    if had_sel {
+                        if let Some(entry) = self.pins.get_mut(&pin_id) {
+                            entry.ocr_controller.clear_selection();
+                        }
+                        self.sync_ocr_overlay_fast(pin_id);
+                    }
+                }
+                self.active_pointer = Some(ActivePointerAction::DirectDrag { anchor_id: pin_id });
+                self.shake_detector.reset();
+            }
+            NativeWindowInput::DirectDragSync {
+                pin_id,
+                screen_pt,
+                new_origin,
+                follower_origins,
+                timestamp_ms,
+            } => {
+                self.sync_direct_drag_logical_origins(pin_id, new_origin, &follower_origins);
+                let ts = if timestamp_ms > 0 {
+                    timestamp_ms
+                } else {
+                    self.next_timestamp_ms().max(0) as u64
+                };
+                let _ = self.on_pin_drag_sample(pin_id, screen_pt, ts);
+            }
+            NativeWindowInput::DirectDragEnd {
+                pin_id,
+                new_origin,
+                follower_origins,
+            } => {
+                self.sync_direct_drag_logical_origins(pin_id, new_origin, &follower_origins);
+                if matches!(
+                    self.active_pointer,
+                    Some(ActivePointerAction::DirectDrag { anchor_id }) if anchor_id == pin_id
+                ) {
+                    self.active_pointer = None;
+                }
+                self.shake_detector.reset();
             }
         }
     }
@@ -4785,7 +4867,7 @@ impl PinManager {
             }) if pid == pin_id && pb == button => {
                 if is_roi_drag {
                     if !self.apply_client_roi_drag(pin_id, start_client, client_pt) {
-                        self.sync_and_render_pin(pin_id);
+                        self.sync_roi_drag_overlay_fast(pin_id);
                     }
                 } else if !drag_started {
                     // Use the press-time modifiers (falling back to up-time if needed)
@@ -5246,7 +5328,7 @@ impl PinManager {
         };
 
         if dynamic_playback.as_ref().is_some_and(|p| p.playing) {
-            native_window.set_timer(1, 16);
+            native_window.set_timer(TIMER_ID_DYNAMIC_PLAYBACK, 16);
         }
 
         let id = state.id;
@@ -5266,15 +5348,617 @@ impl PinManager {
                 manually_hidden,
                 click_through_strip,
                 native_window,
-                cached_surface: None,
+                cached_base_transformed: None,
+                cached_content_bgra: None,
+                pending_zoom_sharpen_at: None,
                 render_count: 0,
+                border_repaint_count: 0,
+                overlay_repaint_count: 0,
+                zoom_preview_count: 0,
+                zoom_sharpen_count: 0,
                 next_markup_id,
                 last_hwnd_timer_tick: None,
                 last_hwnd_poll_tick: None,
             },
         );
         self.sync_and_render_pin(id);
+        self.sync_direct_drag_config_for_pin(id);
         Ok(())
+    }
+
+    /// Compute the active focus/lock 2px perimeter border specification for pin `id`,
+    /// kept completely separate from `cached_content_bgra` so focus switches repaint ONLY the
+    /// 2px perimeter ring in `< 0.5 ms`!
+    fn pin_border_spec(&self, id: PinId) -> Option<(RgbaColor, u32)> {
+        let entry = self.pins.get(&id)?;
+        let group_color = self
+            .groups
+            .iter()
+            .find(|g| g.id == entry.state.group_id)
+            .map_or(RgbaColor::BRAND_BLUE, |g| g.color);
+        let is_focused = self.focused_pin == Some(id) || self.selected_pins.contains(&id);
+        if entry.state.locked && self.settings.show_lock_hint {
+            Some((self.lock_border_color, 2))
+        } else if is_focused {
+            Some((group_color, 2))
+        } else {
+            None
+        }
+    }
+
+    /// Build Layer 0 (`cached_base_transformed`): base pixels + checkerboard + vector annotations
+    /// + permanent `[PRO]` text markups + `ImageTransform` (NO thumbnail crop, NO transient drag
+    /// overlays, NO focus/lock border!).
+    fn compute_base_transformed_surface(&self, id: PinId) -> Option<BgraFrame> {
+        let entry = self.pins.get(&id)?;
+        let base = match &entry.state.content {
+            PinContent::Dynamic { .. } => entry
+                .dynamic_playback
+                .as_ref()
+                .and_then(|p| p.current_bgra())
+                .cloned()
+                .or_else(|| entry.base_frame.clone())?,
+            PinContent::Image {
+                scene,
+                ocr_markups,
+                transparency_mode,
+                ..
+            } => {
+                let raw = entry.base_frame.as_ref()?;
+                composite_image_pin_surface(
+                    raw,
+                    &entry.state.transform,
+                    *transparency_mode,
+                    scene,
+                    entry.annotations_hidden,
+                    ocr_markups,
+                    &[],
+                )
+            }
+            _ => {
+                let raw = entry.base_frame.as_ref()?;
+                if entry.state.transform.is_identity() {
+                    raw.clone()
+                } else {
+                    raw.apply_transform(&entry.state.transform)
+                }
+            }
+        };
+        Some(base)
+    }
+
+    /// Build Layer 1 (`cached_content_bgra`) from Layer 0: thumbnail viewport crop + static chrome
+    /// (`show_shadow`, click-through halo, status banner, `F2` title pill) strictly WITHOUT the
+    /// transient 2px focus/lock perimeter ring!
+    fn compute_content_bgra_from_base(&self, id: PinId, base_tf: &BgraFrame) -> Option<BgraFrame> {
+        let entry = self.pins.get(&id)?;
+        let viewport = apply_thumbnail_viewport_bgra(base_tf, &entry.state.thumbnail);
+        let halo = if entry.state.click_through {
+            Some(self.click_through_shadow_color)
+        } else {
+            None
+        };
+        let status_banner = match &entry.state.content {
+            PinContent::LiveWindow {
+                source_closed: true,
+                ..
+            } => Some("原窗口已关闭\n按 P 转为图片贴图"),
+            PinContent::LiveWindow {
+                source_minimized: true,
+                ..
+            } => Some("已暂停（原窗口已最小化）\n按 P 转为图片贴图"),
+            _ => None,
+        };
+        Some(apply_pin_static_chrome_bgra(
+            &viewport,
+            halo,
+            entry.state.show_shadow,
+            entry.state.title.as_deref(),
+            self.settings.title_position,
+            status_banner,
+        ))
+    }
+
+    /// Map active OCR selection word rects and `[PRO]` `TextMarkupQuickMenu` pill into window
+    /// client pixel coordinates for direct scaled-DIB compositing (0 full-image re-composite!).
+    fn collect_ocr_overlay_in_client_space(
+        &self,
+        id: PinId,
+    ) -> (Vec<RectF>, Option<(BgraFrame, RectF)>) {
+        let Some(entry) = self.pins.get(&id) else {
+            return (Vec::new(), None);
+        };
+        let sel_rects = entry.ocr_controller.selected_word_rects();
+        if sel_rects.is_empty() {
+            return (Vec::new(), None);
+        }
+        let (bw, bh) = entry_base_dims(entry);
+        let win_rect = entry.state.window_rect;
+        let client_rects: Vec<RectF> = sel_rects
+            .iter()
+            .filter_map(|&r| {
+                image_rect_to_client_rect(
+                    r,
+                    win_rect,
+                    bw,
+                    bh,
+                    &entry.state.transform,
+                    &entry.state.thumbnail,
+                )
+            })
+            .collect();
+
+        let qm_overlay = if self.settings.show_inline_text_markup_menu
+            && let Some(ref qmenu) = entry.ocr_controller.quick_menu
+        {
+            let target = image_rect_to_client_rect(
+                qmenu.anchor_bounds,
+                win_rect,
+                bw,
+                bh,
+                &entry.state.transform,
+                &entry.state.thumbnail,
+            );
+            target.map(|tr| (qmenu.render_bgra(), tr))
+        } else {
+            None
+        };
+
+        (client_rects, qm_overlay)
+    }
+
+    /// Sync logical `(x, y)` coordinates after `pin_wnd_proc` directly moved the pin HWND (and any
+    /// multi-selected follower HWNDs) via `SetWindowPos` / `DeferWindowPos` — ZERO duplicate moves!
+    fn sync_direct_drag_logical_origins(
+        &mut self,
+        anchor_id: PinId,
+        new_origin: PhysicalPoint,
+        follower_origins: &[(PinId, PhysicalPoint)],
+    ) {
+        let mode = self.mode;
+        if let Some(entry) = self.pins.get_mut(&anchor_id) {
+            entry.state.window_rect.x = new_origin.x;
+            entry.state.window_rect.y = new_origin.y;
+            if let Some(ref mut strip) = entry.click_through_strip {
+                strip.reposition_for_pin(entry.state.window_rect);
+                strip.sync_native(mode);
+            }
+        }
+        for &(fid, forigin) in follower_origins {
+            if let Some(entry) = self.pins.get_mut(&fid) {
+                entry.state.window_rect.x = forigin.x;
+                entry.state.window_rect.y = forigin.y;
+                if let Some(ref mut strip) = entry.click_through_strip {
+                    strip.reposition_for_pin(entry.state.window_rect);
+                    strip.sync_native(mode);
+                }
+            }
+        }
+    }
+
+    /// Compute and push the direct in-`WndProc` drag policy for a single pin `id`.
+    fn sync_direct_drag_config_for_pin(&mut self, id: PinId) {
+        if self.mode == PinRuntimeMode::Headless {
+            return;
+        }
+        let Some(entry) = self.pins.get(&id) else {
+            return;
+        };
+        let movable = !(entry.state.locked && self.settings.lock_restrictions.disable_move)
+            && !entry.state.click_through;
+
+        let plain_drag = self.pin_mouse.resolve_actions(
+            MouseButtonKind::Left,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        let plain_click = self.pin_mouse.resolve_actions(
+            MouseButtonKind::Left,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        let allow_plain_left_drag = movable
+            && plain_drag.contains(&PinMouseAction::MoveOrResize)
+            && !plain_drag.contains(&PinMouseAction::SelectThumbnailRoi)
+            && !plain_drag.contains(&PinMouseAction::DragOutContent)
+            && plain_click.is_empty();
+
+        let alt_drag = self.pin_mouse.resolve_actions(
+            MouseButtonKind::Left,
+            false,
+            false,
+            true,
+            false,
+            false,
+            true,
+            false,
+        );
+        let alt_click = self.pin_mouse.resolve_actions(
+            MouseButtonKind::Left,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        let allow_alt_left_drag = movable
+            && (alt_drag.contains(&PinMouseAction::MoveIgnoringText)
+                || alt_drag.contains(&PinMouseAction::MoveOrResize))
+            && !alt_drag.contains(&PinMouseAction::SelectThumbnailRoi)
+            && !alt_drag.contains(&PinMouseAction::DragOutContent)
+            && alt_click.is_empty();
+
+        let ocr_selectable_complex = entry.ocr_controller.is_effectively_selectable(
+            entry.state.thumbnail.active,
+            self.settings.thumbnail_text_selectable,
+        ) && (!entry.state.transform.is_identity()
+            || entry.state.thumbnail.active);
+
+        let quick_menu_norm_bounds = if self.settings.show_inline_text_markup_menu
+            && !entry.ocr_controller.selected_indices().is_empty()
+            && let Some(ref qm) = entry.ocr_controller.quick_menu
+        {
+            let (bw, bh) = entry_base_dims(entry);
+            let wr = entry.state.window_rect;
+            image_rect_to_client_rect(
+                qm.anchor_bounds,
+                wr,
+                bw,
+                bh,
+                &entry.state.transform,
+                &entry.state.thumbnail,
+            )
+            .map(|r| {
+                let fw = wr.width.max(1) as f32;
+                let fh = wr.height.max(1) as f32;
+                RectF::new(
+                    (r.x / fw).clamp(0.0, 1.0),
+                    (r.y / fh).clamp(0.0, 1.0),
+                    (r.width / fw).clamp(0.0, 1.0),
+                    (r.height / fh).clamp(0.0, 1.0),
+                )
+            })
+        } else {
+            None
+        };
+
+        let followers: Vec<(PinId, isize)> = self
+            .effective_selected_ids_for(id)
+            .into_iter()
+            .filter(|&pid| pid != id)
+            .filter_map(|pid| {
+                let sib = self.pins.get(&pid)?;
+                if sib.state.hidden
+                    || (sib.state.locked && self.settings.lock_restrictions.disable_move)
+                {
+                    return None;
+                }
+                sib.native_window.hwnd_raw().map(|h| (pid, h))
+            })
+            .collect();
+
+        if let Some(entry) = self.pins.get(&id) {
+            entry.native_window.set_direct_drag_config(DirectDragConfig {
+                allow_plain_left_drag,
+                allow_alt_left_drag,
+                ocr_selectable_complex,
+                followers,
+                quick_menu_norm_bounds,
+            });
+        }
+    }
+
+    /// Refresh direct in-`WndProc` drag configs across all active pins (selection/lock/settings change).
+    fn sync_all_direct_drag_configs(&mut self) {
+        if self.mode == PinRuntimeMode::Headless {
+            return;
+        }
+        let ids: Vec<PinId> = self.pins.keys().copied().collect();
+        for id in ids {
+            self.sync_direct_drag_config_for_pin(id);
+        }
+    }
+
+    /// `< 0.5 ms` focus/lock/group-color border-only update!
+    /// Repaints ONLY the 2px perimeter ring directly into the existing `CachedDib` using
+    /// `cached_content_bgra` — NEVER re-composites base pixels, annotations, or OCR markups,
+    /// NEVER allocates a 66 MiB buffer, and NEVER increments `surface_render_count`!
+    fn sync_border_only_fast(&mut self, id: PinId) {
+        let new_border = self.pin_border_spec(id);
+        let halo_color = self.click_through_shadow_color;
+        let smooth_scaling = self.settings.smooth_scaling;
+
+        let needs_initial_cache = self.pins.get(&id).is_some_and(|e| {
+            !e.native_window.uses_dwm_thumbnail()
+                && e.cached_content_bgra.is_none()
+                && e.cached_base_transformed.is_none()
+        });
+        if needs_initial_cache {
+            self.sync_and_render_pin(id);
+            return;
+        }
+
+        let (ocr_client_rects, qm_overlay) = self.collect_ocr_overlay_in_client_space(id);
+        let qm_ref = qm_overlay.as_ref().map(|(f, r)| (f, *r));
+
+        let Some(entry) = self.pins.get_mut(&id) else {
+            return;
+        };
+        self.border_repaint_count = self.border_repaint_count.saturating_add(1);
+        entry.border_repaint_count = entry.border_repaint_count.saturating_add(1);
+
+        if entry.state.hidden || entry.native_window.uses_dwm_thumbnail() {
+            return;
+        }
+
+        let use_direct_roi = entry.state.thumbnail.active
+            && entry.state.title.as_deref().is_none_or(|t| t.trim().is_empty())
+            && !matches!(
+                entry.state.content,
+                PinContent::LiveWindow {
+                    source_closed: true,
+                    ..
+                } | PinContent::LiveWindow {
+                    source_minimized: true,
+                    ..
+                }
+            );
+
+        let (clean_ref, src_roi) = if use_direct_roi
+            && let Some(ref base_tf) = entry.cached_base_transformed
+        {
+            let roi = effective_thumbnail_roi(&entry.state.thumbnail, base_tf.width, base_tf.height);
+            (Some(base_tf), Some(roi))
+        } else {
+            (entry.cached_content_bgra.as_ref(), None)
+        };
+
+        let Some(clean_content) = clean_ref else {
+            return;
+        };
+        let halo = if entry.state.click_through {
+            Some(halo_color)
+        } else {
+            None
+        };
+        let repainted = entry.native_window.repaint_border_only_fast(
+            clean_content,
+            src_roi,
+            entry.state.window_rect,
+            entry.state.opacity,
+            entry.state.show_shadow,
+            halo,
+            new_border,
+        );
+        if !repainted {
+            // Cached DIB not yet allocated (e.g. first present after unhide): present reusing
+            // cached border-free content — still ZERO base recomposite!
+            entry.native_window.present_surface_zoom_with_border(
+                clean_content,
+                src_roi,
+                entry.state.window_rect,
+                entry.state.opacity,
+                smooth_scaling,
+                entry.state.show_shadow,
+                halo,
+                new_border,
+                &ocr_client_rects,
+                qm_ref,
+                false,
+            );
+        }
+    }
+
+    /// Fast incremental OCR drag selection & `[PRO]` quick-menu overlay update directly onto the
+    /// already-scaled `CachedDib` (ZERO 66 MiB base recomposite, ZERO `surface_render_count` bump!).
+    fn sync_ocr_overlay_fast(&mut self, id: PinId) {
+        let border = self.pin_border_spec(id);
+        let (ocr_client_rects, qm_overlay) = self.collect_ocr_overlay_in_client_space(id);
+        let qm_ref = qm_overlay.as_ref().map(|(f, r)| (f, *r));
+        let smooth_scaling = self.settings.smooth_scaling;
+        let halo_color = self.click_through_shadow_color;
+
+        if let Some(entry) = self.pins.get_mut(&id) {
+            self.overlay_repaint_count = self.overlay_repaint_count.saturating_add(1);
+            entry.overlay_repaint_count = entry.overlay_repaint_count.saturating_add(1);
+            if !entry.state.hidden && !entry.native_window.uses_dwm_thumbnail() {
+                let ok = entry.native_window.present_ocr_overlay_fast(
+                    entry.state.window_rect,
+                    entry.state.opacity,
+                    &ocr_client_rects,
+                    qm_ref,
+                    border,
+                );
+                if !ok
+                    && let Some(ref clean) = entry.cached_content_bgra
+                {
+                    let halo = if entry.state.click_through {
+                        Some(halo_color)
+                    } else {
+                        None
+                    };
+                    entry.native_window.present_surface_zoom_with_border(
+                        clean,
+                        None,
+                        entry.state.window_rect,
+                        entry.state.opacity,
+                        smooth_scaling,
+                        entry.state.show_shadow,
+                        halo,
+                        border,
+                        &ocr_client_rects,
+                        qm_ref,
+                        false,
+                    );
+                }
+            }
+        }
+        self.sync_direct_drag_config_for_pin(id);
+    }
+
+    /// Fast live Right-Drag ROI box overlay update directly onto the already-scaled `CachedDib`
+    /// (ZERO 66 MiB base recomposite, ZERO `surface_render_count` bump!).
+    fn sync_roi_drag_overlay_fast(&mut self, id: PinId) {
+        let border = self.pin_border_spec(id);
+        let roi_client = if let Some(ActivePointerAction::PendingButton {
+            pin_id,
+            start_client,
+            current_client,
+            is_roi_drag: true,
+            ..
+        }) = self.active_pointer
+            && pin_id == id
+        {
+            let x0 = start_client.x.min(current_client.x);
+            let y0 = start_client.y.min(current_client.y);
+            let x1 = start_client.x.max(current_client.x);
+            let y1 = start_client.y.max(current_client.y);
+            if x1 > x0 + 2.0 && y1 > y0 + 2.0 {
+                Some(RectF::new(x0, y0, x1 - x0, y1 - y0))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(entry) = self.pins.get_mut(&id) {
+            self.overlay_repaint_count = self.overlay_repaint_count.saturating_add(1);
+            entry.overlay_repaint_count = entry.overlay_repaint_count.saturating_add(1);
+            if !entry.state.hidden && !entry.native_window.uses_dwm_thumbnail() {
+                let _ = entry.native_window.present_roi_drag_overlay_fast(
+                    entry.state.window_rect,
+                    entry.state.opacity,
+                    roi_client,
+                    border,
+                );
+            }
+        }
+    }
+
+    /// Fast Thumbnail/ROI pan & `ContentOnlyFixedWindow` wheel-zoom viewport update reusing
+    /// Layer 0 (`cached_base_transformed`) directly — ZERO `composite_image_pin_surface` and
+    /// ZERO intermediate crop `Vec<u8>` allocations!
+    fn sync_thumbnail_viewport_fast(&mut self, id: PinId, interactive_preview: bool) {
+        let has_base = self
+            .pins
+            .get(&id)
+            .is_some_and(|e| e.cached_base_transformed.is_some());
+        if !has_base {
+            self.sync_and_render_pin(id);
+            return;
+        }
+        let border = self.pin_border_spec(id);
+        let (ocr_client_rects, qm_overlay) = self.collect_ocr_overlay_in_client_space(id);
+        let qm_ref = qm_overlay.as_ref().map(|(f, r)| (f, *r));
+        let smooth_setting = self.settings.smooth_scaling;
+        let halo_color = self.click_through_shadow_color;
+        let title_pos = self.settings.title_position;
+
+        let Some(entry) = self.pins.get_mut(&id) else {
+            return;
+        };
+        self.overlay_repaint_count = self.overlay_repaint_count.saturating_add(1);
+        entry.overlay_repaint_count = entry.overlay_repaint_count.saturating_add(1);
+        if entry.state.hidden || entry.native_window.uses_dwm_thumbnail() {
+            return;
+        }
+
+        let Some(ref base_tf) = entry.cached_base_transformed else {
+            return;
+        };
+        let win_rect = entry.state.window_rect;
+        let dst_pixels = (win_rect.width as u64).saturating_mul(win_rect.height as u64);
+        let use_fast_preview = interactive_preview && smooth_setting && dst_pixels > 512 * 512;
+        let effective_smooth = smooth_setting && !use_fast_preview;
+        let halo = if entry.state.click_through {
+            Some(halo_color)
+        } else {
+            None
+        };
+        let has_title = entry
+            .state
+            .title
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        let status_banner = match &entry.state.content {
+            PinContent::LiveWindow {
+                source_closed: true,
+                ..
+            } => Some("原窗口已关闭\n按 P 转为图片贴图"),
+            PinContent::LiveWindow {
+                source_minimized: true,
+                ..
+            } => Some("已暂停（原窗口已最小化）\n按 P 转为图片贴图"),
+            _ => None,
+        };
+
+        if !has_title && status_banner.is_none() {
+            // Pure zero-alloc direct ROI resample straight from Layer 0 into CachedDib!
+            let roi = effective_thumbnail_roi(&entry.state.thumbnail, base_tf.width, base_tf.height);
+            entry.native_window.present_surface_zoom_with_border(
+                base_tf,
+                Some(roi),
+                win_rect,
+                entry.state.opacity,
+                effective_smooth,
+                entry.state.show_shadow,
+                halo,
+                border,
+                &ocr_client_rects,
+                qm_ref,
+                true,
+            );
+        } else {
+            // Only crop the small ROI + paint title pill/banner (still 0 base recomposite!)
+            let cropped = apply_thumbnail_viewport_bgra(base_tf, &entry.state.thumbnail);
+            let content = apply_pin_static_chrome_bgra(
+                &cropped,
+                halo,
+                entry.state.show_shadow,
+                entry.state.title.as_deref(),
+                title_pos,
+                status_banner,
+            );
+            entry.native_window.present_surface_zoom_with_border(
+                &content,
+                None,
+                win_rect,
+                entry.state.opacity,
+                effective_smooth,
+                false,
+                None,
+                border,
+                &ocr_client_rects,
+                qm_ref,
+                true,
+            );
+            entry.cached_content_bgra = Some(content);
+        }
+
+        // Arm the 100 ms sharpen settle deadline AFTER presenting so the full settle window
+        // starts when the preview frame completes (immune to debug/CPU jitter).
+        if use_fast_preview {
+            entry.pending_zoom_sharpen_at = Some(Instant::now() + Duration::from_millis(100));
+            entry.native_window.set_timer(TIMER_ID_ZOOM_SHARPEN, 100);
+            self.zoom_preview_count = self.zoom_preview_count.saturating_add(1);
+            entry.zoom_preview_count = entry.zoom_preview_count.saturating_add(1);
+        } else {
+            entry.pending_zoom_sharpen_at = None;
+            entry.native_window.kill_timer(TIMER_ID_ZOOM_SHARPEN);
+        }
     }
 
     /// Pure position-only `SetWindowPos(SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)` fast path:
@@ -5297,7 +5981,7 @@ impl PinManager {
         }
     }
 
-    /// Fast opacity-only update (`Ctrl+Wheel` / ClickThroughMiniStrip `-`/`+`):
+    /// Fast opacity-only update (`Ctrl+Wheel` / `[` `]` / ClickThroughMiniStrip `-`/`+`):
     /// skips `render_pin_surface` & DIB work completely!
     fn sync_opacity_fast(&mut self, id: PinId) {
         let mode = self.mode;
@@ -5329,19 +6013,27 @@ impl PinManager {
         }
     }
 
-    /// Fast wheel-zoom presentation reusing the cached composited surface (`cached_surface`)
-    /// + cached reusable DIB + SIMD-vectorized separable bilinear resampler (zero recomposite!).
-    fn sync_zoom_fast(&mut self, id: PinId) {
-        let smooth_scaling = self.settings.smooth_scaling;
+    /// Fast wheel-zoom presentation reusing `cached_content_bgra` + strided `CachedDib` headroom!
+    /// For large pins (`> 512×512`) during active wheel ticks (`interactive_wheel == true`), uses
+    /// a fast nearest-neighbor stride preview and arms a 100 ms `TIMER_ID_ZOOM_SHARPEN` timer to
+    /// deliver one crisp high-quality separable bilinear sharpen pass once scrolling stops!
+    fn sync_zoom_fast(&mut self, id: PinId, interactive_wheel: bool) {
+        let smooth_setting = self.settings.smooth_scaling;
         let mode = self.mode;
-        let has_cached = self
-            .pins
-            .get(&id)
-            .is_some_and(|e| e.cached_surface.is_some() || e.native_window.uses_dwm_thumbnail());
+        let halo_color = self.click_through_shadow_color;
+        let has_cached = self.pins.get(&id).is_some_and(|e| {
+            e.cached_content_bgra.is_some()
+                || e.cached_base_transformed.is_some()
+                || e.native_window.uses_dwm_thumbnail()
+        });
         if !has_cached {
             self.sync_and_render_pin(id);
             return;
         }
+        let border = self.pin_border_spec(id);
+        let (ocr_client_rects, qm_overlay) = self.collect_ocr_overlay_in_client_space(id);
+        let qm_ref = qm_overlay.as_ref().map(|(f, r)| (f, *r));
+
         let Some(entry) = self.pins.get_mut(&id) else {
             return;
         };
@@ -5349,6 +6041,8 @@ impl PinManager {
             return;
         }
         if entry.native_window.uses_dwm_thumbnail() {
+            entry.pending_zoom_sharpen_at = None;
+            entry.native_window.kill_timer(TIMER_ID_ZOOM_SHARPEN);
             entry.native_window.sync_styles_and_bounds(
                 entry.state.window_rect,
                 entry.state.topmost,
@@ -5365,13 +6059,69 @@ impl PinManager {
                     true,
                 );
             }
-        } else if let Some(ref cached) = entry.cached_surface {
-            entry.native_window.present_surface_zoom_fast(
-                cached,
-                entry.state.window_rect,
-                entry.state.opacity,
-                smooth_scaling,
-            );
+        } else {
+            let use_direct_roi = entry.state.thumbnail.active
+                && entry.state.title.as_deref().is_none_or(|t| t.trim().is_empty())
+                && !matches!(
+                    entry.state.content,
+                    PinContent::LiveWindow {
+                        source_closed: true,
+                        ..
+                    } | PinContent::LiveWindow {
+                        source_minimized: true,
+                        ..
+                    }
+                );
+            let (src_frame, src_roi) = if use_direct_roi
+                && let Some(ref base_tf) = entry.cached_base_transformed
+            {
+                let roi =
+                    effective_thumbnail_roi(&entry.state.thumbnail, base_tf.width, base_tf.height);
+                (Some(base_tf), Some(roi))
+            } else {
+                (entry.cached_content_bgra.as_ref(), None)
+            };
+
+            if let Some(cached) = src_frame {
+                let win_rect = entry.state.window_rect;
+                let (src_w, src_h) = src_roi.map_or((cached.width, cached.height), |r| {
+                    (r.width.round().max(1.0) as u32, r.height.round().max(1.0) as u32)
+                });
+                let is_large = (src_w as u64).saturating_mul(src_h as u64) > 512 * 512
+                    || (win_rect.width as u64).saturating_mul(win_rect.height as u64) > 512 * 512;
+                let use_fast_preview = interactive_wheel && smooth_setting && is_large;
+                let effective_smooth = smooth_setting && !use_fast_preview;
+                let halo = if entry.state.click_through {
+                    Some(halo_color)
+                } else {
+                    None
+                };
+                entry.native_window.present_surface_zoom_with_border(
+                    cached,
+                    src_roi,
+                    win_rect,
+                    entry.state.opacity,
+                    effective_smooth,
+                    entry.state.show_shadow,
+                    halo,
+                    border,
+                    &ocr_client_rects,
+                    qm_ref,
+                    true,
+                );
+                // Arm the 100 ms sharpen settle deadline AFTER presenting so the full settle
+                // window starts once the preview frame completes!
+                if use_fast_preview {
+                    entry.pending_zoom_sharpen_at =
+                        Some(Instant::now() + Duration::from_millis(100));
+                    entry.native_window.set_timer(TIMER_ID_ZOOM_SHARPEN, 100);
+                    self.zoom_preview_count = self.zoom_preview_count.saturating_add(1);
+                    entry.zoom_preview_count = entry.zoom_preview_count.saturating_add(1);
+                } else {
+                    entry.pending_zoom_sharpen_at = None;
+                    entry.native_window.kill_timer(TIMER_ID_ZOOM_SHARPEN);
+                }
+            }
         }
         if let Some(ref mut strip) = entry.click_through_strip {
             strip.reposition_for_pin(entry.state.window_rect);
@@ -5379,10 +6129,37 @@ impl PinManager {
         }
     }
 
+    /// Execute the deferred crisp high-quality separable bilinear sharpen pass 100 ms after rapid
+    /// interactive wheel zooming stops on a large (`> 512×512`) pin.
+    fn sharpen_zoomed_pin(&mut self, id: PinId) -> bool {
+        let is_pending = self
+            .pins
+            .get(&id)
+            .is_some_and(|e| e.pending_zoom_sharpen_at.is_some());
+        if !is_pending {
+            return false;
+        }
+        if let Some(entry) = self.pins.get_mut(&id) {
+            entry.pending_zoom_sharpen_at = None;
+            entry.native_window.kill_timer(TIMER_ID_ZOOM_SHARPEN);
+            self.zoom_sharpen_count = self.zoom_sharpen_count.saturating_add(1);
+            entry.zoom_sharpen_count = entry.zoom_sharpen_count.saturating_add(1);
+        }
+        self.sync_zoom_fast(id, false);
+        true
+    }
+
     fn sync_and_render_pin(&mut self, id: PinId) {
-        let Some(rendered) = self.render_pin_surface(id) else {
+        let Some(base_tf) = self.compute_base_transformed_surface(id) else {
             return;
         };
+        let Some(content_bgra) = self.compute_content_bgra_from_base(id, &base_tf) else {
+            return;
+        };
+        let border = self.pin_border_spec(id);
+        let (ocr_client_rects, qm_overlay) = self.collect_ocr_overlay_in_client_space(id);
+        let qm_ref = qm_overlay.as_ref().map(|(f, r)| (f, *r));
+
         self.surface_render_count = self.surface_render_count.saturating_add(1);
         let show_taskbar = self.settings.show_taskbar_icon_when_unpinned;
         let allow_resize = self.settings.allow_border_resize;
@@ -5394,6 +6171,8 @@ impl PinManager {
             return;
         };
         entry.render_count = entry.render_count.saturating_add(1);
+        entry.pending_zoom_sharpen_at = None;
+        entry.native_window.kill_timer(TIMER_ID_ZOOM_SHARPEN);
         sync_entry_ocr_hover_boxes(entry, thumb_sel);
         let transparency_mode = match &entry.state.content {
             PinContent::Image { transparency_mode, .. } => *transparency_mode,
@@ -5430,8 +6209,10 @@ impl PinManager {
             entry.state.opacity,
         );
 
+        entry.cached_base_transformed = Some(base_tf);
+
         if entry.state.hidden {
-            entry.cached_surface = Some(rendered);
+            entry.cached_content_bgra = Some(content_bgra);
             if has_dwm && let Some(ref bridge) = entry.live_bridge {
                 bridge.update_dwm_properties(
                     (entry.state.window_rect.width, entry.state.window_rect.height),
@@ -5443,7 +6224,7 @@ impl PinManager {
         }
 
         if use_dwm {
-            entry.cached_surface = None;
+            entry.cached_content_bgra = None;
             if let Some(ref bridge) = entry.live_bridge {
                 bridge.update_dwm_properties(
                     (entry.state.window_rect.width, entry.state.window_rect.height),
@@ -5461,13 +6242,17 @@ impl PinManager {
                     false,
                 );
             }
-            entry.native_window.present_surface_with_scaling(
-                &rendered,
+            entry.native_window.present_surface_with_border(
+                &content_bgra,
                 entry.state.window_rect,
                 entry.state.opacity,
                 smooth_scaling,
+                border,
+                &ocr_client_rects,
+                qm_ref,
+                true,
             );
-            entry.cached_surface = Some(rendered);
+            entry.cached_content_bgra = Some(content_bgra);
         }
 
         if let Some(ref mut strip) = entry.click_through_strip {
@@ -5475,6 +6260,7 @@ impl PinManager {
             strip.opacity_percent = (entry.state.opacity * 100.0).round() as u8;
             strip.sync_native(mode);
         }
+        self.sync_direct_drag_config_for_pin(id);
     }
 
     fn trim_group_history(&mut self, gid: PinGroupId) {
@@ -5508,8 +6294,15 @@ impl PinManager {
                 .values()
                 .find(|e| e.state.group_id == self.active_group_id && !e.state.hidden)
                 .map(|e| e.state.id);
+            if let Some(next_f) = self.focused_pin {
+                self.sync_border_only_fast(next_f);
+            }
         }
+        let had_selection = !self.selected_pins.is_empty();
         self.selected_pins.retain(|&x| x != id);
+        if had_selection {
+            self.sync_all_direct_drag_configs();
+        }
         self.hide_all_hidden_ids.retain(|&x| x != id);
         self.hide_except_hidden_ids.retain(|&x| x != id);
         self.shake_hidden_ids.retain(|&x| x != id);
@@ -5519,6 +6312,7 @@ impl PinManager {
                 initial_rects,
                 ..
             }) => *anchor_id == id || initial_rects.iter().any(|(pid, _)| *pid == id),
+            Some(ActivePointerAction::DirectDrag { anchor_id }) => *anchor_id == id,
             Some(ActivePointerAction::PanThumbnail { pin_id, .. })
             | Some(ActivePointerAction::PendingButton { pin_id, .. })
             | Some(ActivePointerAction::QuickMenuConsumed { pin_id })

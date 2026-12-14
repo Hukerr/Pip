@@ -2,32 +2,42 @@
 //! Compact Interactive Dimension InfoBar, Full 13-Tool Mouse-Wheel Parameter Matrix,
 //! Pure Direct2D Monochrome Vector Icons, and Live 1–100x GPU Magnifier Loupe.
 
-use crate::gpu_annot::MonitorRenderCache;
+use crate::error::RenderError;
+use crate::gpu_annot::{mat_mul, mat_scale_around, mat_translate, MonitorRenderCache};
+use crate::gpu_ctx::GpuContext;
 use core_types::annotation::{
     AnnotationToolKind, ArrowShape, EndpointMarker, HighlighterBlend, LineCapStyle, LineDashStyle,
     LineJoinStyle, MagnifierCalloutShape, MagnifierConnector, MosaicEffect, PencilSnapAngle,
     SerialBadgeStyle, SerialNumberFormat, SizeTier, SpotlightShape, TextWrapMode, WatermarkLayout,
 };
 use core_types::command::{CaptureFrameEffect, ShotAction};
-use core_types::config::{AppConfig, MagnifierSettings, ThemeMode};
+use core_types::config::{
+    AppConfig, MagnifierSettings, ThemeMode, ToolbarModuleId, ToolbarModuleVisibility,
+    ToolbarModulesConfig,
+};
 use core_types::geometry::{
-    AnchorDisplayMode, CaptureShapeMode, DisplayUnit, PhysicalPoint, PhysicalRect, RectF,
-    RegionBoolOp,
+    AnchorDisplayMode, CaptureShapeMode, DisplayUnit, MonitorInfo, PhysicalPoint, PhysicalRect,
+    RectF, RegionBoolOp,
 };
 use core_types::{RgbaColor, VirtualDesktop};
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
+use std::path::Path;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry, ID2D1PathGeometry,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -85,36 +95,47 @@ pub struct WheelHudReading {
 }
 
 /// Pure Direct2D monochrome vector icon identifiers (zero raw Unicode glyph fallback!).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum ToolbarIconKind {
-    ToolGeometryRect,
-    ToolGeometryEllipse,
-    ToolPolyline,
-    ToolArrow,
-    ToolSerial,
-    ToolPencil,
-    ToolHighlighter,
-    ToolMosaic,
-    ToolAutoMosaic,
-    ToolText,
-    ToolEraser,
-    ToolSpotlight,
-    ToolMagnifier,
-    ToolWatermark,
-    Undo,
-    Redo,
-    Ocr,
-    LongShot,
-    Record,
-    MoreDrawer,
-    Save,
-    Pin,
-    Close,
-    CopyCheck,
-    Refresh,
-    CornerRadius,
-    FrameEffect,
-    DropShadow,
+    ToolGeometryRect = 1,
+    ToolGeometryEllipse = 2,
+    ToolPolyline = 3,
+    ToolArrow = 4,
+    ToolSerial = 5,
+    ToolPencil = 6,
+    ToolHighlighter = 7,
+    ToolMosaic = 8,
+    ToolAutoMosaic = 9,
+    ToolText = 10,
+    ToolEraser = 11,
+    ToolSpotlight = 12,
+    ToolMagnifier = 13,
+    ToolWatermark = 14,
+    Undo = 15,
+    Redo = 16,
+    ClearAnnotations = 17,
+    Ocr = 18,
+    Translate = 19,
+    TableOcr = 20,
+    FormulaOcr = 21,
+    DocumentOcr = 22,
+    QrCode = 23,
+    LongShot = 24,
+    Record = 25,
+    Stitch = 26,
+    LiveWindowPin = 27,
+    Print = 28,
+    MoreDrawer = 29,
+    Save = 30,
+    Pin = 31,
+    Close = 32,
+    CopyCheck = 33,
+    Refresh = 34,
+    CornerRadius = 35,
+    FrameEffect = 36,
+    DropShadow = 37,
+    SettingsGear = 38,
 }
 
 /// Persistent hysteresis state for Magnifier Loupe quadrant placement (12 DIP dead-band prevents flicker!).
@@ -1097,6 +1118,10 @@ pub enum ToolbarCommand {
     EditWatermarkText,
     ClearWatermark,
     ClearAllAnnotations,
+    /// Live +/- icon size adjustment (`-2` / `+2` DIP) right inside the `···` Liquid Glass popover!
+    AdjustToolbarIconSize(i8),
+    /// Immediately close overlay with `ShotAction::OpenToolbarSettings` to open Modular Toolbar Customizer.
+    OpenToolbarSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -1113,6 +1138,14 @@ pub struct ToolbarButton {
     pub size_dot_tier: Option<u8>,
     pub is_danger_hover: bool,
     pub is_mono_pill: bool,
+    /// `true` for icon-above-label tiles inside the `···` Liquid Glass Overflow Popover grid.
+    pub is_tile_button: bool,
+    /// `true` when clicking this button inside the `···` popover should auto-close the popover.
+    pub closes_more_popover: bool,
+    /// `true` for icon-left + text-right pill buttons (e.g. `⚙ 定制模块`).
+    pub is_icon_label_pill: bool,
+    /// Optional module identity for modular toolbar introspection/testing.
+    pub module_id: Option<ToolbarModuleId>,
 }
 
 impl ToolbarButton {
@@ -1138,6 +1171,10 @@ impl ToolbarButton {
             size_dot_tier: None,
             is_danger_hover: false,
             is_mono_pill: false,
+            is_tile_button: false,
+            closes_more_popover: false,
+            is_icon_label_pill: false,
+            module_id: None,
         }
     }
 
@@ -1161,20 +1198,27 @@ impl ToolbarButton {
             size_dot_tier: None,
             is_danger_hover: false,
             is_mono_pill: false,
+            is_tile_button: false,
+            closes_more_popover: false,
+            is_icon_label_pill: false,
+            module_id: None,
         }
     }
 }
 
-/// Parameters controlling InfoBar & Toolbar layout generation.
-#[derive(Debug, Clone, Copy)]
+/// Parameters controlling InfoBar, Modular Primary Toolbar, Style Sub-Toolbar & `···` Popover layout.
+#[derive(Debug, Clone)]
 pub struct ToolbarComputeParams {
     pub show_toolbar: bool,
+    /// Controls visibility of the `···` Liquid Glass Overflow Popover Grid.
     pub show_secondary: bool,
     pub show_info_bar: bool,
     pub can_undo: bool,
     pub can_redo: bool,
     pub dpi_scale: f32,
     pub icon_size: SizeTier,
+    /// Full modular visibility, ordering, preset & continuous `16..=36 DIP` icon size config!
+    pub toolbar_modules: ToolbarModulesConfig,
     pub capture_mode: CaptureShapeMode,
     pub bool_op: RegionBoolOp,
     pub display_unit: DisplayUnit,
@@ -1184,30 +1228,343 @@ pub struct ToolbarComputeParams {
     pub editing_watermark: bool,
 }
 
-/// Computed layout for the WinDeck Liquid Glass Floating Toolbar, Secondary AI Drawer,
+/// Computed layout for the Modular WinDeck Liquid Glass Floating Toolbar, `···` Overflow Popover,
 /// Anchored Style Sub-Toolbar (with caret pointer), and Compact Interactive InfoBar.
 #[derive(Debug, Clone, Default)]
 pub struct ToolbarLayout {
     pub visible: bool,
     pub info_bar_visible: bool,
     pub primary_bar: PhysicalRect,
+    /// Bounding box of the `···` Liquid Glass Overflow Popover (kept as `secondary_bar` for compatibility).
     pub secondary_bar: Option<PhysicalRect>,
+    /// Mirror alias of `secondary_bar` for explicit modular popover callers.
+    pub more_popover: Option<PhysicalRect>,
     pub style_popover: Option<PhysicalRect>,
     pub info_bar: PhysicalRect,
     pub info_buttons: Vec<ToolbarButton>,
     pub buttons: Vec<ToolbarButton>,
-    /// X coordinates (virtual desktop physical px) of the 4-zone hairline dividers inside `primary_bar`.
+    /// X coordinates (virtual desktop physical px) of subtle vertical zone dividers inside `primary_bar`.
     pub primary_dividers: Vec<i32>,
+    /// Effective user-configured vector icon size in DIP (`16.0..=36.0`, default `22.0`).
+    pub icon_size_px: f32,
     /// Caret X center (virtual desktop physical px) anchoring `style_popover` to the active tool button.
     pub popover_caret_x: Option<i32>,
     /// True when `style_popover` is stacked ABOVE `primary_bar` (caret points down `▼`).
     pub popover_above_primary: bool,
+    /// Caret X center anchoring the `···` Overflow Popover to the `···` button.
+    pub more_popover_caret_x: Option<i32>,
+    /// True when `more_popover` is stacked ABOVE `primary_bar` (caret points down `▼`).
+    pub more_popover_above_primary: bool,
+    /// Horizontal hairline Y coordinate inside `more_popover` separating the tile grid from footer strip.
+    pub more_popover_footer_divider_y: Option<i32>,
+    /// Rect of the "图标大小" footer label inside `more_popover`.
+    pub more_popover_size_label_rect: Option<PhysicalRect>,
+    /// Rect of the `22px` live icon-size readout badge inside `more_popover`.
+    pub more_popover_size_value_rect: Option<PhysicalRect>,
     /// True when `primary_bar` had to dock INSIDE the selection (enables proximity auto-dodge!).
     pub docked_inside_selection: bool,
 }
 
+/// Map every [`ToolbarModuleId`] to its exact pure-Direct2D icon, Chinese tooltip with hotkey,
+/// command, enabled state, active state, and accent CTA flag.
+struct ModuleButtonSpec {
+    id: ToolbarModuleId,
+    icon: ToolbarIconKind,
+    tooltip: &'static str,
+    command: ToolbarCommand,
+    active: bool,
+    enabled: bool,
+    accent: bool,
+}
+
+fn resolve_module_spec(
+    id: ToolbarModuleId,
+    style: &ActiveToolStyle,
+    can_undo: bool,
+    can_redo: bool,
+) -> ModuleButtonSpec {
+    let geo_icon = if style.geometry_is_ellipse {
+        ToolbarIconKind::ToolGeometryEllipse
+    } else {
+        ToolbarIconKind::ToolGeometryRect
+    };
+    let is_tool = |t: AnnotationToolKind| style.active_tool == Some(t);
+    match id {
+        ToolbarModuleId::RectEllipse => ModuleButtonSpec {
+            id,
+            icon: geo_icon,
+            tooltip: "矩形 / 椭圆 (Shift+1)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::Geometry),
+            active: is_tool(AnnotationToolKind::Geometry),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Polyline => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolPolyline,
+            tooltip: "折线 / 曲线 (Shift+2)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::Polyline),
+            active: is_tool(AnnotationToolKind::Polyline),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Arrow => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolArrow,
+            tooltip: "箭头 (Shift+3)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::Arrow),
+            active: is_tool(AnnotationToolKind::Arrow),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::SerialNumber => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolSerial,
+            tooltip: "序号 (Shift+4)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::SerialNumber),
+            active: is_tool(AnnotationToolKind::SerialNumber),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Pencil => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolPencil,
+            tooltip: "画笔 (Shift+5)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::Pencil),
+            active: is_tool(AnnotationToolKind::Pencil),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Highlighter => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolHighlighter,
+            tooltip: "荧光笔 (Shift+6)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::Highlighter),
+            active: is_tool(AnnotationToolKind::Highlighter),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Mosaic => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolMosaic,
+            tooltip: "马赛克 / 模糊 / 智能擦除 (Shift+7)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::Mosaic),
+            active: is_tool(AnnotationToolKind::Mosaic),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::AutoMosaic => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolAutoMosaic,
+            tooltip: "自动隐私打码 [Pro] (Shift+[)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::AutoMosaic),
+            active: is_tool(AnnotationToolKind::AutoMosaic),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Text => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolText,
+            tooltip: "文字 (Shift+8)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::Text),
+            active: is_tool(AnnotationToolKind::Text),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Eraser => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolEraser,
+            tooltip: "橡皮擦 (Shift+9)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::Eraser),
+            active: is_tool(AnnotationToolKind::Eraser),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Spotlight => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolSpotlight,
+            tooltip: "聚光灯 (Shift+0)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::Spotlight),
+            active: is_tool(AnnotationToolKind::Spotlight),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Magnifier => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolMagnifier,
+            tooltip: "放大镜标注 (Shift+=)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::MagnifierCallout),
+            active: is_tool(AnnotationToolKind::MagnifierCallout),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Watermark => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ToolWatermark,
+            tooltip: "水印 (Shift+-)",
+            command: ToolbarCommand::SelectTool(AnnotationToolKind::Watermark),
+            active: is_tool(AnnotationToolKind::Watermark),
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Undo => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::Undo,
+            tooltip: "撤销 (Ctrl+Z)",
+            command: ToolbarCommand::Undo,
+            active: false,
+            enabled: can_undo,
+            accent: false,
+        },
+        ToolbarModuleId::Redo => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::Redo,
+            tooltip: "重做 (Ctrl+Y)",
+            command: ToolbarCommand::Redo,
+            active: false,
+            enabled: can_redo,
+            accent: false,
+        },
+        ToolbarModuleId::ClearAnnotations => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::ClearAnnotations,
+            tooltip: "清空全部标注 (Ctrl+Shift+Z)",
+            command: ToolbarCommand::ClearAllAnnotations,
+            active: false,
+            enabled: can_undo,
+            accent: false,
+        },
+        ToolbarModuleId::Ocr => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::Ocr,
+            tooltip: "文字识别 OCR (Shift+C)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::CopyOcrText),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Translate => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::Translate,
+            tooltip: "截图翻译 (Ctrl+Q)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::Translate),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::TableOcr => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::TableOcr,
+            tooltip: "表格识别 (Shift+Q)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::OcrTable),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::FormulaOcr => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::FormulaOcr,
+            tooltip: "公式识别 (Shift+F)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::LatexRecognition),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::DocumentOcr => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::DocumentOcr,
+            tooltip: "文档识别 (Shift+E)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::OcrDocument),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::QrCode => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::QrCode,
+            tooltip: "二维码识别 (Q)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::CopyQrCodeText),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::LongShot => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::LongShot,
+            tooltip: "滚动长截图 (L)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::LongShot),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::ScreenRecord => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::Record,
+            tooltip: "录屏 / GIF (G)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::GifShot),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Stitch => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::Stitch,
+            tooltip: "多图拼图 (Alt+D)",
+            command: ToolbarCommand::OpenStitch,
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::LiveWindowPin => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::LiveWindowPin,
+            tooltip: "窗口实时贴图 (Alt+W)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::WinRoi),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Print => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::Print,
+            tooltip: "打印 (Ctrl+P)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::Print),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Pin => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::Pin,
+            tooltip: "贴图到屏幕 (Ctrl+T)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::Pin),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Save => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::Save,
+            tooltip: "保存图片 (Ctrl+S)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::Save),
+            active: false,
+            enabled: true,
+            accent: false,
+        },
+        ToolbarModuleId::Copy => ModuleButtonSpec {
+            id,
+            icon: ToolbarIconKind::CopyCheck,
+            tooltip: "复制到剪贴板 (Enter)",
+            command: ToolbarCommand::ExecuteAction(ShotAction::Copy),
+            active: false,
+            enabled: true,
+            accent: true,
+        },
+    }
+}
+
 impl ToolbarLayout {
-    /// Backward-compatible wrapper computing layout with default InfoBar parameters.
+    /// Backward-compatible wrapper computing layout with default InfoBar & modular toolbar parameters.
     #[allow(clippy::too_many_arguments)]
     pub fn compute(
         selection: PhysicalRect,
@@ -1231,6 +1588,7 @@ impl ToolbarLayout {
                 can_redo,
                 dpi_scale,
                 icon_size: SizeTier::Medium,
+                toolbar_modules: ToolbarModulesConfig::default(),
                 capture_mode: CaptureShapeMode::Rectangle,
                 bool_op: RegionBoolOp::Add,
                 display_unit: DisplayUnit::Px,
@@ -1242,8 +1600,9 @@ impl ToolbarLayout {
         )
     }
 
-    /// Compute crisp, monitor-clamped compact InfoBar, 4-zone Liquid Glass primary toolbar,
-    /// optional secondary AI drawer, and anchored style sub-toolbar with caret pointer.
+    /// Compute crisp, monitor-clamped compact InfoBar, Modular Resizable Liquid Glass Primary Toolbar
+    /// (`16..=36 DIP` crisp vector icons), Anchored Style Sub-Toolbar (with caret), and Sleek
+    /// `···` Liquid Glass Overflow Popover Grid (with live `[−] 22px [+]` & `⚙ 定制模块`)!
     pub fn compute_full(
         selection: PhysicalRect,
         desktop: &VirtualDesktop,
@@ -1254,11 +1613,9 @@ impl ToolbarLayout {
         if selection.is_empty() {
             return layout;
         }
-        let icon_mult = match params.icon_size {
-            SizeTier::Small => 0.90,
-            SizeTier::Medium => 1.0,
-            SizeTier::Large => 1.14,
-        };
+        let icon_px = params.toolbar_modules.clamped_icon_size();
+        layout.icon_size_px = icon_px;
+        let chrome_scale = (icon_px / 22.0).clamp(0.84, 1.38);
         let s = params.dpi_scale.clamp(1.0, 3.0);
         let px = |v: f32| (v * s).round() as i32;
         let u = |v: f32| (v * s).round().max(1.0) as u32;
@@ -1456,78 +1813,110 @@ impl ToolbarLayout {
         layout.visible = true;
 
         // ====================================================================
-        // 2. WinDeck Liquid Glass 4-Zone Primary Toolbar (~585 DIP!)
+        // 2. Modular Resizable WinDeck Liquid Glass Primary Toolbar
+        //    - cell_w = (icon_px + 16.0).round()  (22px -> 38x38 DIP, 32px -> 48x48 DIP!)
+        //    - bar_h  = cell_w + 10.0
+        //    - Built dynamically from `toolbar_modules.normalized_modules()` (Visible only)
+        //      + sleek `···` (更多工具) pill button at the end!
         // ====================================================================
-        let btn_w = u(26.0 * icon_mult);
-        let btn_h = u(28.0 * icon_mult);
-        let cta_w = u(38.0 * icon_mult);
-        let btn_gap = px(1.5);
-        let div_slot = px(9.0);
-        let pad = px(5.0);
+        let cell_dip = (icon_px + 16.0).round();
+        let btn_w = u(cell_dip);
+        let btn_h = u(cell_dip);
+        let cta_w = u((cell_dip * 1.42).round().max(cell_dip + 14.0));
+        let btn_gap = px((icon_px * 0.14).clamp(2.0, 4.5).round());
+        let div_slot = px((icon_px * 0.45).clamp(10.0, 15.0).round());
+        let pad_y = px(5.0);
+        let pad_x = px(6.0);
 
-        let geo_icon = if style.geometry_is_ellipse {
-            ToolbarIconKind::ToolGeometryEllipse
-        } else {
-            ToolbarIconKind::ToolGeometryRect
-        };
-        let tool_specs: &[(ToolbarIconKind, &str, AnnotationToolKind)] = &[
-            (geo_icon, "图形 · 矩形/椭圆 (Shift+1)", AnnotationToolKind::Geometry),
-            (ToolbarIconKind::ToolPolyline, "折线 / 曲线 (Shift+2)", AnnotationToolKind::Polyline),
-            (ToolbarIconKind::ToolArrow, "箭头 (Shift+3)", AnnotationToolKind::Arrow),
-            (ToolbarIconKind::ToolSerial, "序号 (Shift+4)", AnnotationToolKind::SerialNumber),
-            (ToolbarIconKind::ToolPencil, "画笔 (Shift+5)", AnnotationToolKind::Pencil),
-            (ToolbarIconKind::ToolHighlighter, "荧光笔 (Shift+6)", AnnotationToolKind::Highlighter),
-            (ToolbarIconKind::ToolMosaic, "马赛克 / 模糊 / 智能擦除 (Shift+7)", AnnotationToolKind::Mosaic),
-            (ToolbarIconKind::ToolAutoMosaic, "自动隐私打码 [Pro] (Shift+[)", AnnotationToolKind::AutoMosaic),
-            (ToolbarIconKind::ToolText, "文字 (Shift+8)", AnnotationToolKind::Text),
-            (ToolbarIconKind::ToolEraser, "橡皮擦 (Shift+9)", AnnotationToolKind::Eraser),
-            (ToolbarIconKind::ToolSpotlight, "聚光灯 (Shift+0)", AnnotationToolKind::Spotlight),
-            (ToolbarIconKind::ToolMagnifier, "放大镜标注 (Shift+=)", AnnotationToolKind::MagnifierCallout),
-            (ToolbarIconKind::ToolWatermark, "水印 (Shift+-)", AnnotationToolKind::Watermark),
-        ];
+        let normalized = params.toolbar_modules.normalized_modules();
+        let visible_specs: Vec<ModuleButtonSpec> = normalized
+            .iter()
+            .filter(|e| e.visibility == ToolbarModuleVisibility::Visible)
+            .map(|e| resolve_module_spec(e.id, style, params.can_undo, params.can_redo))
+            .collect();
+        let more_specs: Vec<ModuleButtonSpec> = normalized
+            .iter()
+            .filter(|e| e.visibility == ToolbarModuleVisibility::InMoreMenu)
+            .map(|e| resolve_module_spec(e.id, style, params.can_undo, params.can_redo))
+            .collect();
 
-        let zone_b: &[(ToolbarIconKind, &str, ToolbarCommand)] = &[
-            (ToolbarIconKind::Undo, "撤销 (Ctrl+Z)", ToolbarCommand::Undo),
-            (ToolbarIconKind::Redo, "重做 (Ctrl+Y)", ToolbarCommand::Redo),
-        ];
+        // Compute primary bar width cleanly across visible module zones + trailing `···` pill
+        let mut content_w: u32 = 0;
+        let mut prev_zone: Option<u8> = None;
+        for (idx, sp) in visible_specs.iter().enumerate() {
+            let zone = sp.id.zone_index();
+            if idx > 0 {
+                if prev_zone.is_some_and(|pz| pz != zone) {
+                    content_w += div_slot as u32;
+                } else {
+                    content_w += btn_gap as u32;
+                }
+            }
+            let bw = if sp.accent { cta_w } else { btn_w };
+            content_w += bw;
+            prev_zone = Some(zone);
+        }
+        // Always include trailing `···` (更多工具 / 图标大小 / 定制模块) pill button cleanly at end!
+        if !visible_specs.is_empty() {
+            content_w += btn_gap as u32;
+        }
+        content_w += btn_w;
 
-        let zone_c: &[(ToolbarIconKind, &str, ToolbarCommand)] = &[
-            (ToolbarIconKind::Ocr, "文字识别 OCR (Shift+C)", ToolbarCommand::ExecuteAction(ShotAction::CopyOcrText)),
-            (ToolbarIconKind::LongShot, "滚动长截图 (L)", ToolbarCommand::ExecuteAction(ShotAction::LongShot)),
-            (ToolbarIconKind::Record, "录屏 / GIF (G)", ToolbarCommand::ExecuteAction(ShotAction::GifShot)),
-            (ToolbarIconKind::MoreDrawer, "展开/收起更多 AI 工具", ToolbarCommand::ToggleSecondaryDrawer),
-        ];
+        let primary_w = (pad_x * 2) as u32 + content_w;
+        let primary_h = u(cell_dip + 10.0);
 
-        let zone_d: &[(ToolbarIconKind, &str, ToolbarCommand, u32, bool, bool)] = &[
-            (ToolbarIconKind::Save, "保存 (Ctrl+S)", ToolbarCommand::ExecuteAction(ShotAction::Save), btn_w, false, false),
-            (ToolbarIconKind::Pin, "贴图到桌面 (Ctrl+T)", ToolbarCommand::ExecuteAction(ShotAction::Pin), btn_w, false, false),
-            (ToolbarIconKind::Close, "取消 (Esc)", ToolbarCommand::ExecuteAction(ShotAction::Close), btn_w, false, true),
-            (ToolbarIconKind::CopyCheck, "复制到剪贴板 (Enter)", ToolbarCommand::ExecuteAction(ShotAction::Copy), cta_w, true, false),
-        ];
-
-        let zone_w = |count: usize, w: u32| -> u32 {
-            (count as u32) * w + (count.saturating_sub(1) as u32) * (btn_gap as u32)
-        };
-        let zd_w: u32 = zone_d.iter().map(|z| z.3).sum::<u32>()
-            + (zone_d.len().saturating_sub(1) as u32) * (btn_gap as u32);
-        let primary_w = (pad * 2) as u32
-            + zone_w(tool_specs.len(), btn_w)
-            + zone_w(zone_b.len(), btn_w)
-            + zone_w(zone_c.len(), btn_w)
-            + zd_w
-            + (div_slot as u32) * 3;
-        let primary_h = btn_h + (pad * 2) as u32;
-
-        let row_gap = px(7.0);
-        let sec_h_px = u(34.0 * icon_mult);
-        let sec_h = if params.show_secondary {
-            sec_h_px + row_gap as u32
+        let row_gap = px(8.0);
+        let pop_h_px = u((44.0 * chrome_scale).round().clamp(36.0, 58.0));
+        let pop_h = if style.active_tool.is_some() {
+            pop_h_px + row_gap as u32
         } else {
             0
         };
-        let pop_h_px = u(38.0);
-        let pop_h = if style.active_tool.is_some() {
-            pop_h_px + row_gap as u32
+
+        // Pre-compute `···` Overflow Popover dimensions for smart above/below placement!
+        let tile_icon_dip = icon_px.clamp(18.0, 32.0);
+        let tile_label_dip = (10.5 + (icon_px - 16.0) * 0.14).clamp(10.5, 13.5);
+        let tile_w_dip = (tile_icon_dip + 42.0).max(66.0).round();
+        let tile_h_dip = (tile_icon_dip + tile_label_dip + 22.0).round();
+        let tile_w = u(tile_w_dip);
+        let tile_h = u(tile_h_dip);
+        let tile_gap_x = px(6.0);
+        let tile_gap_y = px(6.0);
+        let more_pad_x = px(12.0);
+        let more_pad_y = px(12.0);
+        let more_cols: usize = match more_specs.len() {
+            0 => 0,
+            1..=4 => more_specs.len(),
+            5..=8 => 4,
+            9..=15 => 5,
+            _ => 6,
+        };
+        let more_rows: usize = if more_cols == 0 {
+            0
+        } else {
+            more_specs.len().div_ceil(more_cols)
+        };
+        let footer_h = u((32.0 * chrome_scale).clamp(30.0, 42.0).round());
+        let footer_div_gap = px(16.0); // 8 DIP above + 8 DIP below hairline divider
+        let grid_w = if more_cols > 0 {
+            (more_cols as u32) * tile_w + ((more_cols - 1) as u32) * (tile_gap_x as u32)
+        } else {
+            0
+        };
+        let grid_h = if more_rows > 0 {
+            (more_rows as u32) * tile_h + ((more_rows - 1) as u32) * (tile_gap_y as u32)
+        } else {
+            0
+        };
+        let footer_min_w = u((312.0 * chrome_scale).clamp(296.0, 420.0).round());
+        let more_pop_w = ((more_pad_x * 2) as u32 + grid_w).max(footer_min_w);
+        let more_pop_h = (more_pad_y * 2) as u32
+            + grid_h
+            + if more_rows > 0 { footer_div_gap as u32 } else { 0 }
+            + footer_h;
+
+        let sec_h = if params.show_secondary {
+            more_pop_h + row_gap as u32
         } else {
             0
         };
@@ -1562,101 +1951,74 @@ impl ToolbarLayout {
         bar_x = bar_x.clamp(bar_min_x, bar_max_x);
         layout.primary_bar = PhysicalRect::new(bar_x, bar_y, primary_w, primary_h);
 
-        let mut cx = bar_x + pad;
-        let cy = bar_y + pad;
+        let mut cx = bar_x + pad_x;
+        let cy = bar_y + ((primary_h as i32 - btn_h as i32) / 2).max(pad_y);
         let mut active_tool_center_x: Option<i32> = None;
 
-        // Zone A: 13 Annotation Tools
-        for &(icon, tooltip, kind) in tool_specs {
-            let is_act = style.active_tool == Some(kind);
-            let b = PhysicalRect::new(cx, cy, btn_w, btn_h);
-            if is_act {
+        // Emit dynamic modular primary toolbar buttons + clean zone dividers
+        let mut prev_zone_emit: Option<u8> = None;
+        for (idx, sp) in visible_specs.iter().enumerate() {
+            let zone = sp.id.zone_index();
+            if idx > 0 {
+                if prev_zone_emit.is_some_and(|pz| pz != zone) {
+                    layout.primary_dividers.push(cx + div_slot / 2);
+                    cx += div_slot;
+                } else {
+                    cx += btn_gap;
+                }
+            }
+            let bw = if sp.accent { cta_w } else { btn_w };
+            let b = PhysicalRect::new(cx, cy, bw, btn_h);
+            if sp.active {
                 active_tool_center_x = Some(b.center().x);
             }
-            layout.buttons.push(ToolbarButton::new_icon(
-                b,
-                icon,
-                "",
-                tooltip,
-                ToolbarCommand::SelectTool(kind),
-                is_act,
-                true,
-            ));
-            cx += btn_w as i32 + btn_gap;
-        }
-        layout.primary_dividers.push(cx - btn_gap + div_slot / 2);
-        cx += div_slot - btn_gap;
-
-        // Zone B: Undo / Redo
-        for &(icon, tooltip, cmd) in zone_b {
-            let enabled = match cmd {
-                ToolbarCommand::Undo => params.can_undo,
-                ToolbarCommand::Redo => params.can_redo,
-                _ => true,
-            };
-            layout.buttons.push(ToolbarButton::new_icon(
-                PhysicalRect::new(cx, cy, btn_w, btn_h),
-                icon,
-                "",
-                tooltip,
-                cmd,
-                false,
-                enabled,
-            ));
-            cx += btn_w as i32 + btn_gap;
-        }
-        layout.primary_dividers.push(cx - btn_gap + div_slot / 2);
-        cx += div_slot - btn_gap;
-
-        // Zone C: Smart Utilities + Secondary Drawer toggle
-        for &(icon, tooltip, cmd) in zone_c {
-            let active = cmd == ToolbarCommand::ToggleSecondaryDrawer && params.show_secondary;
-            layout.buttons.push(ToolbarButton::new_icon(
-                PhysicalRect::new(cx, cy, btn_w, btn_h),
-                icon,
-                "",
-                tooltip,
-                cmd,
-                active,
-                true,
-            ));
-            cx += btn_w as i32 + btn_gap;
-        }
-        layout.primary_dividers.push(cx - btn_gap + div_slot / 2);
-        cx += div_slot - btn_gap;
-
-        // Zone D: Save · Pin · Close · Primary Copy CTA
-        for &(icon, tooltip, cmd, bw, accent, danger) in zone_d {
             let mut btn = ToolbarButton::new_icon(
-                PhysicalRect::new(cx, cy, bw, btn_h),
-                icon,
+                b,
+                sp.icon,
                 "",
-                tooltip,
-                cmd,
-                false,
-                true,
+                sp.tooltip,
+                sp.command,
+                sp.active,
+                sp.enabled,
             );
-            btn.accent = accent;
-            btn.is_danger_hover = danger;
+            btn.accent = sp.accent;
+            btn.module_id = Some(sp.id);
             layout.buttons.push(btn);
-            cx += bw as i32 + btn_gap;
+            cx += bw as i32;
+            prev_zone_emit = Some(zone);
         }
+
+        // Trailing `···` (更多工具) pill button cleanly at the end of the primary bar
+        if !visible_specs.is_empty() {
+            cx += btn_gap;
+        }
+        let more_btn_rect = PhysicalRect::new(cx, cy, btn_w, btn_h);
+        let more_btn_center_x = more_btn_rect.center().x;
+        layout.buttons.push(ToolbarButton::new_icon(
+            more_btn_rect,
+            ToolbarIconKind::MoreDrawer,
+            "",
+            "更多工具 · 图标大小 · 定制模块",
+            ToolbarCommand::ToggleSecondaryDrawer,
+            params.show_secondary,
+            true,
+        ));
 
         // ====================================================================
-        // 3. Anchored Floating Style Sub-Toolbar (with ▲ / ▼ Pointer Caret!)
-        //    Placed immediately adjacent to primary_bar so caret touches cleanly!
+        // 3. Anchored Floating Style Sub-Toolbar (proportionally scaled to icon_px!)
         // ====================================================================
         let mut cursor_y_down = bar_y + primary_h as i32 + row_gap;
         let mut cursor_y_up = bar_y - row_gap;
+        let pad = pad_x;
 
         if let Some(active_tool) = style.active_tool {
-            let dot_w = u(20.0);
-            let dot_gap = px(1.0);
-            let readout_w = u(42.0);
-            let sw_w = u(20.0);
-            let sw_gap = px(2.0);
-            let ctrl_h = u(24.0);
-            let ctrl_gap = px(3.0);
+            let dot_w = u((22.0 * chrome_scale).round());
+            let dot_gap = px((1.5 * chrome_scale).round());
+            let readout_w = u((46.0 * chrome_scale).round());
+            let sw_w = u((22.0 * chrome_scale).round());
+            let sw_gap = px((2.5 * chrome_scale).round());
+            let ctrl_h = u((28.0 * chrome_scale).round());
+            let ctrl_gap = px((3.5 * chrome_scale).round());
             let palette = style.current_palette();
 
             // Tool-specific one-click segmented mode buttons (ZERO blind cycling!)
@@ -2250,49 +2612,126 @@ impl ToolbarLayout {
         }
 
         // ====================================================================
-        // 4. Secondary AI & Pro Utilities Drawer (Translate/Table/Formula/Doc/QR/Stitch/WinPin/QuickSave/Print)
+        // 4. WinDeck Liquid Glass `···` Overflow Popover Grid + Bottom Quick-Control Strip
+        //    - All `InMoreMenu` modules as crisp large icon + Chinese label tiles!
+        //    - Footer strip: `图标大小  [ − ]  22px  [ + ]`  |  `⚙ 定制模块`
         // ====================================================================
         if params.show_secondary {
-            let sec_specs: &[(&str, &str, ToolbarCommand)] = &[
-                ("翻译", "AI 翻译 (Ctrl+Q)", ToolbarCommand::ExecuteAction(ShotAction::Translate)),
-                ("表格", "表格识别 (Shift+Q)", ToolbarCommand::ExecuteAction(ShotAction::OcrTable)),
-                ("公式", "公式识别 (Shift+F)", ToolbarCommand::ExecuteAction(ShotAction::LatexRecognition)),
-                ("文档", "文档识别 (Shift+E)", ToolbarCommand::ExecuteAction(ShotAction::OcrDocument)),
-                ("扫码", "二维码识别 (Q)", ToolbarCommand::ExecuteAction(ShotAction::CopyQrCodeText)),
-                ("拼图", "多图拼接 (Alt+D)", ToolbarCommand::OpenStitch),
-                ("窗贴", "窗口实时贴图 (Alt+W)", ToolbarCommand::ExecuteAction(ShotAction::WinRoi)),
-                ("快存", "快速保存 (Ctrl+Shift+S)", ToolbarCommand::ExecuteAction(ShotAction::QuickSave)),
-                ("打印", "打印 (Ctrl+P)", ToolbarCommand::ExecuteAction(ShotAction::Print)),
-            ];
-            let sec_btn_w = u(38.0 * icon_mult);
-            let sec_btn_h = u(24.0 * icon_mult);
-            let sec_gap = px(2.0);
-            let sec_w = (pad * 2) as u32
-                + (sec_specs.len() as u32) * sec_btn_w
-                + ((sec_specs.len().saturating_sub(1)) as u32) * (sec_gap as u32);
             let sec_min_x = monitor_bounds.left() + px(6.0);
-            let sec_max_x = (monitor_bounds.right() - sec_w as i32 - px(6.0)).max(sec_min_x);
-            let sec_x = (bar_x + primary_w as i32 - sec_w as i32).clamp(sec_min_x, sec_max_x);
-            let sec_y = if flipped_above {
-                (cursor_y_up - sec_h_px as i32).max(monitor_bounds.top() + px(6.0))
+            let sec_max_x = (monitor_bounds.right() - more_pop_w as i32 - px(6.0)).max(sec_min_x);
+            let sec_x = (bar_x + primary_w as i32 - more_pop_w as i32).clamp(sec_min_x, sec_max_x);
+            let (sec_y, more_above) = if flipped_above {
+                let y = (cursor_y_up - more_pop_h as i32).max(monitor_bounds.top() + px(6.0));
+                (y, true)
+            } else if cursor_y_down + more_pop_h as i32 <= monitor_bounds.bottom() - px(6.0) {
+                (cursor_y_down, false)
             } else {
-                cursor_y_down
+                let y = (bar_y - more_pop_h as i32 - row_gap).max(monitor_bounds.top() + px(6.0));
+                (y, true)
             };
-            let sec_bar = PhysicalRect::new(sec_x, sec_y, sec_w, sec_h_px);
+            let sec_bar = PhysicalRect::new(sec_x, sec_y, more_pop_w, more_pop_h);
             layout.secondary_bar = Some(sec_bar);
+            layout.more_popover = Some(sec_bar);
+            layout.more_popover_above_primary = more_above;
+            layout.more_popover_caret_x = Some(more_btn_center_x.clamp(
+                sec_bar.left() + px(16.0),
+                sec_bar.right() - px(16.0),
+            ));
 
-            let mut sx = sec_x + pad;
-            let sy = sec_y + ((sec_h_px as i32 - sec_btn_h as i32) / 2);
-            for &(label, tooltip, cmd) in sec_specs {
-                layout.buttons.push(ToolbarButton::new_text(
-                    PhysicalRect::new(sx, sy, sec_btn_w, sec_btn_h),
-                    label,
-                    tooltip,
-                    cmd,
-                    false,
-                ));
-                sx += sec_btn_w as i32 + sec_gap;
+            // 4a. Grid tiles for every `InMoreMenu` module
+            if more_cols > 0 {
+                // Center grid horizontally if footer forced popover slightly wider than grid
+                let inner_w = more_pop_w.saturating_sub((more_pad_x * 2) as u32);
+                let grid_start_x =
+                    sec_x + more_pad_x + ((inner_w.saturating_sub(grid_w)) as i32 / 2);
+                let grid_start_y = sec_y + more_pad_y;
+
+                for (i, sp) in more_specs.iter().enumerate() {
+                    let row = i / more_cols;
+                    let col = i % more_cols;
+                    let tx = grid_start_x + (col as i32) * (tile_w as i32 + tile_gap_x);
+                    let ty = grid_start_y + (row as i32) * (tile_h as i32 + tile_gap_y);
+                    let mut btn = ToolbarButton::new_icon(
+                        PhysicalRect::new(tx, ty, tile_w, tile_h),
+                        sp.icon,
+                        sp.id.short_label_zh(),
+                        sp.tooltip,
+                        sp.command,
+                        sp.active,
+                        sp.enabled,
+                    );
+                    btn.is_tile_button = true;
+                    btn.closes_more_popover = true;
+                    btn.accent = sp.accent;
+                    btn.module_id = Some(sp.id);
+                    layout.buttons.push(btn);
+                }
             }
+
+            // 4b. Footer hairline divider + quick-control strip (`图标大小 [−] 22px [+]  ⚙ 定制模块`)
+            let footer_y = if more_rows > 0 {
+                let div_y = sec_y + more_pad_y + grid_h as i32 + footer_div_gap / 2;
+                layout.more_popover_footer_divider_y = Some(div_y);
+                sec_y + more_pad_y + grid_h as i32 + footer_div_gap
+            } else {
+                sec_y + more_pad_y
+            };
+
+            let ctrl_pill_h = u((26.0 * chrome_scale).clamp(24.0, 34.0).round());
+            let ctrl_y = footer_y + ((footer_h as i32 - ctrl_pill_h as i32) / 2);
+            let mut fx = sec_x + more_pad_x;
+
+            let lbl_w = u((54.0 * chrome_scale).clamp(50.0, 74.0).round());
+            layout.more_popover_size_label_rect =
+                Some(PhysicalRect::new(fx, ctrl_y, lbl_w, ctrl_pill_h));
+            fx += lbl_w as i32 + px(6.0);
+
+            let step_w = u((28.0 * chrome_scale).clamp(26.0, 36.0).round());
+            let cur_icon_u8 = icon_px.round() as u8;
+            let mut minus_btn = ToolbarButton::new_text(
+                PhysicalRect::new(fx, ctrl_y, step_w, ctrl_pill_h),
+                "−",
+                "缩小工具栏图标 (-2px)",
+                ToolbarCommand::AdjustToolbarIconSize(-2),
+                false,
+            );
+            minus_btn.enabled = cur_icon_u8 > ToolbarModulesConfig::MIN_ICON_SIZE_PX;
+            minus_btn.is_mono_pill = true;
+            layout.buttons.push(minus_btn);
+            fx += step_w as i32 + px(4.0);
+
+            let val_w = u((46.0 * chrome_scale).clamp(42.0, 62.0).round());
+            layout.more_popover_size_value_rect =
+                Some(PhysicalRect::new(fx, ctrl_y, val_w, ctrl_pill_h));
+            fx += val_w as i32 + px(4.0);
+
+            let mut plus_btn = ToolbarButton::new_text(
+                PhysicalRect::new(fx, ctrl_y, step_w, ctrl_pill_h),
+                "+",
+                "放大工具栏图标 (+2px)",
+                ToolbarCommand::AdjustToolbarIconSize(2),
+                false,
+            );
+            plus_btn.enabled = cur_icon_u8 < ToolbarModulesConfig::MAX_ICON_SIZE_PX;
+            plus_btn.is_mono_pill = true;
+            layout.buttons.push(plus_btn);
+
+            // Right-aligned `⚙ 定制模块` button
+            let cfg_w = u((96.0 * chrome_scale).clamp(90.0, 128.0).round());
+            let cfg_x = (sec_bar.right() - more_pad_x - cfg_w as i32)
+                .max(fx + step_w as i32 + px(8.0));
+            let mut cfg_btn = ToolbarButton::new_icon(
+                PhysicalRect::new(cfg_x, ctrl_y, cfg_w, ctrl_pill_h),
+                ToolbarIconKind::SettingsGear,
+                "定制模块",
+                "打开液态玻璃设置自定义工具栏模块与排序",
+                ToolbarCommand::OpenToolbarSettings,
+                false,
+                true,
+            );
+            cfg_btn.is_icon_label_pill = true;
+            cfg_btn.closes_more_popover = true;
+            layout.buttons.push(cfg_btn);
         }
 
         // ====================================================================
@@ -2359,17 +2798,21 @@ impl ToolbarLayout {
     }
 
     pub fn hit_test(&self, pt: PhysicalPoint) -> Option<ToolbarCommand> {
+        self.hit_test_button(pt).map(|b| b.command)
+    }
+
+    pub fn hit_test_button(&self, pt: PhysicalPoint) -> Option<&ToolbarButton> {
         if self.info_bar_visible {
             for btn in &self.info_buttons {
                 if btn.enabled && btn.bounds.contains(pt) {
-                    return Some(btn.command);
+                    return Some(btn);
                 }
             }
         }
         if self.visible {
             for btn in &self.buttons {
                 if btn.enabled && btn.bounds.contains(pt) {
-                    return Some(btn.command);
+                    return Some(btn);
                 }
             }
         }
@@ -2507,8 +2950,14 @@ pub(crate) fn draw_liquid_glass_panel(
         };
         d2d.FillRoundedRectangle(&rr, cache.brush(surface, opacity_mult));
 
-        // 3. Subtle upper-half vertical glass sheen
-        let sheen_h = ((rect.bottom - rect.top) * 0.46).max(6.0);
+        // 3. Subtle upper-rim glass specular sheen (stays neatly inside the top bevel on tall cards!)
+        let panel_h = (rect.bottom - rect.top).max(1.0);
+        let is_tall_card = panel_h > 90.0 * s;
+        let sheen_h = if is_tall_card {
+            (11.0 * s).min(panel_h * 0.25)
+        } else {
+            (panel_h * 0.46).max(6.0)
+        };
         let sheen_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: rect.left + 1.0,
@@ -2519,7 +2968,10 @@ pub(crate) fn draw_liquid_glass_panel(
             radiusX: (radius - 1.0).max(2.0),
             radiusY: (radius - 1.0).max(2.0),
         };
-        d2d.FillRoundedRectangle(&sheen_rr, cache.brush(sheen, opacity_mult));
+        d2d.FillRoundedRectangle(
+            &sheen_rr,
+            cache.brush(sheen, opacity_mult * if is_tall_card { 0.55 } else { 1.0 }),
+        );
 
         // 4. Crisp 1px glass rim
         let rim_rr = D2D1_ROUNDED_RECT {
@@ -2549,7 +3001,186 @@ pub(crate) fn draw_liquid_glass_panel(
     }
 }
 
-/// Render a crisp `16×16 DIP` pure Direct2D monochrome vector icon centered inside `btn_rect`.
+/// Retrieve or build once a canonical `0..16` unit-space `ID2D1PathGeometry` for complex vector
+/// toolbar icons, eliminating per-frame `CreatePathGeometry` COM allocations at ANY icon size!
+fn get_or_build_unit_icon_path(
+    factory: &ID2D1Factory1,
+    cache: &mut MonitorRenderCache,
+    icon: ToolbarIconKind,
+) -> Option<ID2D1PathGeometry> {
+    let key = icon as u8;
+    if let Some(p) = cache.toolbar_icon_paths.get(&key) {
+        return Some(p.clone());
+    }
+    let path = unsafe { factory.CreatePathGeometry().ok()? };
+    let sink = unsafe { path.Open().ok()? };
+    let p = |x: f32, y: f32| d2d_pt!(x, y);
+    let built = unsafe {
+        match icon {
+            ToolbarIconKind::ToolPencil => {
+                sink.BeginFigure(p(2.5, 13.5), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(p(4.5, 9.5));
+                sink.AddLine(p(11.2, 2.8));
+                sink.AddLine(p(13.2, 4.8));
+                sink.AddLine(p(6.5, 11.5));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                true
+            }
+            ToolbarIconKind::ToolHighlighter => {
+                sink.BeginFigure(p(4.0, 11.2), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(p(9.8, 3.0));
+                sink.AddLine(p(13.0, 5.4));
+                sink.AddLine(p(7.2, 11.8));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                true
+            }
+            ToolbarIconKind::ToolAutoMosaic => {
+                sink.BeginFigure(p(8.0, 2.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(p(13.2, 4.2));
+                sink.AddLine(p(12.6, 9.4));
+                sink.AddLine(p(8.0, 14.0));
+                sink.AddLine(p(3.4, 9.4));
+                sink.AddLine(p(2.8, 4.2));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                true
+            }
+            ToolbarIconKind::ToolEraser => {
+                sink.BeginFigure(p(4.0, 12.8), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(p(8.8, 12.8));
+                sink.AddLine(p(13.6, 8.0));
+                sink.AddLine(p(9.6, 4.0));
+                sink.AddLine(p(2.8, 10.8));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                true
+            }
+            ToolbarIconKind::Undo => {
+                sink.BeginFigure(p(3.6, 6.4), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(p(10.0, 6.4));
+                sink.AddArc(&windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
+                    point: p(10.0, 12.6),
+                    size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
+                        width: 3.1,
+                        height: 3.1,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection:
+                        windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_SMALL,
+                });
+                sink.AddLine(p(7.2, 12.6));
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                true
+            }
+            ToolbarIconKind::Redo => {
+                sink.BeginFigure(p(12.4, 6.4), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(p(6.0, 6.4));
+                sink.AddArc(&windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
+                    point: p(6.0, 12.6),
+                    size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
+                        width: 3.1,
+                        height: 3.1,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection:
+                        windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_SMALL,
+                });
+                sink.AddLine(p(8.8, 12.6));
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                true
+            }
+            ToolbarIconKind::Refresh => {
+                sink.BeginFigure(p(12.8, 7.2), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddArc(&windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
+                    point: p(11.6, 11.8),
+                    size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
+                        width: 4.8,
+                        height: 4.8,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection:
+                        windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_LARGE,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                true
+            }
+            ToolbarIconKind::CornerRadius => {
+                sink.BeginFigure(p(3.5, 13.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(p(3.5, 7.5));
+                sink.AddArc(&windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
+                    point: p(7.5, 3.5),
+                    size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
+                        width: 4.0,
+                        height: 4.0,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection:
+                        windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_SMALL,
+                });
+                sink.AddLine(p(13.0, 3.5));
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                true
+            }
+            ToolbarIconKind::DocumentOcr => {
+                sink.BeginFigure(p(3.4, 2.2), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(p(9.6, 2.2));
+                sink.AddLine(p(12.8, 5.4));
+                sink.AddLine(p(12.8, 13.8));
+                sink.AddLine(p(3.4, 13.8));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                true
+            }
+            ToolbarIconKind::FormulaOcr => {
+                // Crisp Sigma (Σ) mathematical formula glyph
+                sink.BeginFigure(p(12.4, 4.2), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(p(12.4, 2.8));
+                sink.AddLine(p(3.6, 2.8));
+                sink.AddLine(p(8.6, 8.0));
+                sink.AddLine(p(3.6, 13.2));
+                sink.AddLine(p(12.4, 13.2));
+                sink.AddLine(p(12.4, 11.8));
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                true
+            }
+            _ => false,
+        }
+    };
+    let _ = unsafe { sink.Close() };
+    if built {
+        let base_path: ID2D1PathGeometry = path.into();
+        cache.toolbar_icon_paths.insert(key, base_path.clone());
+        Some(base_path)
+    } else {
+        None
+    }
+}
+
+/// Draw a cached canonical `0..16` icon path scaled to `(ox, oy, u)` with crisp stroke width `sw_phys`.
+#[inline]
+unsafe fn draw_cached_unit_icon_path(
+    d2d: &ID2D1DeviceContext,
+    path: &ID2D1PathGeometry,
+    ox: f32,
+    oy: f32,
+    u: f32,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    sw_phys: f32,
+    ss: Option<&ID2D1StrokeStyle>,
+) {
+    let xf = mat_mul(mat_scale_around(u, u, 0.0, 0.0), mat_translate(ox, oy));
+    let xf_d2d = crate::gpu_annot::to_d2d_mat!(xf);
+    let id_d2d = crate::gpu_annot::to_d2d_mat!(crate::gpu_annot::mat_identity());
+    unsafe {
+        d2d.SetTransform(&xf_d2d);
+        d2d.DrawGeometry(path, brush, (sw_phys / u.max(0.25)).max(0.8), ss);
+        d2d.SetTransform(&id_d2d);
+    }
+}
+
+/// Render a razor-sharp pure Direct2D monochrome vector icon scaled cleanly to `icon_px_dip`
+/// (`16..=36 DIP` on primary toolbar & popover tiles!) centered inside `btn_rect`.
 #[allow(clippy::too_many_arguments)]
 fn draw_toolbar_icon_d2d(
     d2d: &ID2D1DeviceContext,
@@ -2561,15 +3192,21 @@ fn draw_toolbar_icon_d2d(
     color: RgbaColor,
     alpha_mult: f32,
     dpi_scale: f32,
+    icon_px_dip: f32,
 ) {
-    let s = dpi_scale.clamp(1.0, 2.5);
-    let side = ((btn_rect.right - btn_rect.left).min(btn_rect.bottom - btn_rect.top) * 0.58)
-        .clamp(12.0 * s, 18.0 * s);
+    let s = dpi_scale.clamp(1.0, 3.0);
+    let min_cell = (btn_rect.right - btn_rect.left)
+        .min(btn_rect.bottom - btn_rect.top)
+        .max(12.0);
+    let desired_px = icon_px_dip.clamp(12.0, 36.0) * s;
+    let side = desired_px.min(min_cell * 0.80).max(12.0 * s);
     let ox = (btn_rect.left + btn_rect.right - side) * 0.5;
     let oy = (btn_rect.top + btn_rect.bottom - side) * 0.5;
     let u = side / 16.0;
     let pt = |x: f32, y: f32| d2d_pt!(ox + x * u, oy + y * u);
-    let sw = (1.5 * u).max(1.2);
+    // Crisp proportional stroke width: `(icon_px / 13.0).clamp(1.35, 2.5)` DIP!
+    let eff_dip = side / s;
+    let sw = (eff_dip / 13.0).clamp(1.35, 2.5) * s;
 
     let round_ss = cache.get_stroke_style(
         factory,
@@ -2648,37 +3285,25 @@ fn draw_toolbar_icon_d2d(
                 }
             }
             ToolbarIconKind::ToolPencil => {
-                if let Ok(path) = factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        sink.BeginFigure(pt(2.5, 13.5), D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(pt(4.5, 9.5));
-                        sink.AddLine(pt(11.2, 2.8));
-                        sink.AddLine(pt(13.2, 4.8));
-                        sink.AddLine(pt(6.5, 11.5));
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        d2d.DrawGeometry(&path, b, sw * 0.92, ss);
-                    }
+                if let Some(path) = get_or_build_unit_icon_path(factory, cache, icon) {
+                    let b2 = cache.brush(color, alpha_mult);
+                    draw_cached_unit_icon_path(d2d, &path, ox, oy, u, b2, sw * 0.94, ss);
                 }
             }
             ToolbarIconKind::ToolHighlighter => {
-                // Broad chiseled tip + translucent bottom swipe
-                d2d.DrawLine(pt(2.5, 13.5), pt(13.5, 13.5), cache.brush(color, alpha_mult * 0.42), 2.5 * u, ss);
-                let b2 = cache.brush(color, alpha_mult);
-                if let Ok(path) = factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        sink.BeginFigure(pt(4.0, 11.2), D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(pt(9.8, 3.0));
-                        sink.AddLine(pt(13.0, 5.4));
-                        sink.AddLine(pt(7.2, 11.8));
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        d2d.DrawGeometry(&path, b2, sw * 0.92, ss);
-                    }
+                d2d.DrawLine(
+                    pt(2.5, 13.5),
+                    pt(13.5, 13.5),
+                    cache.brush(color, alpha_mult * 0.42),
+                    2.5 * u,
+                    ss,
+                );
+                if let Some(path) = get_or_build_unit_icon_path(factory, cache, icon) {
+                    let b2 = cache.brush(color, alpha_mult);
+                    draw_cached_unit_icon_path(d2d, &path, ox, oy, u, b2, sw * 0.94, ss);
                 }
             }
             ToolbarIconKind::ToolMosaic => {
-                // Crisp 3x3 alternating checkerboard
                 for row in 0..3 {
                     for col_i in 0..3 {
                         if (row + col_i) % 2 == 0 {
@@ -2694,20 +3319,11 @@ fn draw_toolbar_icon_d2d(
                 }
             }
             ToolbarIconKind::ToolAutoMosaic => {
-                // Shield outline with 2x2 mini pixel mosaic inside
-                if let Ok(path) = factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        sink.BeginFigure(pt(8.0, 2.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(pt(13.2, 4.2));
-                        sink.AddLine(pt(12.6, 9.4));
-                        sink.AddLine(pt(8.0, 14.0));
-                        sink.AddLine(pt(3.4, 9.4));
-                        sink.AddLine(pt(2.8, 4.2));
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        d2d.DrawGeometry(&path, b, sw * 0.92, ss);
-                    }
+                if let Some(path) = get_or_build_unit_icon_path(factory, cache, icon) {
+                    let b2 = cache.brush(color, alpha_mult);
+                    draw_cached_unit_icon_path(d2d, &path, ox, oy, u, b2, sw * 0.94, ss);
                 }
+                let b3 = cache.brush(color, alpha_mult);
                 for (rx, ry) in [(5.5, 5.8), (8.2, 8.2)] {
                     let r = D2D_RECT_F {
                         left: ox + rx * u,
@@ -2715,7 +3331,7 @@ fn draw_toolbar_icon_d2d(
                         right: ox + (rx + 2.4) * u,
                         bottom: oy + (ry + 2.4) * u,
                     };
-                    d2d.FillRectangle(&r, b);
+                    d2d.FillRectangle(&r, b3);
                 }
             }
             ToolbarIconKind::ToolText => {
@@ -2726,20 +3342,13 @@ fn draw_toolbar_icon_d2d(
                 d2d.DrawLine(pt(5.8, 13.0), pt(10.2, 13.0), b, sw * 0.95, ss);
             }
             ToolbarIconKind::ToolEraser => {
-                if let Ok(path) = factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        sink.BeginFigure(pt(4.0, 12.8), D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(pt(8.8, 12.8));
-                        sink.AddLine(pt(13.6, 8.0));
-                        sink.AddLine(pt(9.6, 4.0));
-                        sink.AddLine(pt(2.8, 10.8));
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        d2d.DrawGeometry(&path, b, sw * 0.92, ss);
-                    }
+                if let Some(path) = get_or_build_unit_icon_path(factory, cache, icon) {
+                    let b2 = cache.brush(color, alpha_mult);
+                    draw_cached_unit_icon_path(d2d, &path, ox, oy, u, b2, sw * 0.94, ss);
                 }
-                d2d.DrawLine(pt(6.2, 7.4), pt(10.2, 11.4), b, sw * 0.85, ss);
-                d2d.DrawLine(pt(2.5, 13.2), pt(13.5, 13.2), b, sw * 0.8, ss);
+                let b3 = cache.brush(color, alpha_mult);
+                d2d.DrawLine(pt(6.2, 7.4), pt(10.2, 11.4), b3, sw * 0.85, ss);
+                d2d.DrawLine(pt(2.5, 13.2), pt(13.5, 13.2), b3, sw * 0.8, ss);
             }
             ToolbarIconKind::ToolSpotlight => {
                 let dash = cache.get_ui_dash_style(factory, 2.2, 2.0);
@@ -2753,7 +3362,12 @@ fn draw_toolbar_icon_d2d(
                     radiusX: 2.0 * u,
                     radiusY: 2.0 * u,
                 };
-                d2d.DrawRoundedRectangle(&frame, cache.brush(color, alpha_mult * 0.55), sw * 0.85, dash.as_deref());
+                d2d.DrawRoundedRectangle(
+                    &frame,
+                    cache.brush(color, alpha_mult * 0.55),
+                    sw * 0.85,
+                    dash.as_deref(),
+                );
                 let ell = D2D1_ELLIPSE {
                     point: pt(8.0, 8.0),
                     radiusX: 3.4 * u,
@@ -2773,7 +3387,6 @@ fn draw_toolbar_icon_d2d(
                 d2d.DrawLine(pt(7.0, 5.2), pt(7.0, 8.8), b, sw * 0.8, ss);
             }
             ToolbarIconKind::ToolWatermark => {
-                // Crisp droplet + diagonal twin watermark bars
                 d2d.DrawLine(pt(2.5, 7.5), pt(7.5, 2.5), b, sw, ss);
                 d2d.DrawLine(pt(4.5, 12.5), pt(12.5, 4.5), b, sw, ss);
                 d2d.DrawLine(pt(8.5, 13.5), pt(13.5, 8.5), b, sw, ss);
@@ -2781,53 +3394,38 @@ fn draw_toolbar_icon_d2d(
             ToolbarIconKind::Undo => {
                 d2d.DrawLine(pt(3.2, 6.4), pt(6.4, 3.4), b, sw, ss);
                 d2d.DrawLine(pt(3.2, 6.4), pt(6.4, 9.4), b, sw, ss);
-                if let Ok(path) = factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        sink.BeginFigure(pt(3.6, 6.4), D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(pt(10.0, 6.4));
-                        sink.AddArc(&windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
-                            point: pt(10.0, 12.6),
-                            size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
-                                width: 3.1 * u,
-                                height: 3.1 * u,
-                            },
-                            rotationAngle: 0.0,
-                            sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                            arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_SMALL,
-                        });
-                        sink.AddLine(pt(7.2, 12.6));
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                        let _ = sink.Close();
-                        d2d.DrawGeometry(&path, b, sw, ss);
-                    }
+                if let Some(path) = get_or_build_unit_icon_path(factory, cache, icon) {
+                    let b2 = cache.brush(color, alpha_mult);
+                    draw_cached_unit_icon_path(d2d, &path, ox, oy, u, b2, sw, ss);
                 }
             }
             ToolbarIconKind::Redo => {
                 d2d.DrawLine(pt(12.8, 6.4), pt(9.6, 3.4), b, sw, ss);
                 d2d.DrawLine(pt(12.8, 6.4), pt(9.6, 9.4), b, sw, ss);
-                if let Ok(path) = factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        sink.BeginFigure(pt(12.4, 6.4), D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(pt(6.0, 6.4));
-                        sink.AddArc(&windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
-                            point: pt(6.0, 12.6),
-                            size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
-                                width: 3.1 * u,
-                                height: 3.1 * u,
-                            },
-                            rotationAngle: 0.0,
-                            sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
-                            arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_SMALL,
-                        });
-                        sink.AddLine(pt(8.8, 12.6));
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                        let _ = sink.Close();
-                        d2d.DrawGeometry(&path, b, sw, ss);
-                    }
+                if let Some(path) = get_or_build_unit_icon_path(factory, cache, icon) {
+                    let b2 = cache.brush(color, alpha_mult);
+                    draw_cached_unit_icon_path(d2d, &path, ox, oy, u, b2, sw, ss);
                 }
             }
+            ToolbarIconKind::ClearAnnotations => {
+                // Crisp modern trash bin with top handle & vertical ribs
+                d2d.DrawLine(pt(2.6, 4.4), pt(13.4, 4.4), b, sw, ss);
+                d2d.DrawLine(pt(6.2, 2.4), pt(9.8, 2.4), b, sw, ss);
+                let body = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 4.0 * u,
+                        top: oy + 4.4 * u,
+                        right: ox + 12.0 * u,
+                        bottom: oy + 13.6 * u,
+                    },
+                    radiusX: 1.4 * u,
+                    radiusY: 1.4 * u,
+                };
+                d2d.DrawRoundedRectangle(&body, b, sw * 0.94, ss);
+                d2d.DrawLine(pt(6.6, 7.0), pt(6.6, 11.2), b, sw * 0.85, ss);
+                d2d.DrawLine(pt(9.4, 7.0), pt(9.4, 11.2), b, sw * 0.85, ss);
+            }
             ToolbarIconKind::Ocr => {
-                // 4 corner scan brackets + 2 centered text lines
                 d2d.DrawLine(pt(2.5, 5.5), pt(2.5, 2.5), b, sw, ss);
                 d2d.DrawLine(pt(2.5, 2.5), pt(5.5, 2.5), b, sw, ss);
                 d2d.DrawLine(pt(10.5, 2.5), pt(13.5, 2.5), b, sw, ss);
@@ -2839,8 +3437,78 @@ fn draw_toolbar_icon_d2d(
                 d2d.DrawLine(pt(5.0, 6.8), pt(11.0, 6.8), b, sw * 0.9, ss);
                 d2d.DrawLine(pt(5.0, 9.6), pt(9.5, 9.6), b, sw * 0.9, ss);
             }
+            ToolbarIconKind::Translate => {
+                // Crisp bilingual `文` + `A` translation emblem
+                d2d.DrawLine(pt(2.4, 4.4), pt(8.4, 4.4), b, sw * 0.92, ss);
+                d2d.DrawLine(pt(5.4, 2.6), pt(5.4, 4.4), b, sw * 0.92, ss);
+                d2d.DrawLine(pt(7.2, 4.4), pt(3.2, 10.6), b, sw * 0.9, ss);
+                d2d.DrawLine(pt(3.8, 5.8), pt(7.8, 10.4), b, sw * 0.9, ss);
+                // Crisp `A` on lower-right
+                d2d.DrawLine(pt(8.6, 13.4), pt(11.2, 6.6), b, sw * 0.94, ss);
+                d2d.DrawLine(pt(13.8, 13.4), pt(11.2, 6.6), b, sw * 0.94, ss);
+                d2d.DrawLine(pt(9.5, 11.2), pt(12.9, 11.2), b, sw * 0.85, ss);
+            }
+            ToolbarIconKind::TableOcr => {
+                // Rounded 3x3 spreadsheet grid with header bar
+                let frame = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 2.2 * u,
+                        top: oy + 2.6 * u,
+                        right: ox + 13.8 * u,
+                        bottom: oy + 13.4 * u,
+                    },
+                    radiusX: 1.8 * u,
+                    radiusY: 1.8 * u,
+                };
+                d2d.DrawRoundedRectangle(&frame, b, sw * 0.95, ss);
+                d2d.DrawLine(pt(2.4, 6.2), pt(13.6, 6.2), b, sw * 0.9, ss);
+                d2d.DrawLine(pt(2.4, 9.8), pt(13.6, 9.8), b, sw * 0.82, ss);
+                d2d.DrawLine(pt(6.2, 6.2), pt(6.2, 13.2), b, sw * 0.82, ss);
+                d2d.DrawLine(pt(10.0, 6.2), pt(10.0, 13.2), b, sw * 0.82, ss);
+            }
+            ToolbarIconKind::FormulaOcr => {
+                if let Some(path) = get_or_build_unit_icon_path(factory, cache, icon) {
+                    let b2 = cache.brush(color, alpha_mult);
+                    draw_cached_unit_icon_path(d2d, &path, ox, oy, u, b2, sw, ss);
+                }
+            }
+            ToolbarIconKind::DocumentOcr => {
+                if let Some(path) = get_or_build_unit_icon_path(factory, cache, icon) {
+                    let b2 = cache.brush(color, alpha_mult);
+                    draw_cached_unit_icon_path(d2d, &path, ox, oy, u, b2, sw * 0.94, ss);
+                }
+                let b3 = cache.brush(color, alpha_mult);
+                d2d.DrawLine(pt(9.6, 2.4), pt(9.6, 5.4), b3, sw * 0.85, ss);
+                d2d.DrawLine(pt(9.6, 5.4), pt(12.6, 5.4), b3, sw * 0.85, ss);
+                d2d.DrawLine(pt(5.4, 8.2), pt(10.6, 8.2), b3, sw * 0.85, ss);
+                d2d.DrawLine(pt(5.4, 10.8), pt(9.4, 10.8), b3, sw * 0.85, ss);
+            }
+            ToolbarIconKind::QrCode => {
+                // Three QR finder corner squares + crisp data blocks
+                for (fx, fy) in [(2.4, 2.4), (9.4, 2.4), (2.4, 9.4)] {
+                    let r = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: ox + fx * u,
+                            top: oy + fy * u,
+                            right: ox + (fx + 4.2) * u,
+                            bottom: oy + (fy + 4.2) * u,
+                        },
+                        radiusX: 0.7 * u,
+                        radiusY: 0.7 * u,
+                    };
+                    d2d.DrawRoundedRectangle(&r, b, sw * 0.88, ss);
+                }
+                for (dx, dy) in [(9.6, 9.6), (12.0, 9.6), (9.6, 12.0), (12.0, 12.0)] {
+                    let sq = D2D_RECT_F {
+                        left: ox + dx * u,
+                        top: oy + dy * u,
+                        right: ox + (dx + 1.6) * u,
+                        bottom: oy + (dy + 1.6) * u,
+                    };
+                    d2d.FillRectangle(&sq, b);
+                }
+            }
             ToolbarIconKind::LongShot => {
-                // Vertical scroll frame + downward double chevron
                 let rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: ox + 3.2 * u,
@@ -2871,12 +3539,88 @@ fn draw_toolbar_icon_d2d(
                 };
                 d2d.FillEllipse(&core, cache.brush(RgbaColor::rgb(255, 86, 78), alpha_mult));
             }
+            ToolbarIconKind::Stitch => {
+                // Two stacked rounded frames joined vertically (Multi-image Stitch)
+                let top_r = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 2.8 * u,
+                        top: oy + 2.2 * u,
+                        right: ox + 13.2 * u,
+                        bottom: oy + 7.2 * u,
+                    },
+                    radiusX: 1.4 * u,
+                    radiusY: 1.4 * u,
+                };
+                let bot_r = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 2.8 * u,
+                        top: oy + 8.8 * u,
+                        right: ox + 13.2 * u,
+                        bottom: oy + 13.8 * u,
+                    },
+                    radiusX: 1.4 * u,
+                    radiusY: 1.4 * u,
+                };
+                d2d.DrawRoundedRectangle(&top_r, b, sw * 0.92, ss);
+                d2d.DrawRoundedRectangle(&bot_r, b, sw * 0.92, ss);
+                d2d.DrawLine(pt(6.2, 7.2), pt(6.2, 8.8), b, sw * 0.88, ss);
+                d2d.DrawLine(pt(9.8, 7.2), pt(9.8, 8.8), b, sw * 0.88, ss);
+            }
+            ToolbarIconKind::LiveWindowPin => {
+                // App window frame with titlebar dots + live indicator dot
+                let win = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 2.2 * u,
+                        top: oy + 2.8 * u,
+                        right: ox + 13.8 * u,
+                        bottom: oy + 13.2 * u,
+                    },
+                    radiusX: 1.8 * u,
+                    radiusY: 1.8 * u,
+                };
+                d2d.DrawRoundedRectangle(&win, b, sw * 0.94, ss);
+                d2d.DrawLine(pt(2.4, 5.8), pt(13.6, 5.8), b, sw * 0.82, ss);
+                let live_dot = D2D1_ELLIPSE {
+                    point: pt(10.6, 9.6),
+                    radiusX: 1.8 * u,
+                    radiusY: 1.8 * u,
+                };
+                d2d.FillEllipse(&live_dot, cache.brush(RgbaColor::rgb(52, 199, 89), alpha_mult));
+            }
+            ToolbarIconKind::Print => {
+                // Crisp modern printer with top feed + bottom output tray
+                let body = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 2.4 * u,
+                        top: oy + 5.8 * u,
+                        right: ox + 13.6 * u,
+                        bottom: oy + 11.2 * u,
+                    },
+                    radiusX: 1.6 * u,
+                    radiusY: 1.6 * u,
+                };
+                d2d.DrawRoundedRectangle(&body, b, sw * 0.92, ss);
+                let top_paper = D2D_RECT_F {
+                    left: ox + 4.8 * u,
+                    top: oy + 2.4 * u,
+                    right: ox + 11.2 * u,
+                    bottom: oy + 5.8 * u,
+                };
+                d2d.DrawRectangle(&top_paper, b, sw * 0.85, ss);
+                let bot_paper = D2D_RECT_F {
+                    left: ox + 4.8 * u,
+                    top: oy + 9.4 * u,
+                    right: ox + 11.2 * u,
+                    bottom: oy + 13.6 * u,
+                };
+                d2d.DrawRectangle(&bot_paper, b, sw * 0.85, ss);
+            }
             ToolbarIconKind::MoreDrawer => {
                 for cx_dot in [3.8, 8.0, 12.2] {
                     let dot = D2D1_ELLIPSE {
                         point: pt(cx_dot, 8.0),
-                        radiusX: 1.35 * u,
-                        radiusY: 1.35 * u,
+                        radiusX: 1.45 * u,
+                        radiusY: 1.45 * u,
                     };
                     d2d.FillEllipse(&dot, b);
                 }
@@ -2890,7 +3634,6 @@ fn draw_toolbar_icon_d2d(
                 d2d.DrawLine(pt(13.0, 13.4), pt(13.0, 10.6), b, sw, ss);
             }
             ToolbarIconKind::Pin => {
-                // Tilted pushpin
                 d2d.DrawLine(pt(9.5, 2.6), pt(13.4, 6.5), b, sw, ss);
                 d2d.DrawLine(pt(10.5, 3.6), pt(6.5, 7.6), b, sw, ss);
                 d2d.DrawLine(pt(12.4, 5.5), pt(8.4, 9.5), b, sw, ss);
@@ -2906,47 +3649,18 @@ fn draw_toolbar_icon_d2d(
                 d2d.DrawLine(pt(6.6, 12.0), pt(13.2, 4.4), b, sw * 1.25, ss);
             }
             ToolbarIconKind::Refresh => {
-                if let Ok(path) = factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        sink.BeginFigure(pt(12.8, 7.2), D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddArc(&windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
-                            point: pt(11.6, 11.8),
-                            size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
-                                width: 4.8 * u,
-                                height: 4.8 * u,
-                            },
-                            rotationAngle: 0.0,
-                            sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
-                            arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_LARGE,
-                        });
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                        let _ = sink.Close();
-                        d2d.DrawGeometry(&path, b, sw * 0.92, ss);
-                    }
+                if let Some(path) = get_or_build_unit_icon_path(factory, cache, icon) {
+                    let b2 = cache.brush(color, alpha_mult);
+                    draw_cached_unit_icon_path(d2d, &path, ox, oy, u, b2, sw * 0.92, ss);
                 }
-                d2d.DrawLine(pt(12.8, 3.6), pt(12.8, 7.4), b, sw * 0.92, ss);
-                d2d.DrawLine(pt(9.2, 7.4), pt(12.8, 7.4), b, sw * 0.92, ss);
+                let b3 = cache.brush(color, alpha_mult);
+                d2d.DrawLine(pt(12.8, 3.6), pt(12.8, 7.4), b3, sw * 0.92, ss);
+                d2d.DrawLine(pt(9.2, 7.4), pt(12.8, 7.4), b3, sw * 0.92, ss);
             }
             ToolbarIconKind::CornerRadius => {
-                if let Ok(path) = factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        sink.BeginFigure(pt(3.5, 13.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(pt(3.5, 7.5));
-                        sink.AddArc(&windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
-                            point: pt(7.5, 3.5),
-                            size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
-                                width: 4.0 * u,
-                                height: 4.0 * u,
-                            },
-                            rotationAngle: 0.0,
-                            sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                            arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_SMALL,
-                        });
-                        sink.AddLine(pt(13.0, 3.5));
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                        let _ = sink.Close();
-                        d2d.DrawGeometry(&path, b, sw, ss);
-                    }
+                if let Some(path) = get_or_build_unit_icon_path(factory, cache, icon) {
+                    let b2 = cache.brush(color, alpha_mult);
+                    draw_cached_unit_icon_path(d2d, &path, ox, oy, u, b2, sw, ss);
                 }
             }
             ToolbarIconKind::FrameEffect => {
@@ -2986,6 +3700,28 @@ fn draw_toolbar_icon_d2d(
                     radiusY: 4.6 * u,
                 };
                 d2d.DrawEllipse(&front, cache.brush(color, alpha_mult), sw * 0.92, ss);
+            }
+            ToolbarIconKind::SettingsGear => {
+                // Crisp precision 8-tooth settings gear (center ring + 8 radial teeth)
+                let ring = D2D1_ELLIPSE {
+                    point: pt(8.0, 8.0),
+                    radiusX: 4.2 * u,
+                    radiusY: 4.2 * u,
+                };
+                d2d.DrawEllipse(&ring, b, sw * 0.95, ss);
+                let hub = D2D1_ELLIPSE {
+                    point: pt(8.0, 8.0),
+                    radiusX: 1.7 * u,
+                    radiusY: 1.7 * u,
+                };
+                d2d.DrawEllipse(&hub, b, sw * 0.85, ss);
+                for k in 0..8 {
+                    let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                    let (sa, ca) = ang.sin_cos();
+                    let p0 = pt(8.0 + ca * 4.3, 8.0 + sa * 4.3);
+                    let p1 = pt(8.0 + ca * 6.2, 8.0 + sa * 6.2);
+                    d2d.DrawLine(p0, p1, b, sw * 1.05, ss);
+                }
             }
         }
     }
@@ -3050,17 +3786,33 @@ pub fn render_toolbar_and_infobar_d2d_cached(
     toolbar_opacity: f32,
 ) {
     let dark = !matches!(theme, ThemeMode::Light);
-    let s = dpi_scale.clamp(1.0, 2.5);
+    let s = dpi_scale.clamp(1.0, 3.0);
     let op = toolbar_opacity.clamp(0.12, 1.0);
+    let icon_px = if layout.icon_size_px >= 12.0 {
+        layout.icon_size_px.clamp(16.0, 36.0)
+    } else {
+        ToolbarModulesConfig::DEFAULT_ICON_SIZE_PX as f32
+    };
+    let chrome_scale = (icon_px / 22.0).clamp(0.84, 1.38);
     let text_col = if dark {
         RgbaColor::rgb(242, 245, 250)
     } else {
         RgbaColor::rgb(22, 26, 36)
     };
+    let muted_col = if dark {
+        RgbaColor::rgb(166, 176, 196)
+    } else {
+        RgbaColor::rgb(96, 108, 128)
+    };
     let hover_col = if dark {
         RgbaColor::rgba(255, 255, 255, 26)
     } else {
         RgbaColor::rgba(15, 23, 42, 18)
+    };
+    let tile_bg = if dark {
+        RgbaColor::rgba(255, 255, 255, 11)
+    } else {
+        RgbaColor::rgba(15, 23, 42, 8)
     };
     let active_soft = if dark {
         RgbaColor::rgba(accent.r, accent.g, accent.b, 58)
@@ -3078,7 +3830,8 @@ pub fn render_toolbar_and_infobar_d2d_cached(
         RgbaColor::rgba(15, 23, 42, 14)
     };
 
-    let ui_font_sz = (11.0 * s).clamp(10.0, 26.0);
+    let ui_font_sz = (11.5 * chrome_scale * s).clamp(10.0, 30.0);
+    let tile_font_sz = ((10.5 + (icon_px - 16.0) * 0.14).clamp(10.5, 13.5) * s).clamp(10.0, 28.0);
     let Some(ui_fmt) = cache.get_text_format(
         dwrite,
         "Microsoft YaHei UI",
@@ -3090,7 +3843,51 @@ pub fn render_toolbar_and_infobar_d2d_cached(
     ) else {
         return;
     };
+    let Some(tile_fmt) = cache.get_text_format(
+        dwrite,
+        "Microsoft YaHei UI",
+        tile_font_sz,
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    ) else {
+        return;
+    };
+    let Some(lead_muted_fmt) = cache.get_text_format(
+        dwrite,
+        "Microsoft YaHei UI",
+        (11.0 * chrome_scale * s).clamp(10.0, 26.0),
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        false,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    ) else {
+        return;
+    };
+    let Some(info_fmt) = cache.get_text_format(
+        dwrite,
+        "Microsoft YaHei UI",
+        (11.0 * s).clamp(10.0, 26.0),
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    ) else {
+        return;
+    };
     let Some(mono_fmt) = cache.get_text_format(
+        dwrite,
+        "Cascadia Mono",
+        (11.0 * chrome_scale * s).clamp(10.0, 28.0),
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        false,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    ) else {
+        return;
+    };
+    let Some(info_mono_fmt) = cache.get_text_format(
         dwrite,
         "Cascadia Mono",
         (11.0 * s).clamp(10.0, 26.0),
@@ -3138,9 +3935,9 @@ pub fn render_toolbar_and_infobar_d2d_cached(
                 text_col
             };
             if let Some(icon) = btn.icon_kind {
-                draw_toolbar_icon_d2d(d2d, factory, dwrite, cache, r, icon, fg_col, 1.0, s);
+                draw_toolbar_icon_d2d(d2d, factory, dwrite, cache, r, icon, fg_col, 1.0, s, 14.5);
             } else {
-                let fmt = if btn.is_mono_pill { &mono_fmt } else { &ui_fmt };
+                let fmt = if btn.is_mono_pill { &info_mono_fmt } else { &info_fmt };
                 if btn.command == ToolbarCommand::EditDimensions {
                     if let Some(ed) = editing_dims_text {
                         let txt = format!("{ed}|");
@@ -3155,14 +3952,17 @@ pub fn render_toolbar_and_infobar_d2d_cached(
         }
     }
 
-    // 2. Primary Toolbar, Anchored Style Sub-Toolbar (+ Caret), and Secondary AI Drawer
+    // 2. Modular Resizable Primary Toolbar, Anchored Style Sub-Toolbar (+ Caret),
+    //    and `···` Liquid Glass Overflow Popover Grid (+ Caret + Footer Quick-Control Strip!)
     if layout.visible {
         if layout.primary_bar.intersects(mon_bounds) {
             let pr = to_local_rect(layout.primary_bar, mon_origin);
-            draw_liquid_glass_panel(d2d, cache, pr, 12.0 * s, s, dark, op);
-            // 4-Zone hairline dividers
-            let div_top = pr.top + 9.0 * s;
-            let div_bot = pr.bottom - 9.0 * s;
+            let bar_r = (((pr.bottom - pr.top) / s) * 0.28).clamp(10.0, 16.0) * s;
+            draw_liquid_glass_panel(d2d, cache, pr, bar_r, s, dark, op);
+            // Subtle vertical hairline dividers between modular zones
+            let div_inset = ((pr.bottom - pr.top) * 0.22).max(8.0 * s);
+            let div_top = pr.top + div_inset;
+            let div_bot = pr.bottom - div_inset;
             let db = cache.brush(divider_col, op);
             for &dx in &layout.primary_dividers {
                 let lx = (dx - mon_origin.x) as f32 + 0.5;
@@ -3175,7 +3975,94 @@ pub fn render_toolbar_and_infobar_d2d_cached(
         if let Some(sec) = layout.secondary_bar {
             if sec.intersects(mon_bounds) {
                 let sr = to_local_rect(sec, mon_origin);
-                draw_liquid_glass_panel(d2d, cache, sr, 10.0 * s, s, dark, op);
+                draw_liquid_glass_panel(d2d, cache, sr, 13.0 * s, s, dark, op);
+
+                // Pointer caret anchoring `···` Popover cleanly to the `···` button (when directly adjacent)
+                if layout.style_popover.is_none() {
+                    if let Some(cx_world) = layout.more_popover_caret_x {
+                        let cx = (cx_world - mon_origin.x) as f32;
+                        let cw = 6.5 * s;
+                        let ch = 6.0 * s;
+                        let (base_y, tip_y) = if layout.more_popover_above_primary {
+                            (sr.bottom - 0.5, sr.bottom + ch)
+                        } else {
+                            (sr.top + 0.5, sr.top - ch)
+                        };
+                        if let Ok(path) = unsafe { factory.CreatePathGeometry() } {
+                            if let Ok(sink) = unsafe { path.Open() } {
+                                unsafe {
+                                    sink.BeginFigure(
+                                        d2d_pt!(cx - cw, base_y),
+                                        D2D1_FIGURE_BEGIN_FILLED,
+                                    );
+                                    sink.AddLine(d2d_pt!(cx, tip_y));
+                                    sink.AddLine(d2d_pt!(cx + cw, base_y));
+                                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                                    let _ = sink.Close();
+                                    let fill = if dark {
+                                        RgbaColor::rgba(20, 23, 31, 224)
+                                    } else {
+                                        RgbaColor::rgba(248, 250, 253, 236)
+                                    };
+                                    let rim = if dark {
+                                        RgbaColor::rgba(255, 255, 255, 48)
+                                    } else {
+                                        RgbaColor::rgba(15, 23, 42, 34)
+                                    };
+                                    d2d.FillGeometry(&path, cache.brush(fill, op), None);
+                                    d2d.DrawLine(
+                                        d2d_pt!(cx - cw, base_y),
+                                        d2d_pt!(cx, tip_y),
+                                        cache.brush(rim, op),
+                                        1.0,
+                                        None,
+                                    );
+                                    d2d.DrawLine(
+                                        d2d_pt!(cx, tip_y),
+                                        d2d_pt!(cx + cw, base_y),
+                                        cache.brush(rim, op),
+                                        1.0,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Hairline divider separating tile grid from footer quick-control strip
+                if let Some(div_y_world) = layout.more_popover_footer_divider_y {
+                    let ly = (div_y_world - mon_origin.y) as f32 + 0.5;
+                    unsafe {
+                        d2d.DrawLine(
+                            d2d_pt!(sr.left + 12.0 * s, ly),
+                            d2d_pt!(sr.right - 12.0 * s, ly),
+                            cache.brush(divider_col, op),
+                            1.0,
+                            None,
+                        );
+                    }
+                }
+
+                // Footer label `"图标大小"` + recessed `22px` live readout pill
+                if let Some(lbl_r) = layout.more_popover_size_label_rect {
+                    let lr = to_local_rect(lbl_r, mon_origin);
+                    cache.draw_text_cached(d2d, "图标大小", &lead_muted_fmt, &lr, muted_col, op);
+                }
+                if let Some(val_r) = layout.more_popover_size_value_rect {
+                    let vr = to_local_rect(val_r, mon_origin);
+                    let vrr = D2D1_ROUNDED_RECT {
+                        rect: vr,
+                        radiusX: 6.0 * s,
+                        radiusY: 6.0 * s,
+                    };
+                    unsafe {
+                        d2d.FillRoundedRectangle(&vrr, cache.brush(pill_recess, op));
+                        d2d.DrawRoundedRectangle(&vrr, cache.brush(divider_col, op), 1.0, None);
+                    }
+                    let txt = format!("{}px", icon_px.round() as u8);
+                    cache.draw_text_cached(d2d, &txt, &mono_fmt, &vr, text_col, op);
+                }
             }
         }
 
@@ -3306,8 +4193,144 @@ pub fn render_toolbar_and_infobar_d2d_cached(
                 continue;
             }
 
-            // C. Standard Pill / Primary Copy CTA / Monospace Readout Pill
-            let rx = if btn.accent { 8.0 * s } else { 7.0 * s };
+            // C. `···` Popover Large Icon + Chinese Label Tile Button
+            if btn.is_tile_button {
+                let trr = D2D1_ROUNDED_RECT {
+                    rect: r,
+                    radiusX: 9.0 * s,
+                    radiusY: 9.0 * s,
+                };
+                unsafe {
+                    if btn.active {
+                        d2d.FillRoundedRectangle(&trr, cache.brush(active_soft, op));
+                        d2d.DrawRoundedRectangle(&trr, cache.brush(accent, op * 0.88), 1.1, None);
+                    } else if hovered {
+                        d2d.FillRoundedRectangle(&trr, cache.brush(hover_col, op));
+                        d2d.DrawRoundedRectangle(
+                            &trr,
+                            cache.brush(
+                                if dark {
+                                    RgbaColor::rgba(255, 255, 255, 58)
+                                } else {
+                                    RgbaColor::rgba(15, 23, 42, 42)
+                                },
+                                op,
+                            ),
+                            1.0,
+                            None,
+                        );
+                    } else {
+                        d2d.FillRoundedRectangle(&trr, cache.brush(tile_bg, op));
+                    }
+                }
+                let fg_col = if btn.active {
+                    if dark { RgbaColor::WHITE } else { accent }
+                } else if btn.enabled {
+                    text_col
+                } else {
+                    RgbaColor::rgba(text_col.r, text_col.g, text_col.b, 95)
+                };
+                let label_col = if btn.active {
+                    fg_col
+                } else if btn.enabled {
+                    if dark {
+                        RgbaColor::rgb(218, 224, 236)
+                    } else {
+                        RgbaColor::rgb(42, 50, 66)
+                    }
+                } else {
+                    RgbaColor::rgba(text_col.r, text_col.g, text_col.b, 90)
+                };
+                let tile_h_f = (r.bottom - r.top).max(20.0);
+                let icon_box = D2D_RECT_F {
+                    left: r.left + 4.0 * s,
+                    top: r.top + 5.0 * s,
+                    right: r.right - 4.0 * s,
+                    bottom: r.top + tile_h_f * 0.63,
+                };
+                let label_box = D2D_RECT_F {
+                    left: r.left + 2.0 * s,
+                    top: r.top + tile_h_f * 0.62,
+                    right: r.right - 2.0 * s,
+                    bottom: r.bottom - 3.0 * s,
+                };
+                if let Some(icon) = btn.icon_kind {
+                    draw_toolbar_icon_d2d(
+                        d2d,
+                        factory,
+                        dwrite,
+                        cache,
+                        icon_box,
+                        icon,
+                        fg_col,
+                        op,
+                        s,
+                        icon_px.clamp(18.0, 30.0),
+                    );
+                }
+                if !btn.label.is_empty() {
+                    cache.draw_text_cached(d2d, &btn.label, &tile_fmt, &label_box, label_col, op);
+                }
+                continue;
+            }
+
+            // D. Icon + Text Horizontal Pill Button (e.g., `⚙ 定制模块` in `···` Popover footer)
+            if btn.is_icon_label_pill {
+                let rx = 7.0 * s;
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: r,
+                    radiusX: rx,
+                    radiusY: rx,
+                };
+                let bg = if hovered { active_soft } else { pill_recess };
+                let rim = if hovered { accent } else { divider_col };
+                unsafe {
+                    d2d.FillRoundedRectangle(&rr, cache.brush(bg, op));
+                    d2d.DrawRoundedRectangle(&rr, cache.brush(rim, op * 0.9), 1.0, None);
+                }
+                let fg_col = if hovered {
+                    if dark { RgbaColor::WHITE } else { accent }
+                } else {
+                    text_col
+                };
+                let h_f = (r.bottom - r.top).max(16.0);
+                let icon_w = h_f.min(24.0 * chrome_scale * s);
+                let icon_box = D2D_RECT_F {
+                    left: r.left + 6.0 * s,
+                    top: r.top,
+                    right: r.left + 6.0 * s + icon_w,
+                    bottom: r.bottom,
+                };
+                let text_box = D2D_RECT_F {
+                    left: icon_box.right + 1.0 * s,
+                    top: r.top,
+                    right: r.right - 6.0 * s,
+                    bottom: r.bottom,
+                };
+                if let Some(icon) = btn.icon_kind {
+                    draw_toolbar_icon_d2d(
+                        d2d,
+                        factory,
+                        dwrite,
+                        cache,
+                        icon_box,
+                        icon,
+                        if hovered { accent } else { fg_col },
+                        op,
+                        s,
+                        (14.5 * chrome_scale).clamp(13.0, 20.0),
+                    );
+                }
+                cache.draw_text_cached(d2d, &btn.label, &ui_fmt, &text_box, fg_col, op);
+                continue;
+            }
+
+            // E. Standard Pill / Primary Copy CTA / Monospace Readout Pill
+            let rx = if btn.accent {
+                (9.0 * chrome_scale).clamp(8.0, 12.0) * s
+            } else {
+                (7.5 * chrome_scale).clamp(6.5, 11.0) * s
+            };
             let rr = D2D1_ROUNDED_RECT {
                 rect: r,
                 radiusX: rx,
@@ -3363,7 +4386,12 @@ pub fn render_toolbar_and_infobar_d2d_cached(
             };
 
             if let Some(icon) = btn.icon_kind {
-                draw_toolbar_icon_d2d(d2d, factory, dwrite, cache, r, icon, fg_col, op, s);
+                let draw_px = if btn.bounds.height as f32 >= (icon_px + 10.0) * s {
+                    icon_px
+                } else {
+                    (15.0 * chrome_scale).clamp(13.0, 22.0)
+                };
+                draw_toolbar_icon_d2d(d2d, factory, dwrite, cache, r, icon, fg_col, op, s, draw_px);
             } else if !btn.label.is_empty() {
                 let fmt = if btn.is_mono_pill { &mono_fmt } else { &ui_fmt };
                 cache.draw_text_cached(d2d, &btn.label, fmt, &r, fg_col, op);
@@ -3418,23 +4446,30 @@ pub fn render_toolbar_and_infobar_d2d_cached(
         }
     }
 
-    // 5. Sleek Liquid Glass Hover Tooltip Pill
+    // 5. Sleek Liquid Glass Hover Tooltip Pill (proportionally scaled with icon_px)
     if let Some((btn, br)) = hovered_tip {
         let char_units: f32 = btn
             .tooltip
             .chars()
             .map(|c| if c.is_ascii() { 0.60 } else { 1.05 })
             .sum();
-        let tip_w = (char_units * ui_font_sz + 20.0 * s).clamp(74.0 * s, 360.0 * s);
-        let tip_h = 24.0 * s;
+        let tip_w = (char_units * ui_font_sz + 22.0 * s).clamp(80.0 * s, 400.0 * s);
+        let tip_h = (25.0 * chrome_scale).clamp(24.0, 34.0) * s;
         let mon_w = mon_bounds.width as f32;
         let mon_h = mon_bounds.height as f32;
         let cx = (br.left + br.right) * 0.5;
         let tx = (cx - tip_w * 0.5).clamp(6.0, (mon_w - tip_w - 6.0).max(6.0));
-        let ty = if br.top >= tip_h + 8.0 * s {
-            br.top - tip_h - 6.0 * s
+        let primary_local = to_local_rect(layout.primary_bar, mon_origin);
+        let above_y = br.top - tip_h - 6.0 * s;
+        let below_y = (br.bottom + 6.0 * s).min((mon_h - tip_h - 6.0).max(6.0));
+        let prefer_below = btn.is_icon_label_pill
+            || (btn.is_tile_button
+                && above_y < primary_local.bottom + 2.0 * s
+                && above_y + tip_h > primary_local.top - 2.0 * s);
+        let ty = if br.top >= tip_h + 8.0 * s && !prefer_below {
+            above_y
         } else {
-            (br.bottom + 6.0 * s).min((mon_h - tip_h - 6.0).max(6.0))
+            below_y
         };
         let tip_rect = D2D_RECT_F {
             left: tx,
@@ -3971,4 +5006,387 @@ pub fn selection_local_to_monitor_d2d(
         right: r.right() + dx,
         bottom: r.bottom() + dy,
     }
+}
+
+/// Offline 150% HiDPI showcase renderer for the Modular Liquid Glass Capture Toolbar & `···` Popover.
+///
+/// Renders a crisp headless Direct2D 1.1 preview PNG over a sleek dark/light desktop backdrop with
+/// an active luminous selection frame, InfoBar, resizable Modular Primary Toolbar (`16..=36 DIP`
+/// icons), and (when `show_more_popover == true`) the anchored `···` Liquid Glass Overflow Popover
+/// Grid + live `图标大小 [ − ] 22px [ + ]` & `⚙ 定制模块` quick-control strip!
+pub fn render_toolbar_preview_png(
+    config: &AppConfig,
+    show_more_popover: bool,
+    out_path: &Path,
+) -> Result<(), RenderError> {
+    let mut gpu = GpuContext::new_lazy();
+    gpu.ensure_initialized()?;
+
+    let d2d = gpu
+        .d2d1_context()
+        .ok_or_else(|| RenderError::D2D1("missing D2D1 context".into()))?
+        .clone();
+    let factory = gpu
+        .d2d1_factory()
+        .ok_or_else(|| RenderError::D2D1("missing D2D1 factory".into()))?
+        .clone();
+    let dwrite = gpu
+        .dwrite_factory()
+        .ok_or_else(|| RenderError::DWrite("missing DWrite factory".into()))?
+        .clone();
+
+    let s = 1.5f32; // Crisp 150% HiDPI showcase!
+    let w = 1520u32;
+    let h = 960u32;
+    let dark = !matches!(config.appearance.theme_mode, ThemeMode::Light);
+    let accent = config.appearance.accent_color;
+
+    let mon = MonitorInfo {
+        id: 1,
+        device_name: r"\\.\DISPLAY1".into(),
+        adapter_index: 0,
+        output_index: 0,
+        bounds: PhysicalRect::new(0, 0, w, h),
+        work_area: PhysicalRect::new(0, 0, w, h),
+        dpi_x: 144,
+        dpi_y: 144,
+        is_primary: true,
+        is_hdr: false,
+        refresh_hz: 144,
+    };
+    let desktop = VirtualDesktop::from_monitors(vec![mon.clone()]);
+
+    // Place a clean selection frame in upper-middle so Primary Bar + `···` Popover both sit cleanly below it!
+    let sel = PhysicalRect::new(180, 88, 1160, 250);
+    let style = ActiveToolStyle::from_config(config);
+    let layout = ToolbarLayout::compute_full(
+        sel,
+        &desktop,
+        &style,
+        ToolbarComputeParams {
+            show_toolbar: true,
+            show_secondary: show_more_popover,
+            show_info_bar: true,
+            can_undo: true,
+            can_redo: false,
+            dpi_scale: s,
+            icon_size: config.appearance.toolbar_icon_size,
+            toolbar_modules: config.screenshot.toolbar_modules.clone(),
+            capture_mode: CaptureShapeMode::Rectangle,
+            bool_op: RegionBoolOp::Add,
+            display_unit: DisplayUnit::Px,
+            corner_radius: 12,
+            frame_effect: None,
+            editing_dims: false,
+            editing_watermark: false,
+        },
+    );
+
+    let target_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        colorContext: ManuallyDrop::new(None),
+    };
+    let staging_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: ManuallyDrop::new(None),
+    };
+
+    let target_bmp = unsafe {
+        d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &target_props)
+    }
+    .map_err(|e| RenderError::D2D1(format!("CreateBitmap(target) failed: {e}")))?;
+    let staging_bmp = unsafe {
+        d2d.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &staging_props)
+    }
+    .map_err(|e| RenderError::D2D1(format!("CreateBitmap(staging) failed: {e}")))?;
+
+    let mut cache = MonitorRenderCache::new(&d2d)
+        .map_err(|e| RenderError::D2D1(format!("MonitorRenderCache::new failed: {e}")))?;
+
+    // Hover `⚙ 定制模块` in the preview so its subtle hover ring shines cleanly with zero obstruction
+    let hover_pt = if show_more_popover {
+        layout
+            .buttons
+            .iter()
+            .find(|b| b.command == ToolbarCommand::OpenToolbarSettings)
+            .map(|b| b.bounds.center())
+            .unwrap_or(PhysicalPoint::new(-100, -100))
+    } else {
+        layout
+            .buttons
+            .iter()
+            .find(|b| b.module_id == Some(ToolbarModuleId::Translate))
+            .map(|b| b.bounds.center())
+            .unwrap_or(PhysicalPoint::new(-100, -100))
+    };
+
+    unsafe {
+        d2d.SetTarget(&target_bmp);
+        d2d.SetDpi(96.0, 96.0);
+        d2d.BeginDraw();
+        d2d.SetTransform(&crate::gpu_annot::to_d2d_mat!(
+            crate::gpu_annot::mat_identity()
+        ));
+
+        // 1. Sleek layered desktop backdrop
+        let bg_base = if dark {
+            RgbaColor::rgb(13, 18, 30)
+        } else {
+            RgbaColor::rgb(228, 236, 248)
+        };
+        d2d.Clear(Some(&d2d_color(bg_base, 1.0)));
+
+        // Ambient wallpaper aurora orbs
+        let orb1 = D2D1_ELLIPSE {
+            point: d2d_pt!(w as f32 * 0.22, h as f32 * 0.25),
+            radiusX: 460.0,
+            radiusY: 320.0,
+        };
+        d2d.FillEllipse(&orb1, cache.brush(RgbaColor::rgb(46, 118, 255), if dark { 0.16 } else { 0.14 }));
+        let orb2 = D2D1_ELLIPSE {
+            point: d2d_pt!(w as f32 * 0.78, h as f32 * 0.72),
+            radiusX: 520.0,
+            radiusY: 340.0,
+        };
+        d2d.FillEllipse(&orb2, cache.brush(RgbaColor::rgb(139, 92, 246), if dark { 0.14 } else { 0.12 }));
+
+        // Subtle mock desktop window card inside selection region so selection clearly pops!
+        let card_r = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: (sel.left() + 26) as f32,
+                top: (sel.top() + 24) as f32,
+                right: (sel.right() - 26) as f32,
+                bottom: (sel.bottom() - 24) as f32,
+            },
+            radiusX: 16.0,
+            radiusY: 16.0,
+        };
+        let card_fill = if dark {
+            RgbaColor::rgba(28, 36, 54, 232)
+        } else {
+            RgbaColor::rgba(255, 255, 255, 238)
+        };
+        d2d.FillRoundedRectangle(&card_r, cache.brush(card_fill, 1.0));
+        d2d.DrawRoundedRectangle(
+            &card_r,
+            cache.brush(
+                if dark {
+                    RgbaColor::rgba(255, 255, 255, 34)
+                } else {
+                    RgbaColor::rgba(15, 23, 42, 24)
+                },
+                1.0,
+            ),
+            1.2,
+            None,
+        );
+        // Mock window traffic lights + code/UI skeleton lines inside card
+        for (idx, col) in [
+            RgbaColor::rgb(255, 95, 86),
+            RgbaColor::rgb(255, 189, 46),
+            RgbaColor::rgb(39, 201, 63),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dot = D2D1_ELLIPSE {
+                point: d2d_pt!(
+                    card_r.rect.left + 26.0 + idx as f32 * 20.0,
+                    card_r.rect.top + 24.0
+                ),
+                radiusX: 5.5,
+                radiusY: 5.5,
+            };
+            d2d.FillEllipse(&dot, cache.brush(*col, 0.92));
+        }
+        let line_col = if dark {
+            RgbaColor::rgba(226, 232, 240, 210)
+        } else {
+            RgbaColor::rgba(30, 41, 59, 210)
+        };
+        if let Some(title_fmt) = cache.get_text_format(
+            &dwrite,
+            "Microsoft YaHei UI",
+            26.0,
+            DWRITE_FONT_WEIGHT_BOLD,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        ) {
+            let tr = D2D_RECT_F {
+                left: card_r.rect.left + 36.0,
+                top: card_r.rect.top + 56.0,
+                right: card_r.rect.right - 36.0,
+                bottom: card_r.rect.top + 104.0,
+            };
+            let title = format!(
+                "SwiftPin v0.3.0 · 模块化可调大小液态玻璃工具栏（{} · {}px 图标）",
+                config.screenshot.toolbar_modules.preset.display_name_zh(),
+                config.screenshot.toolbar_modules.clamped_icon_size().round() as u8
+            );
+            cache.draw_text_cached(&d2d, &title, &title_fmt, &tr, line_col, 1.0);
+        }
+        if let Some(sub_fmt) = cache.get_text_format(
+            &dwrite,
+            "Microsoft YaHei UI",
+            17.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        ) {
+            let sr = D2D_RECT_F {
+                left: card_r.rect.left + 36.0,
+                top: card_r.rect.top + 114.0,
+                right: card_r.rect.right - 36.0,
+                bottom: card_r.rect.top + 154.0,
+            };
+            let vis_cnt = config.screenshot.toolbar_modules.visible_modules().len();
+            let more_cnt = config.screenshot.toolbar_modules.more_menu_modules().len();
+            let sub = format!(
+                "主栏精简 {vis_cnt} 项高频工具 + ··· 溢出菜单收纳 {more_cnt} 项进阶功能 · 支持 16–36px 实时无级缩放与纯矢量高清渲染"
+            );
+            let sub_col = if dark {
+                RgbaColor::rgb(148, 163, 184)
+            } else {
+                RgbaColor::rgb(71, 85, 105)
+            };
+            cache.draw_text_cached(&d2d, &sub, &sub_fmt, &sr, sub_col, 1.0);
+        }
+
+        // 2. Dim mask outside selection (4 zero-alloc rectangles)
+        let mask_col = RgbaColor::rgba(6, 10, 18, if dark { 142 } else { 96 });
+        let sl = sel.left() as f32;
+        let st = sel.top() as f32;
+        let sr_x = sel.right() as f32;
+        let sb = sel.bottom() as f32;
+        let mb = cache.brush(mask_col, 1.0);
+        d2d.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: st }, mb);
+        d2d.FillRectangle(&D2D_RECT_F { left: 0.0, top: sb, right: w as f32, bottom: h as f32 }, mb);
+        d2d.FillRectangle(&D2D_RECT_F { left: 0.0, top: st, right: sl, bottom: sb }, mb);
+        d2d.FillRectangle(&D2D_RECT_F { left: sr_x, top: st, right: w as f32, bottom: sb }, mb);
+
+        // 3. Luminous Liquid Glass selection border + 8 crisp circular handles
+        let sel_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left: sl, top: st, right: sr_x, bottom: sb },
+            radiusX: 12.0,
+            radiusY: 12.0,
+        };
+        d2d.DrawRoundedRectangle(&sel_rr, cache.brush(accent, 0.24), 7.5, None);
+        d2d.DrawRoundedRectangle(&sel_rr, cache.brush(accent, 1.0), 2.4, None);
+        for (hx, hy) in [
+            (sl, st),
+            ((sl + sr_x) * 0.5, st),
+            (sr_x, st),
+            (sr_x, (st + sb) * 0.5),
+            (sr_x, sb),
+            ((sl + sr_x) * 0.5, sb),
+            (sl, sb),
+            (sl, (st + sb) * 0.5),
+        ] {
+            let h_ell = D2D1_ELLIPSE {
+                point: d2d_pt!(hx, hy),
+                radiusX: 5.0,
+                radiusY: 5.0,
+            };
+            d2d.FillEllipse(&h_ell, cache.brush(RgbaColor::WHITE, 1.0));
+            d2d.DrawEllipse(&h_ell, cache.brush(accent, 1.0), 2.0, None);
+        }
+
+        // 4. Render live InfoBar + Modular Resizable Toolbar + `···` Liquid Glass Popover!
+        render_toolbar_and_infobar_d2d_cached(
+            &d2d,
+            &factory,
+            &dwrite,
+            &mut cache,
+            &layout,
+            mon.bounds.origin(),
+            mon.bounds,
+            hover_pt,
+            s,
+            accent,
+            config.appearance.theme_mode,
+            None,
+            None,
+            1.0,
+        );
+
+        d2d.EndDraw(None, None)
+            .map_err(|e| RenderError::D2D1(format!("EndDraw(toolbar preview) failed: {e}")))?;
+
+        staging_bmp
+            .CopyFromBitmap(None, &target_bmp, None)
+            .map_err(|e| RenderError::D2D1(format!("CopyFromBitmap failed: {e}")))?;
+        let mapped = staging_bmp
+            .Map(D2D1_MAP_OPTIONS_READ)
+            .map_err(|e| RenderError::D2D1(format!("Map(staging) failed: {e}")))?;
+
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for row in 0..(h as usize) {
+            let src_ptr = mapped.bits.add(row * (mapped.pitch as usize));
+            let src_row = std::slice::from_raw_parts(src_ptr, (w as usize) * 4);
+            let dst_row = &mut rgba[row * (w as usize) * 4..(row + 1) * (w as usize) * 4];
+            for (spx, dpx) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let a = spx[3];
+                if a == 255 {
+                    dpx[0] = spx[2];
+                    dpx[1] = spx[1];
+                    dpx[2] = spx[0];
+                    dpx[3] = 255;
+                } else if a == 0 {
+                    dpx[0] = 0;
+                    dpx[1] = 0;
+                    dpx[2] = 0;
+                    dpx[3] = 0;
+                } else {
+                    let af = a as f32 / 255.0;
+                    dpx[0] = ((spx[2] as f32 / af).min(255.0)).round() as u8;
+                    dpx[1] = ((spx[1] as f32 / af).min(255.0)).round() as u8;
+                    dpx[2] = ((spx[0] as f32 / af).min(255.0)).round() as u8;
+                    dpx[3] = a;
+                }
+            }
+        }
+        let _ = staging_bmp.Unmap();
+
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    RenderError::Export(format!("create_dir_all failed: {e}"))
+                })?;
+            }
+        }
+        let file = std::fs::File::create(out_path)
+            .map_err(|e| RenderError::Export(format!("create preview png failed: {e}")))?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| RenderError::Export(format!("png header failed: {e}")))?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|e| RenderError::Export(format!("png write failed: {e}")))?;
+    }
+
+    drop(cache);
+    drop(staging_bmp);
+    drop(target_bmp);
+    drop(dwrite);
+    drop(factory);
+    drop(d2d);
+    gpu.release_resources();
+    Ok(())
 }

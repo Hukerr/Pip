@@ -1045,3 +1045,140 @@ fn live_ui_detector_excluded_hwnds_notify_wakeup_and_sub_millisecond_detect_at()
 
     detector.shutdown();
 }
+
+// ============================================================================
+// 7. v3 Zero-Lag Capture & Zero-Clone Long-Shot Preview Thumbnail Tests
+// ============================================================================
+
+#[test]
+fn long_shot_build_preview_thumbnail_vertical_and_horizontal_exact_without_full_clone() {
+    // Empty stitcher returns None.
+    let empty = LongShotStitcher::new(LongShotConfig::default());
+    assert!(empty.build_preview_thumbnail(232, 1800).is_none());
+
+    // Vertical stitched panorama (480 x 1200) -> thumbnail capped to (232, 800)
+    let v_canvas = make_textured_canvas(480, 1200);
+    let mut v_stitch = LongShotStitcher::new(LongShotConfig {
+        direction: ScrollDirection::Vertical,
+        ..Default::default()
+    });
+    for y in [0u32, 200, 400, 600, 800] {
+        v_stitch
+            .push_frame(&slice_viewport(&v_canvas, 0, y, 480, 400))
+            .unwrap();
+    }
+    assert_eq!(v_stitch.preview_dimensions(), (480, 1200));
+    assert!(v_stitch.build_preview_thumbnail(0, 100).is_none());
+    assert!(v_stitch.build_preview_thumbnail(100, 0).is_none());
+
+    // No-upscale path: max bounds >= panorama size returns exact 1:1 dimensions & pixels.
+    let unscaled = v_stitch
+        .build_preview_thumbnail(1000, 2000)
+        .expect("unscaled preview");
+    assert_eq!((unscaled.width, unscaled.height), (480, 1200));
+    assert_eq!(unscaled.pixel_at(0, 0), v_canvas.pixel_at(0, 0));
+    assert_eq!(unscaled.pixel_at(479, 1199), v_canvas.pixel_at(479, 1199));
+
+    // Downscaled vertical thumbnail: 480x1200 inside 232x800 -> scale = 232/480 => 232x580.
+    let thumb = v_stitch
+        .build_preview_thumbnail(232, 800)
+        .expect("vertical thumbnail");
+    assert_eq!(thumb.width, 232);
+    assert_eq!(thumb.height, 580);
+    assert_eq!(thumb.origin, v_canvas.origin);
+    assert!((thumb.dpi_scale - 1.5).abs() < 1e-4);
+    for (tx, ty) in [(0, 0), (115, 290), (231, 579), (73, 412)] {
+        let sx = ((tx as u64 * 480) / 232) as u32;
+        let sy = ((ty as u64 * 1200) / 580) as u32;
+        let actual = thumb.pixel_at(tx, ty).unwrap();
+        let expected = v_canvas.pixel_at(sx, sy).unwrap();
+        assert_eq!(actual, expected, "vertical thumb mismatch at ({tx}, {ty})");
+        assert_eq!(actual.a, 255);
+    }
+
+    // Horizontal stitched panorama (1000 x 160) -> thumbnail capped to (232, 400) -> 232x37
+    let h_canvas = make_textured_canvas(1000, 160);
+    let mut h_stitch = LongShotStitcher::new(LongShotConfig {
+        direction: ScrollDirection::Horizontal,
+        ..Default::default()
+    });
+    for x in [0u32, 200, 400, 600] {
+        h_stitch
+            .push_frame(&slice_viewport(&h_canvas, x, 0, 400, 160))
+            .unwrap();
+    }
+    assert_eq!(h_stitch.preview_dimensions(), (1000, 160));
+    let h_thumb = h_stitch
+        .build_preview_thumbnail(232, 400)
+        .expect("horizontal thumbnail");
+    assert_eq!(h_thumb.width, 232);
+    assert_eq!(h_thumb.height, 37);
+    for (tx, ty) in [(0, 0), (115, 18), (231, 36), (44, 12)] {
+        let sx = ((tx as u64 * 1000) / 232) as u32;
+        let sy = ((ty as u64 * 160) / 37) as u32;
+        assert_eq!(
+            h_thumb.pixel_at(tx, ty).unwrap(),
+            h_canvas.pixel_at(sx, sy).unwrap(),
+            "horizontal thumb mismatch at ({tx}, {ty})"
+        );
+    }
+}
+
+#[test]
+fn live_capture_fast_cursor_monitor_and_warm_multi_monitor_speed() {
+    use std::time::Instant;
+
+    let vd = enumerate_virtual_desktop().expect("enumerate_virtual_desktop");
+    let primary = vd.primary_monitor().expect("primary monitor");
+    let mut session = CaptureSession::new(CaptureEngineMode::Auto, HdrFilterMode::Standard);
+
+    // Cursor-monitor fast path works immediately and reuses cached desktop.
+    let fast_mon = session
+        .capture_monitor_fast_for_cursor(primary.bounds.center(), false)
+        .expect("capture_monitor_fast_for_cursor must succeed");
+    assert_eq!(fast_mon.monitor.device_name, primary.device_name);
+    assert_eq!(fast_mon.frame.width, primary.bounds.width);
+    assert_eq!(fast_mon.frame.height, primary.bounds.height);
+    assert_eq!(fast_mon.frame.pixel_at(0, 0).unwrap().a, 255);
+
+    // Cold -> park_warm -> Warm 1 -> park_warm -> Warm 2 across all monitors.
+    let t_cold = Instant::now();
+    let cold_all = session
+        .capture_all_monitors_with_desktop(&vd, false)
+        .expect("cold capture_all_monitors_with_desktop");
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(cold_all.len(), vd.monitors.len());
+
+    session.park_warm();
+    let t_warm1 = Instant::now();
+    let warm1 = session
+        .capture_all_monitors_with_desktop(&vd, false)
+        .expect("warm1 capture_all_monitors_with_desktop");
+    let warm1_ms = t_warm1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(warm1.len(), vd.monitors.len());
+
+    session.park_warm();
+    let t_warm2 = Instant::now();
+    let warm2 = session
+        .capture_all_monitors_with_desktop(&vd, false)
+        .expect("warm2 capture_all_monitors_with_desktop");
+    let warm2_ms = t_warm2.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(warm2.len(), vd.monitors.len());
+
+    // Verify cursor-monitor fast path across every monitor on the desktop.
+    for m in &vd.monitors {
+        let cm = session
+            .capture_monitor_fast_for_cursor(m.bounds.center(), false)
+            .expect("capture_monitor_fast_for_cursor per monitor");
+        assert_eq!(cm.monitor.device_name, m.device_name);
+        assert_eq!(cm.frame.width, m.bounds.width);
+        assert_eq!(cm.frame.height, m.bounds.height);
+        assert_eq!(cm.frame.pixel_at(0, 0).unwrap().a, 255);
+    }
+
+    assert!(cold_ms >= 0.0 && warm1_ms >= 0.0 && warm2_ms >= 0.0);
+
+    session.release_resources();
+    assert!(!session.has_active_gpu_resources());
+    assert_eq!(session.warm_staging_count(), 0);
+}

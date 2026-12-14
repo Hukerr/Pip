@@ -22,7 +22,9 @@ pub use command::{AppCommand, AppEvent, ExportFormat, ExportOptions, ShotAction,
 pub use config::{
     AppConfig, BuiltInShortcutsConfig, BuiltinShortcutsConfig, KeyChord, MouseButtonKind,
     MouseChord, MouseTrigger, PinMouseAction, PinMouseBindings, PinMouseConfig, ResidencyProfile,
-    ShortcutsAndActionsSettings, ShortcutsConfig, TranslationSettings, TranslationSystemSettings,
+    ShortcutsAndActionsSettings, ShortcutsConfig, ToolbarModuleEntry, ToolbarModuleId,
+    ToolbarModuleVisibility, ToolbarModulesConfig, ToolbarPreset, TranslationSettings,
+    TranslationSystemSettings,
 };
 pub use frame::{BgraFrame, HdrFilterMode, ImageTransform, PixelFormat, RgbaFrame};
 pub use geometry::{

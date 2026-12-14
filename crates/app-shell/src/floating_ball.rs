@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
     DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL,
-    FW_SEMIBOLD, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -37,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, KillTimer, PostMessageW, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
     UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HWND_TOPMOST,
-    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WINDOW_STYLE,
     WM_APP, WM_CAPTURECHANGED, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
@@ -211,6 +212,88 @@ pub fn tooltip_for_state(mode: FloatingBarMode, hover_slot: Option<usize>) -> &'
     BALL_TOOLTIP
 }
 
+struct CachedBallDib {
+    w: i32,
+    h: i32,
+    hbmp: HBITMAP,
+    bits: *mut u8,
+    hdc: HDC,
+    old_bmp: HGDIOBJ,
+    mask_bmp: HBITMAP,
+    mask_bits: *mut u8,
+    mask_hdc: HDC,
+    mask_old: HGDIOBJ,
+}
+
+impl CachedBallDib {
+    unsafe fn create(w: i32, h: i32) -> Option<Self> {
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let hbmp =
+            unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+        if bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(hbmp.into());
+            }
+            return None;
+        }
+        let mut mask_bits = std::ptr::null_mut();
+        let Ok(mask_bmp) =
+            (unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut mask_bits, None, 0) })
+        else {
+            unsafe {
+                let _ = DeleteObject(hbmp.into());
+            }
+            return None;
+        };
+        if mask_bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(mask_bmp.into());
+                let _ = DeleteObject(hbmp.into());
+            }
+            return None;
+        }
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        let old_bmp = unsafe { SelectObject(hdc, hbmp.into()) };
+        let mask_hdc = unsafe { CreateCompatibleDC(None) };
+        let mask_old = unsafe { SelectObject(mask_hdc, mask_bmp.into()) };
+        Some(Self {
+            w,
+            h,
+            hbmp,
+            bits: bits as *mut u8,
+            hdc,
+            old_bmp,
+            mask_bmp,
+            mask_bits: mask_bits as *mut u8,
+            mask_hdc,
+            mask_old,
+        })
+    }
+}
+
+impl Drop for CachedBallDib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc, self.old_bmp);
+            let _ = DeleteDC(self.hdc);
+            let _ = DeleteObject(self.hbmp.into());
+            SelectObject(self.mask_hdc, self.mask_old);
+            let _ = DeleteDC(self.mask_hdc);
+            let _ = DeleteObject(self.mask_bmp.into());
+        }
+    }
+}
+
 struct BallInner {
     shell_hwnd: HWND,
     tooltip_hwnd: Option<HWND>,
@@ -218,6 +301,7 @@ struct BallInner {
     toolbar_font: HFONT,
     toolbar_bold_font: HFONT,
     tooltip_font: HFONT,
+    cached_dib: Option<CachedBallDib>,
     mode: FloatingBarMode,
     hover_expanded: bool,
     idle_opacity: u8,
@@ -422,6 +506,7 @@ impl FloatingBallWindow {
             toolbar_font,
             toolbar_bold_font,
             tooltip_font,
+            cached_dib: None,
             mode,
             hover_expanded: false,
             idle_opacity: ((idle_opacity_percent.clamp(20, 100) as u32 * 255) / 100) as u8,
@@ -511,7 +596,7 @@ impl FloatingBallWindow {
 
     pub fn redraw(&self) {
         unsafe {
-            render_floating_ball_surface(self.hwnd, &*self.inner_ptr);
+            render_floating_ball_surface(self.hwnd, &mut *self.inner_ptr);
         }
     }
 }
@@ -622,46 +707,20 @@ unsafe fn set_hover_expanded(hwnd: HWND, inner: &mut BallInner, expanded: bool) 
 /// Composite crisp antialiased `"Microsoft YaHei UI"` labels onto a premultiplied 32-bit BGRA DIB.
 /// Uses an offscreen white-on-black GDI mask so `UpdateLayeredWindow` (`AC_SRC_ALPHA`) never gets
 /// zero-alpha holes from GDI text rasterization and loads zero heavy D2D/DWrite DLLs at idle.
-unsafe fn composite_yahei_labels(
+unsafe fn composite_yahei_labels_cached(
+    dib: &CachedBallDib,
     dst_px: &mut [u8],
-    w: i32,
-    h: i32,
     items: &[(&str, RECT, HFONT)],
 ) {
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: -h,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        ..Default::default()
-    };
-    let mut mask_bits = std::ptr::null_mut();
-    let Ok(mask_bmp) =
-        (unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut mask_bits, None, 0) })
-    else {
-        return;
-    };
-    if mask_bits.is_null() {
-        unsafe {
-            let _ = DeleteObject(mask_bmp.into());
-        }
-        return;
-    }
-
-    let total_bytes = (w * h * 4) as usize;
+    let total_bytes = (dib.w * dib.h * 4) as usize;
     unsafe {
-        std::ptr::write_bytes(mask_bits as *mut u8, 0, total_bytes);
-        let hdc = CreateCompatibleDC(None);
-        let old_bmp = SelectObject(hdc, mask_bmp.into());
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+        std::ptr::write_bytes(dib.mask_bits, 0, total_bytes);
+        let _ = SetBkMode(dib.mask_hdc, TRANSPARENT);
+        let _ = SetTextColor(dib.mask_hdc, COLORREF(0x00FF_FFFF));
 
         for &(label, rect, font) in items {
             let old_font = if !font.is_invalid() {
-                Some(SelectObject(hdc, font.into()))
+                Some(SelectObject(dib.mask_hdc, font.into()))
             } else {
                 None
             };
@@ -670,17 +729,17 @@ unsafe fn composite_yahei_labels(
             // Exclude trailing NUL when passing length to DrawTextW
             let char_len = wide.len().saturating_sub(1);
             let _ = DrawTextW(
-                hdc,
+                dib.mask_hdc,
                 &mut wide[..char_len],
                 &mut rc,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             if let Some(prev) = old_font {
-                SelectObject(hdc, prev);
+                SelectObject(dib.mask_hdc, prev);
             }
         }
 
-        let mask_px = std::slice::from_raw_parts(mask_bits as *const u8, total_bytes);
+        let mask_px = std::slice::from_raw_parts(dib.mask_bits as *const u8, total_bytes);
         for (dst, src) in dst_px.chunks_exact_mut(4).zip(mask_px.chunks_exact(4)) {
             if dst[3] == 0 {
                 continue;
@@ -697,14 +756,10 @@ unsafe fn composite_yahei_labels(
             dst[2] = (c + (dst[2] as u16 * inv) / 255).min(255) as u8;
             dst[3] = (c + (dst[3] as u16 * inv) / 255).min(255) as u8;
         }
-
-        SelectObject(hdc, old_bmp);
-        let _ = DeleteDC(hdc);
-        let _ = DeleteObject(mask_bmp.into());
     }
 }
 
-unsafe fn render_floating_ball_surface(hwnd: HWND, inner: &BallInner) {
+unsafe fn render_floating_ball_surface(hwnd: HWND, inner: &mut BallInner) {
     let expanded = is_effectively_expanded(inner);
     let (w, h) = dimensions_for_inner(inner);
     let alpha = if inner.is_idle_faded && !expanded {
@@ -713,122 +768,114 @@ unsafe fn render_floating_ball_surface(hwnd: HWND, inner: &BallInner) {
         248
     };
 
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: -h,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        ..Default::default()
-    };
-    let mut bits = std::ptr::null_mut();
-    let Ok(hbmp) = (unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) })
-    else {
+    let needs_alloc = inner
+        .cached_dib
+        .as_ref()
+        .is_none_or(|d| d.w != w || d.h != h);
+    if needs_alloc {
+        inner.cached_dib = unsafe { CachedBallDib::create(w, h) };
+    }
+    let Some(ref dib) = inner.cached_dib else {
         return;
     };
-    if !bits.is_null() {
-        let px = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize) };
-        let cx = w as f32 * 0.5;
-        let cy = h as f32 * 0.5;
-        let r = (h as f32 * 0.46).max(1.0);
 
-        for y in 0..h {
-            for x in 0..w {
-                let fx = x as f32 + 0.5;
-                let fy = y as f32 + 0.5;
-                let dist = if expanded {
-                    let half_w = w as f32 * 0.5 - 1.5;
-                    let half_h = h as f32 * 0.5 - 1.5;
-                    let rad = half_h.min(12.0);
-                    let qx = (fx - cx).abs() - (half_w - rad);
-                    let qy = (fy - cy).abs() - (half_h - rad);
-                    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
-                        + qx.max(qy).min(0.0)
-                        - rad
+    let px = unsafe { std::slice::from_raw_parts_mut(dib.bits, (w * h * 4) as usize) };
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let r = (h as f32 * 0.46).max(1.0);
+
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dist = if expanded {
+                let half_w = w as f32 * 0.5 - 1.5;
+                let half_h = h as f32 * 0.5 - 1.5;
+                let rad = half_h.min(12.0);
+                let qx = (fx - cx).abs() - (half_w - rad);
+                let qy = (fy - cy).abs() - (half_h - rad);
+                (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                    + qx.max(qy).min(0.0)
+                    - rad
+            } else {
+                ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - r
+            };
+
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            let idx = ((y * w + x) * 4) as usize;
+            if cov <= 0.01 {
+                px[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let is_rim = dist.abs() < 1.2;
+            let (cr, cg, cb) = if expanded {
+                if is_rim {
+                    (76u8, 152u8, 248u8)
                 } else {
-                    ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - r
-                };
-
-                let cov = (0.5 - dist).clamp(0.0, 1.0);
-                let idx = ((y * w + x) * 4) as usize;
-                if cov <= 0.01 {
-                    px[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
-                    continue;
-                }
-                let is_rim = dist.abs() < 1.2;
-                let (cr, cg, cb) = if expanded {
-                    if is_rim {
-                        (76u8, 152u8, 248u8)
+                    let slot = toolbar_slot_at_x(x);
+                    let is_hover = slot.is_some() && slot == inner.hover_slot && y >= 4 && y < h - 4;
+                    let is_sep = x > TOOLBAR_PAD_X
+                        && x < TOOLBAR_WIDTH - TOOLBAR_PAD_X
+                        && ((x - TOOLBAR_PAD_X) % TOOLBAR_SLOT_WIDTH == 0)
+                        && y >= 9
+                        && y < h - 9;
+                    if is_hover {
+                        (4u8, 133u8, 247u8)
+                    } else if is_sep {
+                        (64u8, 76u8, 96u8)
                     } else {
-                        let slot = toolbar_slot_at_x(x);
-                        let is_hover = slot.is_some() && slot == inner.hover_slot && y >= 4 && y < h - 4;
-                        let is_sep = x > TOOLBAR_PAD_X
-                            && x < TOOLBAR_WIDTH - TOOLBAR_PAD_X
-                            && ((x - TOOLBAR_PAD_X) % TOOLBAR_SLOT_WIDTH == 0)
-                            && y >= 9
-                            && y < h - 9;
-                        if is_hover {
-                            (4u8, 133u8, 247u8)
-                        } else if is_sep {
-                            (64u8, 76u8, 96u8)
-                        } else {
-                            (28u8, 34u8, 46u8)
-                        }
+                        (28u8, 34u8, 46u8)
                     }
-                } else if is_rim {
-                    (148u8, 212u8, 255u8)
-                } else if inner.hovered {
-                    (20u8, 146u8, 255u8)
-                } else {
-                    (4u8, 133u8, 247u8)
-                };
-                let a = (cov * 255.0).round() as u8;
-                let pm = |c: u8| ((c as u16 * a as u16) / 255) as u8;
-                px[idx] = pm(cb);
-                px[idx + 1] = pm(cg);
-                px[idx + 2] = pm(cr);
-                px[idx + 3] = a;
-            }
+                }
+            } else if is_rim {
+                (148u8, 212u8, 255u8)
+            } else if inner.hovered {
+                (20u8, 146u8, 255u8)
+            } else {
+                (4u8, 133u8, 247u8)
+            };
+            let a = (cov * 255.0).round() as u8;
+            let pm = |c: u8| ((c as u16 * a as u16) / 255) as u8;
+            px[idx] = pm(cb);
+            px[idx + 1] = pm(cg);
+            px[idx + 2] = pm(cr);
+            px[idx + 3] = a;
         }
+    }
 
-        if expanded {
-            let mut draw_items: Vec<(&str, RECT, HFONT)> = Vec::with_capacity(TOOLBAR_SLOT_COUNT);
-            for (idx, item) in TOOLBAR_BUTTONS.iter().enumerate() {
-                let left = TOOLBAR_PAD_X + (idx as i32) * TOOLBAR_SLOT_WIDTH;
-                let rect = RECT {
-                    left,
-                    top: 0,
-                    right: left + TOOLBAR_SLOT_WIDTH,
-                    bottom: h,
-                };
-                let font = if inner.hover_slot == Some(idx) {
-                    inner.toolbar_bold_font
-                } else {
-                    inner.toolbar_font
-                };
-                draw_items.push((item.label, rect, font));
-            }
-            unsafe {
-                composite_yahei_labels(px, w, h, &draw_items);
-            }
-        } else {
+    if expanded {
+        let mut draw_items: Vec<(&str, RECT, HFONT)> = Vec::with_capacity(TOOLBAR_SLOT_COUNT);
+        for (idx, item) in TOOLBAR_BUTTONS.iter().enumerate() {
+            let left = TOOLBAR_PAD_X + (idx as i32) * TOOLBAR_SLOT_WIDTH;
             let rect = RECT {
-                left: 0,
+                left,
                 top: 0,
-                right: w,
+                right: left + TOOLBAR_SLOT_WIDTH,
                 bottom: h,
             };
-            unsafe {
-                composite_yahei_labels(px, w, h, &[(BALL_LABEL, rect, inner.ball_font)]);
-            }
+            let font = if inner.hover_slot == Some(idx) {
+                inner.toolbar_bold_font
+            } else {
+                inner.toolbar_font
+            };
+            draw_items.push((item.label, rect, font));
+        }
+        unsafe {
+            composite_yahei_labels_cached(dib, px, &draw_items);
+        }
+    } else {
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        unsafe {
+            composite_yahei_labels_cached(dib, px, &[(BALL_LABEL, rect, inner.ball_font)]);
         }
     }
 
     unsafe {
-        let hdc_mem = CreateCompatibleDC(None);
-        let old = SelectObject(hdc_mem, hbmp.into());
         let pt_src = POINT { x: 0, y: 0 };
         let sz = SIZE { cx: w, cy: h };
         let blend = BLENDFUNCTION {
@@ -842,15 +889,12 @@ unsafe fn render_floating_ball_surface(hwnd: HWND, inner: &BallInner) {
             None,
             None,
             Some(&sz),
-            Some(hdc_mem),
+            Some(dib.hdc),
             Some(&pt_src),
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
         );
-        SelectObject(hdc_mem, old);
-        let _ = DeleteDC(hdc_mem);
-        let _ = DeleteObject(hbmp.into());
     }
 }
 
@@ -1050,16 +1094,18 @@ unsafe extern "system" fn floating_ball_wnd_proc(
                 inner.is_idle_faded = false;
                 need_redraw = true;
             }
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let next_slot = if is_effectively_expanded(inner) {
-                toolbar_slot_at_x(x)
-            } else {
-                None
-            };
-            if inner.hover_slot != next_slot {
-                inner.hover_slot = next_slot;
-                need_redraw = true;
-                unsafe { update_tooltip_text(hwnd, inner) };
+            if !inner.dragging {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let next_slot = if is_effectively_expanded(inner) {
+                    toolbar_slot_at_x(x)
+                } else {
+                    None
+                };
+                if inner.hover_slot != next_slot {
+                    inner.hover_slot = next_slot;
+                    need_redraw = true;
+                    unsafe { update_tooltip_text(hwnd, inner) };
+                }
             }
             if need_redraw {
                 unsafe { render_floating_ball_surface(hwnd, inner) };
@@ -1078,14 +1124,15 @@ unsafe extern "system" fn floating_ball_wnd_proc(
                 if inner.drag_moved {
                     inner.pos = inner.drag_start_win.offset(dx, dy);
                     unsafe {
+                        // SWP_NOZORDER | SWP_NOACTIVATE eliminates 1000 Hz DWM Z-order churn!
                         let _ = SetWindowPos(
                             hwnd,
-                            Some(HWND_TOPMOST),
+                            None,
                             inner.pos.x,
                             inner.pos.y,
                             0,
                             0,
-                            SWP_NOSIZE | SWP_NOACTIVATE,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                         );
                     }
                 }
@@ -1129,12 +1176,12 @@ unsafe extern "system" fn floating_ball_wnd_proc(
                     unsafe {
                         let _ = SetWindowPos(
                             hwnd,
-                            Some(HWND_TOPMOST),
+                            None,
                             snapped.x,
                             snapped.y,
                             0,
                             0,
-                            SWP_NOSIZE | SWP_NOACTIVATE,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                         );
                     }
                     inner

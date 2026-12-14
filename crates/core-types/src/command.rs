@@ -30,6 +30,8 @@ pub enum ShotAction {
     ImageEdit,
     /// Open interactive Image Stitching window (`Alt+D`).
     Stitch,
+    /// Close capture overlay and open Settings directly on the Modular Toolbar Customizer.
+    OpenToolbarSettings,
     Close,
 }
 

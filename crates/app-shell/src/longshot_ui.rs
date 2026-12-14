@@ -16,14 +16,15 @@ use std::sync::OnceLock;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetMonitorInfoW,
-    InvalidateRect, MonitorFromPoint, Rectangle, SelectObject, SetBkColor, SetBkMode,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkColor, SetBkMode,
     SetStretchBltMode, SetTextColor, StretchDIBits, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HALFTONE, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,9 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SendMessageW, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_COMMAND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETFONT,
+    HTCLIENT, HTTRANSPARENT, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
+    ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_COMMAND, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETFONT,
     WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -127,6 +128,68 @@ enum MatchVisualState {
     AutoTrimmed,
 }
 
+/// Reusable cached layered DIB for the long-screenshot capture border (eliminates 8+ MiB
+/// `CreateDIBSection` allocations on every 60ms timer tick & Scanner-Drag mouse move!).
+struct CachedBorderDib {
+    w: i32,
+    h: i32,
+    hbmp: HBITMAP,
+    bits: *mut u8,
+    hdc: HDC,
+    old_bmp: HGDIOBJ,
+}
+
+impl CachedBorderDib {
+    unsafe fn create(w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+            return None;
+        }
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let hbmp =
+            unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+        if bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(hbmp.into());
+            }
+            return None;
+        }
+        let total = (w as usize) * (h as usize) * 4;
+        unsafe {
+            std::ptr::write_bytes(bits as *mut u8, 0, total);
+        }
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        let old_bmp = unsafe { SelectObject(hdc, hbmp.into()) };
+        Some(Self {
+            w,
+            h,
+            hbmp,
+            bits: bits as *mut u8,
+            hdc,
+            old_bmp,
+        })
+    }
+}
+
+impl Drop for CachedBorderDib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc, self.old_bmp);
+            let _ = DeleteDC(self.hdc);
+            let _ = DeleteObject(self.hbmp.into());
+        }
+    }
+}
+
 struct SessionState<'a> {
     capture_rect: PhysicalRect,
     work_area: PhysicalRect,
@@ -146,6 +209,12 @@ struct SessionState<'a> {
     preview_cache: Option<BgraFrame>,
     preview_cache_len: u32,
     preview_cache_frames: usize,
+
+    // Cached border DIB & UI dedup keys (0 redundant 60ms DIB rebuilds / SetWindowTextW spam!)
+    border_dib: Option<CachedBorderDib>,
+    last_border_key: Option<(u32, u32, MatchVisualState)>,
+    last_status_text: String,
+    last_controls_key: Option<(bool, bool, ScrollDirection, bool)>,
 
     // Win32 handles
     border_hwnd: HWND,
@@ -188,8 +257,9 @@ impl<'a> SessionState<'a> {
             || self.preview_cache_len != len
             || self.preview_cache_frames != fc
         {
-            if let Ok(full) = self.stitcher.finalize() {
-                self.preview_cache = Some(downsample_preview(&full, 232, 1800));
+            // Zero-clone strided preview thumbnail (< 0.3 ms; eliminates 50-200 MiB finalize() clone!)
+            if let Some(thumb) = self.stitcher.build_preview_thumbnail(232, 1800) {
+                self.preview_cache = Some(thumb);
                 self.preview_cache_len = len;
                 self.preview_cache_frames = fc;
             }
@@ -339,33 +409,42 @@ impl<'a> SessionState<'a> {
         self.finished = true;
     }
 
-    fn sync_ui(&self) {
+    fn sync_ui(&mut self) {
         unsafe {
-            let start_label = if self.capturing {
-                "暂停 (L)"
-            } else {
-                "开始 (L)"
-            };
-            set_ctrl_text(self.btn_start_stop, start_label);
-            let auto_label = if self.auto_scroll {
-                "停止滚屏 (A)"
-            } else {
-                "自动滚动 (A)"
-            };
-            set_ctrl_text(self.btn_auto_scroll, auto_label);
-            let (dir_lbl, before_lbl, after_lbl) = match self.config.direction {
-                ScrollDirection::Vertical => ("纵向", "裁顶 (J)", "裁底 (K)"),
-                ScrollDirection::Horizontal => ("横向", "裁左 (J)", "裁右 (K)"),
-            };
-            set_ctrl_text(self.btn_direction, dir_lbl);
-            set_ctrl_text(self.btn_trim_before, before_lbl);
-            set_ctrl_text(self.btn_trim_after, after_lbl);
-            let _ = SendMessageW(
-                self.chk_rev_trim,
-                BM_SETCHECK,
-                Some(WPARAM(if self.config.auto_trim_on_reverse { 1 } else { 0 })),
-                Some(LPARAM(0)),
+            let controls_key = (
+                self.capturing,
+                self.auto_scroll,
+                self.config.direction,
+                self.config.auto_trim_on_reverse,
             );
+            if self.last_controls_key != Some(controls_key) {
+                self.last_controls_key = Some(controls_key);
+                let start_label = if self.capturing {
+                    "暂停 (L)"
+                } else {
+                    "开始 (L)"
+                };
+                set_ctrl_text(self.btn_start_stop, start_label);
+                let auto_label = if self.auto_scroll {
+                    "停止滚屏 (A)"
+                } else {
+                    "自动滚动 (A)"
+                };
+                set_ctrl_text(self.btn_auto_scroll, auto_label);
+                let (dir_lbl, before_lbl, after_lbl) = match self.config.direction {
+                    ScrollDirection::Vertical => ("纵向", "裁顶 (J)", "裁底 (K)"),
+                    ScrollDirection::Horizontal => ("横向", "裁左 (J)", "裁右 (K)"),
+                };
+                set_ctrl_text(self.btn_direction, dir_lbl);
+                set_ctrl_text(self.btn_trim_before, before_lbl);
+                set_ctrl_text(self.btn_trim_after, after_lbl);
+                let _ = SendMessageW(
+                    self.chk_rev_trim,
+                    BM_SETCHECK,
+                    Some(WPARAM(if self.config.auto_trim_on_reverse { 1 } else { 0 })),
+                    Some(LPARAM(0)),
+                );
+            }
             let (w, h) = self.stitcher.preview_dimensions();
             let status = format!(
                 "{}×{} px | 帧数 {} | {} | 拖动绿框可扫描续接",
@@ -374,8 +453,24 @@ impl<'a> SessionState<'a> {
                 self.stitcher.frame_count(),
                 self.status_note
             );
-            set_ctrl_text(self.lbl_status, &status);
-            render_border_window(self.border_hwnd, self.capture_rect, self.visual_state);
+            if status != self.last_status_text {
+                self.last_status_text = status;
+                set_ctrl_text(self.lbl_status, &self.last_status_text);
+            }
+            let border_key = (
+                self.capture_rect.width,
+                self.capture_rect.height,
+                self.visual_state,
+            );
+            if self.last_border_key != Some(border_key) || self.border_dib.is_none() {
+                render_border_window_cached(
+                    self.border_hwnd,
+                    &mut self.border_dib,
+                    self.capture_rect,
+                    self.visual_state,
+                );
+                self.last_border_key = Some(border_key);
+            }
             let _ = InvalidateRect(Some(self.preview_hwnd), None, false);
         }
     }
@@ -453,12 +548,12 @@ impl<'a> SessionState<'a> {
             }
         }
 
-        // 2. Capture frame when active
-        if self.capturing && !self.dragging_border {
+        // 2. Capture frame when active (including live 60ms Scanner-Drag capture without blocking WM_MOUSEMOVE!)
+        if self.capturing {
             self.capture_one_step();
 
-            // 3. Auto-scroll ONLY when cursor is inside the capture rect (PixPin spec!)
-            if self.auto_scroll && !self.stitcher.is_super_long() {
+            // 3. Auto-scroll ONLY when cursor is inside the capture rect and NOT dragging border (PixPin spec!)
+            if self.auto_scroll && !self.dragging_border && !self.stitcher.is_super_long() {
                 let mut cur = POINT::default();
                 if unsafe { GetCursorPos(&mut cur).is_ok() } {
                     let pt = PhysicalPoint::new(cur.x, cur.y);
@@ -552,6 +647,10 @@ where
         preview_cache: None,
         preview_cache_len: 0,
         preview_cache_frames: 0,
+        border_dib: None,
+        last_border_key: None,
+        last_status_text: String::new(),
+        last_controls_key: None,
         border_hwnd: HWND::default(),
         preview_hwnd: HWND::default(),
         toolbar_hwnd: HWND::default(),
@@ -803,7 +902,8 @@ where
         }
     }
 
-    // Strict RAII cleanup of all 3 windows + timer + fonts
+    // Strict RAII cleanup of all 3 windows + cached DIB + timer + fonts
+    state.border_dib = None;
     unsafe {
         let _ = KillTimer(Some(toolbar_hwnd), TIMER_CAPTURE_TICK_ID);
         SetWindowLongPtrW(border_hwnd, GWLP_USERDATA, 0);
@@ -922,20 +1022,17 @@ unsafe extern "system" fn border_wnd_proc(
                 st.capture_rect = next_rect;
                 let b = next_rect.inflate(BORDER_PAD);
                 unsafe {
+                    // Pure 144Hz+ SetWindowPos with SWP_NOZORDER (0 DIB rebuilds, 0 sync stitch stall!).
+                    // Live Scanner-Drag capture is paced smoothly on the 60ms timer tick!
                     let _ = SetWindowPos(
                         hwnd,
-                        Some(HWND_TOPMOST),
+                        None,
                         b.x,
                         b.y,
                         0,
                         0,
-                        SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                }
-                // Live Scanner-Drag stitching as the user slides the capture frame!
-                if st.capturing {
-                    st.capture_one_step();
-                    st.sync_ui();
                 }
             }
             LRESULT(0)
@@ -946,25 +1043,29 @@ unsafe extern "system" fn border_wnd_proc(
                 unsafe {
                     let _ = ReleaseCapture();
                 }
+                if st.capturing {
+                    st.capture_one_step();
+                    st.sync_ui();
+                }
                 let (_, pv, tb) = compute_longshot_window_rects(st.capture_rect, st.work_area);
                 unsafe {
                     let _ = SetWindowPos(
                         st.preview_hwnd,
-                        Some(HWND_TOPMOST),
+                        None,
                         pv.x,
                         pv.y,
                         0,
                         0,
-                        SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                     let _ = SetWindowPos(
                         st.toolbar_hwnd,
-                        Some(HWND_TOPMOST),
+                        None,
                         tb.x,
                         tb.y,
                         0,
                         0,
-                        SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
             }
@@ -987,6 +1088,7 @@ unsafe extern "system" fn preview_wnd_proc(
     let st = unsafe { &mut *ptr };
 
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             unsafe { paint_preview_window(hwnd, st) };
             LRESULT(0)
@@ -1076,7 +1178,12 @@ fn handle_focused_keydown(st: &mut SessionState<'_>, vk: u32) {
     }
 }
 
-unsafe fn render_border_window(hwnd: HWND, capture_rect: PhysicalRect, state: MatchVisualState) {
+unsafe fn render_border_window_cached(
+    hwnd: HWND,
+    cache: &mut Option<CachedBorderDib>,
+    capture_rect: PhysicalRect,
+    state: MatchVisualState,
+) {
     let b = capture_rect.inflate(BORDER_PAD);
     let w = b.width as i32;
     let h = b.height as i32;
@@ -1084,30 +1191,15 @@ unsafe fn render_border_window(hwnd: HWND, capture_rect: PhysicalRect, state: Ma
         return;
     }
 
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: -h,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        ..Default::default()
-    };
-    let mut bits = std::ptr::null_mut();
-    let Ok(hbmp) = (unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) })
-    else {
-        return;
-    };
-    if bits.is_null() {
-        unsafe {
-            let _ = DeleteObject(hbmp.into());
-        }
-        return;
+    let needs_alloc = cache.as_ref().is_none_or(|d| d.w != w || d.h != h);
+    if needs_alloc {
+        *cache = unsafe { CachedBorderDib::create(w, h) };
     }
+    let Some(ref dib) = *cache else {
+        return;
+    };
 
-    let px = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize) };
-    px.fill(0);
+    let px = unsafe { std::slice::from_raw_parts_mut(dib.bits, (w as usize) * (h as usize) * 4) };
 
     // BGRA border color
     let (cb, cg, cr) = match state {
@@ -1117,31 +1209,43 @@ unsafe fn render_border_window(hwnd: HWND, capture_rect: PhysicalRect, state: Ma
         MatchVisualState::Paused => (247u8, 133u8, 4u8),         // #0485F7 brand blue
     };
     let thick = BORDER_PAD;
-    for y in 0..h {
+    let stride = (w as usize) * 4;
+    let put_ring = |px: &mut [u8], x: i32, y: i32| {
+        let i = (y as usize) * stride + (x as usize) * 4;
+        let is_outer_edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+        if is_outer_edge {
+            px[i] = 220;
+            px[i + 1] = 220;
+            px[i + 2] = 220;
+            px[i + 3] = 220;
+        } else {
+            px[i] = cb;
+            px[i + 1] = cg;
+            px[i + 2] = cr;
+            px[i + 3] = 255;
+        }
+    };
+    // Paint ONLY perimeter ring in O(W + H) instead of scanning all W*H interior pixels!
+    for y in 0..thick.min(h) {
         for x in 0..w {
-            let on_ring = x < thick || x >= w - thick || y < thick || y >= h - thick;
-            if !on_ring {
-                continue;
-            }
-            let i = ((y * w + x) * 4) as usize;
-            let is_outer_edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
-            if is_outer_edge {
-                px[i] = 255;
-                px[i + 1] = 255;
-                px[i + 2] = 255;
-                px[i + 3] = 220;
-            } else {
-                px[i] = cb;
-                px[i + 1] = cg;
-                px[i + 2] = cr;
-                px[i + 3] = 255;
-            }
+            put_ring(px, x, y);
+        }
+    }
+    for y in (h - thick).max(0)..h {
+        for x in 0..w {
+            put_ring(px, x, y);
+        }
+    }
+    for y in thick..(h - thick).max(thick) {
+        for x in 0..thick.min(w) {
+            put_ring(px, x, y);
+        }
+        for x in (w - thick).max(0)..w {
+            put_ring(px, x, y);
         }
     }
 
     unsafe {
-        let hdc_mem = CreateCompatibleDC(None);
-        let old = SelectObject(hdc_mem, hbmp.into());
         let pt_dst = POINT { x: b.x, y: b.y };
         let pt_src = POINT { x: 0, y: 0 };
         let sz = SIZE { cx: w, cy: h };
@@ -1156,27 +1260,35 @@ unsafe fn render_border_window(hwnd: HWND, capture_rect: PhysicalRect, state: Ma
             None,
             Some(&pt_dst),
             Some(&sz),
-            Some(hdc_mem),
+            Some(dib.hdc),
             Some(&pt_src),
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
         );
-        SelectObject(hdc_mem, old);
-        let _ = DeleteDC(hdc_mem);
-        let _ = DeleteObject(hbmp.into());
     }
 }
 
 unsafe fn paint_preview_window(hwnd: HWND, st: &SessionState<'_>) {
     let mut ps = PAINTSTRUCT::default();
-    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let win_hdc = unsafe { BeginPaint(hwnd, &mut ps) };
     let mut client = RECT::default();
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
     }
     let cw = (client.right - client.left).max(1);
     let ch = (client.bottom - client.top).max(1);
+
+    // Offscreen memory DC double-buffering -> ZERO 60ms flicker!
+    let mem_dc = unsafe { CreateCompatibleDC(Some(win_hdc)) };
+    let mem_bmp = unsafe { CreateCompatibleBitmap(win_hdc, cw, ch) };
+    let use_mem = !mem_dc.is_invalid() && !mem_bmp.is_invalid();
+    let old_bmp = if use_mem {
+        Some(unsafe { SelectObject(mem_dc, mem_bmp.into()) })
+    } else {
+        None
+    };
+    let hdc = if use_mem { mem_dc } else { win_hdc };
 
     // Dark clean panel background
     let bg = unsafe { CreateSolidBrush(COLORREF(0x0024_1E18)) };
@@ -1338,39 +1450,21 @@ unsafe fn paint_preview_window(hwnd: HWND, st: &SessionState<'_>) {
         }
     }
 
-    // Suppress unused import warning on Rectangle by drawing subtle outer frame
-    let _ = Rectangle;
     unsafe {
+        if use_mem {
+            let _ = BitBlt(win_hdc, 0, 0, cw, ch, Some(mem_dc), 0, 0, SRCCOPY);
+            if let Some(prev) = old_bmp {
+                SelectObject(mem_dc, prev);
+            }
+        }
+        if !mem_bmp.is_invalid() {
+            let _ = DeleteObject(mem_bmp.into());
+        }
+        if !mem_dc.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+        }
         let _ = EndPaint(hwnd, &ps);
     }
-}
-
-fn downsample_preview(src: &BgraFrame, max_w: u32, max_h: u32) -> BgraFrame {
-    if src.width <= max_w && src.height <= max_h {
-        return src.clone();
-    }
-    let scale = (max_w as f32 / src.width.max(1) as f32)
-        .min(max_h as f32 / src.height.max(1) as f32)
-        .max(0.01);
-    let dw = ((src.width as f32 * scale).round() as u32).max(1);
-    let dh = ((src.height as f32 * scale).round() as u32).max(1);
-    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
-    for y in 0..dh as usize {
-        let sy = ((y as f32 / dh as f32) * src.height as f32)
-            .floor()
-            .min((src.height - 1) as f32) as usize;
-        let srow = sy * src.stride as usize;
-        let drow = y * (dw as usize) * 4;
-        for x in 0..dw as usize {
-            let sx = ((x as f32 / dw as f32) * src.width as f32)
-                .floor()
-                .min((src.width - 1) as f32) as usize;
-            let s = srow + sx * 4;
-            let d = drow + x * 4;
-            out[d..d + 4].copy_from_slice(&src.data[s..s + 4]);
-        }
-    }
-    BgraFrame::from_vec(dw, dh, dw * 4, out).unwrap_or_else(|| src.clone())
 }
 
 fn monitor_work_area_for(pt: PhysicalPoint) -> PhysicalRect {
@@ -1451,15 +1545,19 @@ mod tests {
     }
 
     #[test]
-    fn longshot_preview_downsample_preserves_bounds() {
+    fn longshot_preview_thumbnail_zero_clone_preserves_bounds() {
+        let mut stitcher = LongShotStitcher::new(LongShotConfig::default());
         let big = BgraFrame::from_vec(
             800,
-            4000,
+            600,
             3200,
-            vec![128u8; 800 * 4000 * 4],
+            vec![128u8; 800 * 600 * 4],
         )
         .unwrap();
-        let small = downsample_preview(&big, 232, 1800);
+        let _ = stitcher.push_frame(&big).unwrap();
+        let small = stitcher
+            .build_preview_thumbnail(232, 1800)
+            .expect("thumbnail built without finalize clone");
         assert!(small.width <= 232 && small.height <= 1800);
         assert!(small.width > 0 && small.height > 0);
         let _ = RgbaColor::BRAND_BLUE;

@@ -7,7 +7,7 @@
 
 use crate::toolbar::{d2d_color, d2d_pt, to_local_rect};
 use core_types::annotation::{
-    format_serial_number, AnnotationId, AnnotationItem, AnnotationKind, AnnotationScene,
+    format_serial_number, AnnotationId, AnnotationKind, AnnotationScene,
     AnnotationToolKind, ArrowAnnotation, ArrowCommentOrientation, ArrowShape, AutoMosaicAnnotation,
     EndpointMarker, EraserAnnotation, EraserRegion, GeometryAnnotation, GeometryShape,
     HighlighterAnnotation, HighlighterBlend, HighlighterGeometry, LineCapStyle, LineDashStyle,
@@ -507,6 +507,51 @@ pub struct InlineTextEditRenderInfo<'a> {
 // Zero-Alloc Per-Monitor GPU Cache (`MonitorRenderCache`)
 // ============================================================================
 
+/// Zero-copy borrowed preview for an in-progress live annotation drag.
+///
+/// Eliminates ALL `Vec<PointF>` and `AnnotationKind` heap cloning on high-frequency `WM_MOUSEMOVE`
+/// events AND connects freehand strokes straight to the exact `live_tip` cursor pixel (zero EMA lag!).
+pub enum LivePreviewRef<'a> {
+    Pencil {
+        points: &'a [PointF],
+        live_tip: PointF,
+        smoothed: bool,
+        dash: LineDashStyle,
+        stroke_width: f32,
+        color: RgbaColor,
+        opacity: f32,
+    },
+    Polyline {
+        points: &'a [PointF],
+        live_tip: PointF,
+        smooth_curve: bool,
+        filled_polygon: bool,
+        dash: LineDashStyle,
+        join: LineJoinStyle,
+        cap: LineCapStyle,
+        start_marker: EndpointMarker,
+        end_marker: EndpointMarker,
+        stroke_width: f32,
+        color: RgbaColor,
+        opacity: f32,
+    },
+    MosaicBrush {
+        points: &'a [PointF],
+        live_tip: PointF,
+        width: f32,
+        effect: MosaicEffect,
+        strength: u8,
+    },
+    EraserBrush {
+        points: &'a [PointF],
+        live_tip: PointF,
+        width: f32,
+    },
+    /// Lightweight fixed-size annotations (Geometry, Arrow, Highlighter, SerialNumber,
+    /// MosaicRect, AutoMosaic, EraserRect, Spotlight, MagnifierCallout).
+    Owned(AnnotationKind),
+}
+
 pub enum CachedGpuAnnotation {
     Path {
         hash: u64,
@@ -556,6 +601,21 @@ pub struct MonitorRenderCache {
     pub crop_fx: Option<ID2D1Effect>,
     pub blur_fx: Option<ID2D1Effect>,
     pub blend_fx: Option<ID2D1Effect>,
+    /// Reusable per-monitor scratch GPU bitmaps eliminating per-mouse-move `CreateBitmap`
+    /// allocations during live GaussianBlur / Multiply Highlighter drags!
+    pub preview_blur_scratch: Option<(u32, u32, ID2D1Bitmap1)>,
+    pub preview_multiply_fg_scratch: Option<(u32, u32, ID2D1Bitmap1)>,
+    pub preview_multiply_base_scratch: Option<(u32, u32, ID2D1Bitmap1)>,
+    pub preview_multiply_out_scratch: Option<(u32, u32, ID2D1Bitmap1)>,
+    /// Cached `(hash, dst_local_rect, src_subrect_in_scratch)` for the active live preview.
+    pub preview_blur_roi: Option<(u64, D2D_RECT_F, D2D_RECT_F)>,
+    pub preview_multiply_roi: Option<(u64, D2D_RECT_F, D2D_RECT_F)>,
+    /// Telemetry counter tracking how many times scratch GPU bitmaps were allocated (for tests).
+    pub scratch_alloc_count: u32,
+    /// Cached DirectWrite layout for the actively edited text annotation (avoids rebuild on caret blink).
+    pub editing_text_cache: Option<(AnnotationId, u64, IDWriteTextLayout, DWRITE_TEXT_METRICS, usize)>,
+    /// Cached canonical `0..16` unit-space `ID2D1PathGeometry` for complex vector toolbar icons.
+    pub toolbar_icon_paths: HashMap<u8, ID2D1PathGeometry>,
     pub utf16_scratch: Vec<u16>,
 }
 
@@ -585,9 +645,63 @@ impl MonitorRenderCache {
                 crop_fx: None,
                 blur_fx: None,
                 blend_fx: None,
+                preview_blur_scratch: None,
+                preview_multiply_fg_scratch: None,
+                preview_multiply_base_scratch: None,
+                preview_multiply_out_scratch: None,
+                preview_blur_roi: None,
+                preview_multiply_roi: None,
+                scratch_alloc_count: 0,
+                editing_text_cache: None,
+                toolbar_icon_paths: HashMap::with_capacity(16),
                 utf16_scratch: Vec::with_capacity(256),
             })
         }
+    }
+
+    /// Ensure a reusable GPU target scratch bitmap has at least `(need_w, need_h)` pixels,
+    /// growing in 128px buckets so live drags perform **ZERO per-move GPU allocations**!
+    fn ensure_scratch_target_bitmap(
+        slot: &mut Option<(u32, u32, ID2D1Bitmap1)>,
+        alloc_counter: &mut u32,
+        d2d: &ID2D1DeviceContext,
+        need_w: u32,
+        need_h: u32,
+    ) -> windows::core::Result<ID2D1Bitmap1> {
+        let req_w = need_w.max(1);
+        let req_h = need_h.max(1);
+        if let Some((cap_w, cap_h, ref bmp)) = *slot {
+            if cap_w >= req_w && cap_h >= req_h {
+                return Ok(bmp.clone());
+            }
+        }
+        let (old_w, old_h) = slot.as_ref().map(|(w, h, _)| (*w, *h)).unwrap_or((0, 0));
+        let alloc_w = ((req_w.max(256) + 127) & !127).max(old_w);
+        let alloc_h = ((req_h.max(256) + 127) & !127).max(old_h);
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let bmp = unsafe {
+            d2d.CreateBitmap(
+                D2D_SIZE_U {
+                    width: alloc_w,
+                    height: alloc_h,
+                },
+                None,
+                0,
+                &props,
+            )?
+        };
+        *alloc_counter = alloc_counter.saturating_add(1);
+        *slot = Some((alloc_w, alloc_h, bmp.clone()));
+        Ok(bmp)
     }
 
     /// Mutate the cached scratch brush in ~5 ns (zero COM allocation!).
@@ -604,6 +718,8 @@ impl MonitorRenderCache {
         self.pixelate_tiles.clear();
         self.inpaint_patches.clear();
         self.history_override_bmp = None;
+        self.preview_blur_roi = None;
+        self.preview_multiply_roi = None;
         self.annot_cache.retain(|_, v| {
             !matches!(
                 v,
@@ -820,7 +936,7 @@ pub fn prepare_scene_gpu_caches(
     monitor: &MonitorInfo,
     sel: PhysicalRect,
     scene: &AnnotationScene,
-    preview_item: Option<&AnnotationKind>,
+    preview_item: Option<&LivePreviewRef<'_>>,
     history_override: Option<(u64, &RgbaFrame)>,
 ) {
     if sel.is_empty() || !sel.intersects(monitor.bounds) {
@@ -894,19 +1010,8 @@ pub fn prepare_scene_gpu_caches(
 
     let mut target_switched = false;
 
-    // Collect committed items + optional preview item
-    let preview_wrapped = preview_item.map(|k| AnnotationItem {
-        id: u64::MAX,
-        visible: true,
-        kind: k.clone(),
-    });
-    let iter = scene
-        .items
-        .iter()
-        .filter(|it| it.visible)
-        .chain(preview_wrapped.iter());
-
-    for item in iter {
+    // 2. Committed scene items (ZERO cloning!)
+    for item in scene.items.iter().filter(|it| it.visible) {
         match &item.kind {
             AnnotationKind::Mosaic(m) => {
                 match m.effect {
@@ -1067,7 +1172,7 @@ pub fn prepare_scene_gpu_caches(
                                 roi_src,
                                 src_offset_x,
                                 src_offset_y,
-                                &cache.scratch_brush,
+                                cache,
                             )
                         } {
                             target_switched = true;
@@ -1101,6 +1206,225 @@ pub fn prepare_scene_gpu_caches(
                     {
                         target_switched = true;
                         cache.watermark_cache = Some((hash, bmp, brush));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Live Preview offscreen prep using REUSABLE per-monitor scratch GPU bitmaps (0 alloc/move!)
+    if let Some(prev) = preview_item {
+        match prev {
+            LivePreviewRef::MosaicBrush {
+                points,
+                live_tip,
+                width,
+                effect,
+                strength,
+            } => match effect {
+                MosaicEffect::Pixelate => {
+                    let key = (*strength, sel);
+                    if !cache.pixelate_tiles.contains_key(&key) {
+                        if let Ok(tile) = unsafe {
+                            build_pixelate_tile_gpu(d2d, &src_bmp, src_bounds, *strength)
+                        } {
+                            target_switched = true;
+                            cache.pixelate_tiles.insert(key, tile);
+                        }
+                    }
+                }
+                MosaicEffect::GaussianBlur => {
+                    let bbox = points_bounds_with_tip(points, Some(*live_tip), *width + 4.0);
+                    let hash = hash_preview_blur_brush(points, *live_tip, *width, *strength, sel, source_is_history);
+                    let cached_ok = cache
+                        .preview_blur_roi
+                        .as_ref()
+                        .is_some_and(|(h, _, _)| *h == hash);
+                    if !cached_ok && bbox.width >= 1.0 && bbox.height >= 1.0 && cache.ensure_blur_effects(d2d) {
+                        let roi_src = D2D_RECT_F {
+                            left: (bbox.x + src_offset_x).clamp(0.0, src_max_w),
+                            top: (bbox.y + src_offset_y).clamp(0.0, src_max_h),
+                            right: (bbox.right() + src_offset_x).clamp(0.0, src_max_w),
+                            bottom: (bbox.bottom() + src_offset_y).clamp(0.0, src_max_h),
+                        };
+                        if roi_src.right - roi_src.left >= 1.0 && roi_src.bottom - roi_src.top >= 1.0 {
+                            let crop_fx = cache.crop_fx.as_ref().unwrap().clone();
+                            let blur_fx = cache.blur_fx.as_ref().unwrap().clone();
+                            if let Ok((src_r, sub_r)) = unsafe {
+                                render_gaussian_blur_roi_into_scratch(
+                                    d2d, &crop_fx, &blur_fx, &src_bmp, roi_src, src_max_w,
+                                    src_max_h, *strength, cache,
+                                )
+                            } {
+                                target_switched = true;
+                                let local_dst = D2D_RECT_F {
+                                    left: src_r.left - src_offset_x,
+                                    top: src_r.top - src_offset_y,
+                                    right: src_r.right - src_offset_x,
+                                    bottom: src_r.bottom - src_offset_y,
+                                };
+                                cache.preview_blur_roi = Some((hash, local_dst, sub_r));
+                            }
+                        }
+                    }
+                }
+                MosaicEffect::SolidFill { .. } | MosaicEffect::SmartErase => {}
+            },
+            LivePreviewRef::Owned(AnnotationKind::Mosaic(m)) => match m.effect {
+                MosaicEffect::Pixelate => {
+                    let key = (m.strength, sel);
+                    if !cache.pixelate_tiles.contains_key(&key) {
+                        if let Ok(tile) = unsafe {
+                            build_pixelate_tile_gpu(d2d, &src_bmp, src_bounds, m.strength)
+                        } {
+                            target_switched = true;
+                            cache.pixelate_tiles.insert(key, tile);
+                        }
+                    }
+                }
+                MosaicEffect::GaussianBlur => {
+                    let hash = hash_mosaic_blur(m, sel, source_is_history);
+                    let cached_ok = cache
+                        .preview_blur_roi
+                        .as_ref()
+                        .is_some_and(|(h, _, _)| *h == hash);
+                    if !cached_ok {
+                        if let Some(roi_local) = mosaic_region_bbox(&m.region) {
+                            let roi_src = D2D_RECT_F {
+                                left: (roi_local.x + src_offset_x).clamp(0.0, src_max_w),
+                                top: (roi_local.y + src_offset_y).clamp(0.0, src_max_h),
+                                right: (roi_local.right() + src_offset_x).clamp(0.0, src_max_w),
+                                bottom: (roi_local.bottom() + src_offset_y).clamp(0.0, src_max_h),
+                            };
+                            if roi_src.right - roi_src.left >= 1.0
+                                && roi_src.bottom - roi_src.top >= 1.0
+                                && cache.ensure_blur_effects(d2d)
+                            {
+                                let crop_fx = cache.crop_fx.as_ref().unwrap().clone();
+                                let blur_fx = cache.blur_fx.as_ref().unwrap().clone();
+                                if let Ok((src_r, sub_r)) = unsafe {
+                                    render_gaussian_blur_roi_into_scratch(
+                                        d2d, &crop_fx, &blur_fx, &src_bmp, roi_src, src_max_w,
+                                        src_max_h, m.strength, cache,
+                                    )
+                                } {
+                                    target_switched = true;
+                                    let local_dst = D2D_RECT_F {
+                                        left: src_r.left - src_offset_x,
+                                        top: src_r.top - src_offset_y,
+                                        right: src_r.right - src_offset_x,
+                                        bottom: src_r.bottom - src_offset_y,
+                                    };
+                                    cache.preview_blur_roi = Some((hash, local_dst, sub_r));
+                                }
+                            }
+                        }
+                    }
+                }
+                MosaicEffect::SolidFill { .. } | MosaicEffect::SmartErase => {}
+            },
+            LivePreviewRef::Owned(AnnotationKind::AutoMosaic(am)) => {
+                if am.detections.iter().any(|d| d.masked) {
+                    match am.effect {
+                        MosaicEffect::Pixelate => {
+                            let key = (am.strength, sel);
+                            if !cache.pixelate_tiles.contains_key(&key) {
+                                if let Ok(tile) = unsafe {
+                                    build_pixelate_tile_gpu(d2d, &src_bmp, src_bounds, am.strength)
+                                } {
+                                    target_switched = true;
+                                    cache.pixelate_tiles.insert(key, tile);
+                                }
+                            }
+                        }
+                        MosaicEffect::GaussianBlur => {
+                            let hash = hash_auto_mosaic_blur(am, sel, source_is_history);
+                            let cached_ok = cache
+                                .preview_blur_roi
+                                .as_ref()
+                                .is_some_and(|(h, _, _)| *h == hash);
+                            if !cached_ok {
+                                let union = am
+                                    .detections
+                                    .iter()
+                                    .filter(|d| d.masked)
+                                    .fold(RectF::default(), |acc, d| acc.union(d.bounds));
+                                if union.width >= 1.0
+                                    && union.height >= 1.0
+                                    && cache.ensure_blur_effects(d2d)
+                                {
+                                    let roi_src = D2D_RECT_F {
+                                        left: (union.x + src_offset_x).clamp(0.0, src_max_w),
+                                        top: (union.y + src_offset_y).clamp(0.0, src_max_h),
+                                        right: (union.right() + src_offset_x).clamp(0.0, src_max_w),
+                                        bottom: (union.bottom() + src_offset_y).clamp(0.0, src_max_h),
+                                    };
+                                    let crop_fx = cache.crop_fx.as_ref().unwrap().clone();
+                                    let blur_fx = cache.blur_fx.as_ref().unwrap().clone();
+                                    if let Ok((src_r, sub_r)) = unsafe {
+                                        render_gaussian_blur_roi_into_scratch(
+                                            d2d, &crop_fx, &blur_fx, &src_bmp, roi_src, src_max_w,
+                                            src_max_h, am.strength, cache,
+                                        )
+                                    } {
+                                        target_switched = true;
+                                        let local_dst = D2D_RECT_F {
+                                            left: src_r.left - src_offset_x,
+                                            top: src_r.top - src_offset_y,
+                                            right: src_r.right - src_offset_x,
+                                            bottom: src_r.bottom - src_offset_y,
+                                        };
+                                        cache.preview_blur_roi = Some((hash, local_dst, sub_r));
+                                    }
+                                }
+                            }
+                        }
+                        MosaicEffect::SolidFill { .. } | MosaicEffect::SmartErase => {}
+                    }
+                }
+            }
+            LivePreviewRef::Owned(AnnotationKind::Highlighter(hl))
+                if hl.blend == HighlighterBlend::Multiply =>
+            {
+                let hash = hash_highlighter(hl, sel, source_is_history);
+                let cached_ok = cache
+                    .preview_multiply_roi
+                    .as_ref()
+                    .is_some_and(|(h, _, _)| *h == hash);
+                if !cached_ok && cache.ensure_blend_effects(d2d) {
+                    let bbox = highlighter_bbox(hl);
+                    let roi_src = D2D_RECT_F {
+                        left: (bbox.x + src_offset_x).clamp(0.0, src_max_w),
+                        top: (bbox.y + src_offset_y).clamp(0.0, src_max_h),
+                        right: (bbox.right() + src_offset_x).clamp(0.0, src_max_w),
+                        bottom: (bbox.bottom() + src_offset_y).clamp(0.0, src_max_h),
+                    };
+                    if roi_src.right - roi_src.left >= 1.0 && roi_src.bottom - roi_src.top >= 1.0 {
+                        let crop_fx = cache.crop_fx.as_ref().unwrap().clone();
+                        let blend_fx = cache.blend_fx.as_ref().unwrap().clone();
+                        if let Ok((src_r, sub_r)) = unsafe {
+                            render_multiply_highlighter_roi_into_scratch(
+                                d2d,
+                                &crop_fx,
+                                &blend_fx,
+                                &src_bmp,
+                                hl,
+                                roi_src,
+                                src_offset_x,
+                                src_offset_y,
+                                cache,
+                            )
+                        } {
+                            target_switched = true;
+                            let local_dst = D2D_RECT_F {
+                                left: src_r.left - src_offset_x,
+                                top: src_r.top - src_offset_y,
+                                right: src_r.right - src_offset_x,
+                                bottom: src_r.bottom - src_offset_y,
+                            };
+                            cache.preview_multiply_roi = Some((hash, local_dst, sub_r));
+                        }
                     }
                 }
             }
@@ -1330,122 +1654,186 @@ unsafe fn build_gaussian_blur_roi_gpu(
     Ok((src_rect, cached_roi))
 }
 
-/// True GPU Multiply blend for a single Highlighter strictly over its tight AABB.
+/// Render Gaussian Blur ROI directly into the per-monitor reusable scratch GPU bitmap
+/// (ZERO per-mouse-move `CreateBitmap` allocations during live preview drags!).
 #[allow(clippy::too_many_arguments)]
-unsafe fn build_multiply_highlighter_roi_gpu(
+unsafe fn render_gaussian_blur_roi_into_scratch(
     d2d: &ID2D1DeviceContext,
     crop_fx: &ID2D1Effect,
-    blend_fx: &ID2D1Effect,
+    blur_fx: &ID2D1Effect,
     src_bitmap: &ID2D1Bitmap1,
-    hl: &HighlighterAnnotation,
     roi_src: D2D_RECT_F,
-    src_offset_x: f32,
-    src_offset_y: f32,
-    scratch_brush: &ID2D1SolidColorBrush,
-) -> windows::core::Result<(D2D_RECT_F, ID2D1Bitmap1)> {
+    max_w: f32,
+    max_h: f32,
+    strength: u8,
+    cache: &mut MonitorRenderCache,
+) -> windows::core::Result<(D2D_RECT_F, D2D_RECT_F)> {
+    let sigma = 1.0 + (strength.clamp(1, 100) as f32 / 100.0) * 16.0;
+    let pad = (sigma * 3.0).ceil().min(48.0);
+    let padded = D2D_RECT_F {
+        left: (roi_src.left - pad).floor().max(0.0),
+        top: (roi_src.top - pad).floor().max(0.0),
+        right: (roi_src.right + pad).ceil().min(max_w),
+        bottom: (roi_src.bottom + pad).ceil().min(max_h),
+    };
     let out_x = roi_src.left.floor().max(0.0);
     let out_y = roi_src.top.floor().max(0.0);
-    let out_w = (roi_src.right.ceil() - out_x).max(1.0) as u32;
-    let out_h = (roi_src.bottom.ceil() - out_y).max(1.0) as u32;
+    let out_w = (roi_src.right.ceil() - out_x).clamp(1.0, max_w.max(1.0)) as u32;
+    let out_h = (roi_src.bottom.ceil() - out_y).clamp(1.0, max_h.max(1.0)) as u32;
+
+    let crop_vec: [f32; 4] = [padded.left, padded.top, padded.right, padded.bottom];
+    let src_img: ID2D1Image = src_bitmap.cast()?;
+    unsafe {
+        crop_fx.SetInput(0, &src_img, true);
+        crop_fx.SetValue(
+            D2D1_CROP_PROP_RECT.0 as u32,
+            D2D1_PROPERTY_TYPE_VECTOR4,
+            as_raw_bytes(&crop_vec),
+        )?;
+        let crop_out = crop_fx.GetOutput()?;
+        blur_fx.SetInput(0, &crop_out, true);
+        blur_fx.SetValue(
+            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+            D2D1_PROPERTY_TYPE_FLOAT,
+            &sigma.to_ne_bytes(),
+        )?;
+        blur_fx.SetValue(
+            D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+            D2D1_PROPERTY_TYPE_ENUM,
+            &(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32).to_ne_bytes(),
+        )?;
+        blur_fx.SetValue(
+            D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+            D2D1_PROPERTY_TYPE_ENUM,
+            &1u32.to_ne_bytes(),
+        )?;
+    }
+
+    let scratch_bmp = MonitorRenderCache::ensure_scratch_target_bitmap(
+        &mut cache.preview_blur_scratch,
+        &mut cache.scratch_alloc_count,
+        d2d,
+        out_w,
+        out_h,
+    )?;
     let src_rect = D2D_RECT_F {
         left: out_x,
         top: out_y,
         right: out_x + out_w as f32,
         bottom: out_y + out_h as f32,
     };
-
-    let props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0,
-        dpiY: 96.0,
-        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-        colorContext: ManuallyDrop::new(None),
+    let sub_rect = D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: out_w as f32,
+        bottom: out_h as f32,
     };
-    let fg_bmp = unsafe {
-        d2d.CreateBitmap(
-            D2D_SIZE_U {
-                width: out_w,
-                height: out_h,
-            },
-            None,
-            0,
-            &props,
-        )?
-    };
-    let out_bmp = unsafe {
-        d2d.CreateBitmap(
-            D2D_SIZE_U {
-                width: out_w,
-                height: out_h,
-            },
-            None,
-            0,
-            &props,
-        )?
-    };
-
-    // Pass 1: draw highlighter shape into tight fg_bmp (local to src_rect)
+    let blur_img = unsafe { blur_fx.GetOutput()? };
     unsafe {
-        d2d.SetTarget(&fg_bmp);
+        d2d.SetTarget(&scratch_bmp);
         d2d.BeginDraw();
-        d2d.SetTransform(&to_d2d_mat!(mat_translate(
-            src_offset_x - out_x,
-            src_offset_y - out_y
-        )));
+        d2d.SetTransform(&to_d2d_mat!(mat_identity()));
+        d2d.PushAxisAlignedClip(&sub_rect, D2D1_ANTIALIAS_MODE_ALIASED);
         d2d.Clear(Some(&D2D1_COLOR_F {
             r: 0.0,
             g: 0.0,
             b: 0.0,
             a: 0.0,
         }));
-        scratch_brush.SetColor(&d2d_color(hl.color, hl.opacity));
+        let origin = d2d_pt!(0.0, 0.0);
+        d2d.DrawImage(
+            &blur_img,
+            Some(&origin),
+            Some(&src_rect),
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+        );
+        d2d.PopAxisAlignedClip();
+        let _ = d2d.EndDraw(None, None);
+    }
+    Ok((src_rect, sub_rect))
+}
+
+/// Shared multiply-highlighter GPU pass writing into `out_bmp` using reusable `fg`/`base` scratch bitmaps.
+#[allow(clippy::too_many_arguments)]
+unsafe fn execute_multiply_highlighter_gpu(
+    d2d: &ID2D1DeviceContext,
+    blend_fx: &ID2D1Effect,
+    src_bitmap: &ID2D1Bitmap1,
+    hl: &HighlighterAnnotation,
+    src_rect: D2D_RECT_F,
+    out_w: u32,
+    out_h: u32,
+    src_offset_x: f32,
+    src_offset_y: f32,
+    out_bmp: &ID2D1Bitmap1,
+    cache: &mut MonitorRenderCache,
+) -> windows::core::Result<()> {
+    let fg_bmp = MonitorRenderCache::ensure_scratch_target_bitmap(
+        &mut cache.preview_multiply_fg_scratch,
+        &mut cache.scratch_alloc_count,
+        d2d,
+        out_w,
+        out_h,
+    )?;
+    let base_roi = MonitorRenderCache::ensure_scratch_target_bitmap(
+        &mut cache.preview_multiply_base_scratch,
+        &mut cache.scratch_alloc_count,
+        d2d,
+        out_w,
+        out_h,
+    )?;
+    let out_x = src_rect.left;
+    let out_y = src_rect.top;
+    let dst0 = D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: out_w as f32,
+        bottom: out_h as f32,
+    };
+
+    // Pass 1: draw highlighter shape into reusable fg_bmp (clipped strictly to dst0)
+    unsafe {
+        d2d.SetTarget(&fg_bmp);
+        d2d.BeginDraw();
+        d2d.SetTransform(&to_d2d_mat!(mat_identity()));
+        d2d.PushAxisAlignedClip(&dst0, D2D1_ANTIALIAS_MODE_ALIASED);
+        d2d.Clear(Some(&D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }));
+        d2d.SetTransform(&to_d2d_mat!(mat_translate(
+            src_offset_x - out_x,
+            src_offset_y - out_y
+        )));
+        cache.scratch_brush.SetColor(&d2d_color(hl.color, hl.opacity));
         match hl.geometry {
             HighlighterGeometry::Line { start, end } => {
                 d2d.DrawLine(
                     d2d_pt!(start.x, start.y),
                     d2d_pt!(end.x, end.y),
-                    scratch_brush,
+                    &cache.scratch_brush,
                     hl.stroke_width.max(2.0),
                     None,
                 );
             }
             HighlighterGeometry::Rect(r) => {
-                d2d.FillRectangle(&rectf_to_d2d(r), scratch_brush);
+                d2d.FillRectangle(&rectf_to_d2d(r), &cache.scratch_brush);
             }
         }
+        d2d.SetTransform(&to_d2d_mat!(mat_identity()));
+        d2d.PopAxisAlignedClip();
         let _ = d2d.EndDraw(None, None);
     }
 
-    // Pass 2: compose cropped base bitmap with fg_bmp via D2D1_BLEND_MODE_MULTIPLY
-    let crop_vec: [f32; 4] = [src_rect.left, src_rect.top, src_rect.right, src_rect.bottom];
-    let src_img: ID2D1Image = src_bitmap.cast()?;
-    let fg_img: ID2D1Image = fg_bmp.cast()?;
+    // Pass 2: blit cropped base ROI into reusable base_roi at (0,0..out_w,out_h)
     unsafe {
-        // Normalize base crop onto (0,0..out_w,out_h) via a fast blit into a temp? No:
-        // crop_fx preserves coordinates at (out_x, out_y), so translate blend_fx or draw crop into out_bmp first!
-        // Better: copy base ROI to base_roi_bmp at (0,0) so both inputs align pixel-for-pixel at (0,0)!
-        let _ = crop_vec;
-        let base_roi = d2d.CreateBitmap(
-            D2D_SIZE_U {
-                width: out_w,
-                height: out_h,
-            },
-            None,
-            0,
-            &props,
-        )?;
         d2d.SetTarget(&base_roi);
         d2d.BeginDraw();
         d2d.SetTransform(&to_d2d_mat!(mat_identity()));
-        let dst0 = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: out_w as f32,
-            bottom: out_h as f32,
-        };
+        d2d.PushAxisAlignedClip(&dst0, D2D1_ANTIALIAS_MODE_ALIASED);
         d2d.DrawBitmap(
             src_bitmap,
             Some(&dst0),
@@ -1454,11 +1842,11 @@ unsafe fn build_multiply_highlighter_roi_gpu(
             Some(&src_rect),
             None,
         );
+        d2d.PopAxisAlignedClip();
         let _ = d2d.EndDraw(None, None);
 
         let base_img: ID2D1Image = base_roi.cast()?;
-        let _ = crop_fx;
-        let _ = src_img;
+        let fg_img: ID2D1Image = fg_bmp.cast()?;
         blend_fx.SetInput(0, &base_img, true);
         blend_fx.SetInput(1, &fg_img, true);
         blend_fx.SetValue(
@@ -1468,9 +1856,10 @@ unsafe fn build_multiply_highlighter_roi_gpu(
         )?;
         let blended_img = blend_fx.GetOutput()?;
 
-        d2d.SetTarget(&out_bmp);
+        d2d.SetTarget(out_bmp);
         d2d.BeginDraw();
         d2d.SetTransform(&to_d2d_mat!(mat_identity()));
+        d2d.PushAxisAlignedClip(&dst0, D2D1_ANTIALIAS_MODE_ALIASED);
         d2d.Clear(Some(&D2D1_COLOR_F {
             r: 0.0,
             g: 0.0,
@@ -1485,10 +1874,127 @@ unsafe fn build_multiply_highlighter_roi_gpu(
             D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
             D2D1_COMPOSITE_MODE_SOURCE_OVER,
         );
+        d2d.PopAxisAlignedClip();
         let _ = d2d.EndDraw(None, None);
     }
+    Ok(())
+}
 
+/// True GPU Multiply blend for a committed Highlighter strictly over its tight AABB.
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_multiply_highlighter_roi_gpu(
+    d2d: &ID2D1DeviceContext,
+    _crop_fx: &ID2D1Effect,
+    blend_fx: &ID2D1Effect,
+    src_bitmap: &ID2D1Bitmap1,
+    hl: &HighlighterAnnotation,
+    roi_src: D2D_RECT_F,
+    src_offset_x: f32,
+    src_offset_y: f32,
+    cache: &mut MonitorRenderCache,
+) -> windows::core::Result<(D2D_RECT_F, ID2D1Bitmap1)> {
+    let out_x = roi_src.left.floor().max(0.0);
+    let out_y = roi_src.top.floor().max(0.0);
+    let out_w = (roi_src.right.ceil() - out_x).max(1.0) as u32;
+    let out_h = (roi_src.bottom.ceil() - out_y).max(1.0) as u32;
+    let src_rect = D2D_RECT_F {
+        left: out_x,
+        top: out_y,
+        right: out_x + out_w as f32,
+        bottom: out_y + out_h as f32,
+    };
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        colorContext: ManuallyDrop::new(None),
+    };
+    let out_bmp = unsafe {
+        d2d.CreateBitmap(
+            D2D_SIZE_U {
+                width: out_w,
+                height: out_h,
+            },
+            None,
+            0,
+            &props,
+        )?
+    };
+    unsafe {
+        execute_multiply_highlighter_gpu(
+            d2d,
+            blend_fx,
+            src_bitmap,
+            hl,
+            src_rect,
+            out_w,
+            out_h,
+            src_offset_x,
+            src_offset_y,
+            &out_bmp,
+            cache,
+        )?;
+    }
     Ok((src_rect, out_bmp))
+}
+
+/// True GPU Multiply blend for a LIVE-PREVIEW Highlighter using ONLY reusable scratch GPU bitmaps
+/// (ZERO `CreateBitmap` allocations per mouse move!).
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_multiply_highlighter_roi_into_scratch(
+    d2d: &ID2D1DeviceContext,
+    _crop_fx: &ID2D1Effect,
+    blend_fx: &ID2D1Effect,
+    src_bitmap: &ID2D1Bitmap1,
+    hl: &HighlighterAnnotation,
+    roi_src: D2D_RECT_F,
+    src_offset_x: f32,
+    src_offset_y: f32,
+    cache: &mut MonitorRenderCache,
+) -> windows::core::Result<(D2D_RECT_F, D2D_RECT_F)> {
+    let out_x = roi_src.left.floor().max(0.0);
+    let out_y = roi_src.top.floor().max(0.0);
+    let out_w = (roi_src.right.ceil() - out_x).max(1.0) as u32;
+    let out_h = (roi_src.bottom.ceil() - out_y).max(1.0) as u32;
+    let src_rect = D2D_RECT_F {
+        left: out_x,
+        top: out_y,
+        right: out_x + out_w as f32,
+        bottom: out_y + out_h as f32,
+    };
+    let sub_rect = D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: out_w as f32,
+        bottom: out_h as f32,
+    };
+    let out_bmp = MonitorRenderCache::ensure_scratch_target_bitmap(
+        &mut cache.preview_multiply_out_scratch,
+        &mut cache.scratch_alloc_count,
+        d2d,
+        out_w,
+        out_h,
+    )?;
+    unsafe {
+        execute_multiply_highlighter_gpu(
+            d2d,
+            blend_fx,
+            src_bitmap,
+            hl,
+            src_rect,
+            out_w,
+            out_h,
+            src_offset_x,
+            src_offset_y,
+            &out_bmp,
+            cache,
+        )?;
+    }
+    Ok((src_rect, sub_rect))
 }
 
 /// Build a cached watermark stamp `ID2D1Bitmap1` + wrap `ID2D1BitmapBrush1` once per watermark change.
@@ -1642,7 +2148,7 @@ pub fn render_scene_gpu(
     sel: PhysicalRect,
     sel_clip_geo: Option<&ID2D1Geometry>,
     scene: &AnnotationScene,
-    preview_item: Option<&AnnotationKind>,
+    preview_item: Option<&LivePreviewRef<'_>>,
     drop_shadow: bool,
     inline_text_edit: Option<&InlineTextEditRenderInfo<'_>>,
 ) {
@@ -1695,24 +2201,13 @@ pub fn render_scene_gpu(
                 _ => None,
             })
             .collect();
-        if let Some(AnnotationKind::Spotlight(sp)) = preview_item {
+        if let Some(LivePreviewRef::Owned(AnnotationKind::Spotlight(sp))) = preview_item {
             all_spotlights.push(sp);
         }
         let mut spotlights_rendered = false;
 
-        let preview_wrapped = preview_item.map(|k| AnnotationItem {
-            id: u64::MAX,
-            visible: true,
-            kind: k.clone(),
-        });
-        let items_iter = scene
-            .items
-            .iter()
-            .filter(|it| it.visible)
-            .chain(preview_wrapped.iter());
-
-        for item in items_iter {
-            let is_preview = item.id == u64::MAX;
+        // 2a. Render committed scene items (ZERO cloning!)
+        for item in scene.items.iter().filter(|it| it.visible) {
             match &item.kind {
                 AnnotationKind::Geometry(g) => {
                     draw_geometry_gpu(d2d, factory, cache, sel_offset, g, drop_shadow);
@@ -1727,10 +2222,10 @@ pub fn render_scene_gpu(
                     draw_serial_gpu(d2d, factory, dwrite, cache, item.id, sn, drop_shadow);
                 }
                 AnnotationKind::Pencil(p) => {
-                    draw_pencil_gpu(d2d, factory, cache, item.id, is_preview, p);
+                    draw_pencil_gpu(d2d, factory, cache, item.id, false, p);
                 }
                 AnnotationKind::Highlighter(hl) => {
-                    draw_highlighter_gpu(d2d, cache, item.id, hl);
+                    draw_highlighter_gpu(d2d, cache, item.id, false, hl);
                 }
                 AnnotationKind::Mosaic(m) => {
                     draw_mosaic_gpu(
@@ -1738,13 +2233,13 @@ pub fn render_scene_gpu(
                         factory,
                         cache,
                         item.id,
-                        is_preview,
+                        false,
                         sel,
                         m,
                     );
                 }
                 AnnotationKind::AutoMosaic(am) => {
-                    draw_auto_mosaic_gpu(d2d, factory, cache, item.id, sel, am);
+                    draw_auto_mosaic_gpu(d2d, factory, cache, item.id, false, sel, am);
                 }
                 AnnotationKind::Text(t) => {
                     let edit_info = inline_text_edit.filter(|e| e.editing_id == item.id);
@@ -1766,7 +2261,7 @@ pub fn render_scene_gpu(
                         factory,
                         cache,
                         item.id,
-                        is_preview,
+                        false,
                         frozen_bitmap,
                         sel,
                         mon_origin,
@@ -1794,7 +2289,176 @@ pub fn render_scene_gpu(
                     draw_watermark_gpu(d2d, cache, sel, wm);
                 }
             }
-            // Guarantee selection-local transform after every item
+            unsafe {
+                d2d.SetTransform(&to_d2d_mat!(sel_offset));
+            }
+        }
+
+        // 2b. Render active live-drag preview directly from zero-copy borrow (0 Vec<PointF> clone!)
+        if let Some(prev) = preview_item {
+            match prev {
+                LivePreviewRef::Pencil {
+                    points,
+                    live_tip,
+                    smoothed,
+                    dash,
+                    stroke_width,
+                    color,
+                    opacity,
+                } => {
+                    draw_pencil_live_gpu(
+                        d2d,
+                        factory,
+                        cache,
+                        points,
+                        *live_tip,
+                        *smoothed,
+                        *dash,
+                        *stroke_width,
+                        *color,
+                        *opacity,
+                    );
+                }
+                LivePreviewRef::Polyline {
+                    points,
+                    live_tip,
+                    smooth_curve,
+                    filled_polygon,
+                    dash,
+                    join,
+                    cap,
+                    start_marker,
+                    end_marker,
+                    stroke_width,
+                    color,
+                    opacity,
+                } => {
+                    draw_polyline_live_gpu(
+                        d2d,
+                        factory,
+                        cache,
+                        points,
+                        *live_tip,
+                        *smooth_curve,
+                        *filled_polygon,
+                        *dash,
+                        *join,
+                        *cap,
+                        *start_marker,
+                        *end_marker,
+                        *stroke_width,
+                        *color,
+                        *opacity,
+                    );
+                }
+                LivePreviewRef::MosaicBrush {
+                    points,
+                    live_tip,
+                    width,
+                    effect,
+                    strength,
+                } => {
+                    draw_mosaic_brush_live_gpu(
+                        d2d,
+                        factory,
+                        cache,
+                        sel,
+                        points,
+                        *live_tip,
+                        *width,
+                        *effect,
+                        *strength,
+                    );
+                }
+                LivePreviewRef::EraserBrush {
+                    points,
+                    live_tip,
+                    width,
+                } => {
+                    draw_eraser_brush_live_gpu(
+                        d2d,
+                        factory,
+                        cache,
+                        frozen_bitmap,
+                        sel,
+                        mon_origin,
+                        points,
+                        *live_tip,
+                        *width,
+                    );
+                }
+                LivePreviewRef::Owned(kind) => match kind {
+                    AnnotationKind::Geometry(g) => {
+                        draw_geometry_gpu(d2d, factory, cache, sel_offset, g, drop_shadow);
+                    }
+                    AnnotationKind::Polyline(p) => {
+                        draw_polyline_gpu(d2d, factory, cache, u64::MAX, p);
+                    }
+                    AnnotationKind::Arrow(a) => {
+                        draw_arrow_gpu(d2d, factory, dwrite, cache, sel_offset, a, drop_shadow);
+                    }
+                    AnnotationKind::SerialNumber(sn) => {
+                        draw_serial_gpu(d2d, factory, dwrite, cache, u64::MAX, sn, drop_shadow);
+                    }
+                    AnnotationKind::Pencil(p) => {
+                        draw_pencil_gpu(d2d, factory, cache, u64::MAX, true, p);
+                    }
+                    AnnotationKind::Highlighter(hl) => {
+                        draw_highlighter_gpu(d2d, cache, u64::MAX, true, hl);
+                    }
+                    AnnotationKind::Mosaic(m) => {
+                        draw_mosaic_gpu(d2d, factory, cache, u64::MAX, true, sel, m);
+                    }
+                    AnnotationKind::AutoMosaic(am) => {
+                        draw_auto_mosaic_gpu(d2d, factory, cache, u64::MAX, true, sel, am);
+                    }
+                    AnnotationKind::Text(t) => {
+                        draw_text_gpu(
+                            d2d,
+                            factory,
+                            dwrite,
+                            cache,
+                            u64::MAX,
+                            sel_offset,
+                            t,
+                            drop_shadow,
+                            None,
+                        );
+                    }
+                    AnnotationKind::Eraser(er) => {
+                        draw_eraser_gpu(
+                            d2d,
+                            factory,
+                            cache,
+                            u64::MAX,
+                            true,
+                            frozen_bitmap,
+                            sel,
+                            mon_origin,
+                            er,
+                        );
+                    }
+                    AnnotationKind::Spotlight(_) => {
+                        if !spotlights_rendered && !all_spotlights.is_empty() {
+                            draw_spotlights_union_gpu(d2d, factory, cache, sel, &all_spotlights);
+                        }
+                    }
+                    AnnotationKind::MagnifierCallout(mc) => {
+                        draw_magnifier_callout_gpu(
+                            d2d,
+                            factory,
+                            cache,
+                            frozen_bitmap,
+                            sel,
+                            mon_origin,
+                            mc,
+                        );
+                    }
+                    AnnotationKind::Watermark(wm) => {
+                        draw_watermark_gpu(d2d, cache, sel, wm);
+                    }
+                },
+            }
             unsafe {
                 d2d.SetTransform(&to_d2d_mat!(sel_offset));
             }
@@ -2152,6 +2816,60 @@ fn draw_polyline_gpu(
             p.color,
             p.opacity,
         );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_polyline_live_gpu(
+    d2d: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    cache: &mut MonitorRenderCache,
+    points: &[PointF],
+    live_tip: PointF,
+    smooth_curve: bool,
+    filled_polygon: bool,
+    dash: LineDashStyle,
+    join: LineJoinStyle,
+    cap: LineCapStyle,
+    start_marker: EndpointMarker,
+    end_marker: EndpointMarker,
+    stroke_width: f32,
+    color: RgbaColor,
+    opacity: f32,
+) {
+    if points.is_empty() || opacity <= 0.001 {
+        return;
+    }
+    let Some(path) = build_ink_path_with_tip(factory, points, Some(live_tip), smooth_curve) else {
+        return;
+    };
+    let stroke_style = cache.get_stroke_style(factory, dash, cap, join);
+    let ss_ref: Option<&ID2D1StrokeStyle> = stroke_style.as_deref();
+    let sw = stroke_width.max(1.0);
+    let brush = cache.brush(color, opacity);
+    unsafe {
+        if filled_polygon && points.len() >= 3 {
+            d2d.FillGeometry(&path, brush, None);
+        } else {
+            d2d.DrawGeometry(&path, brush, sw, ss_ref);
+        }
+    }
+    if start_marker != EndpointMarker::None && points.len() >= 2 {
+        let dir = unit_vec(points[0].x - points[1].x, points[0].y - points[1].y);
+        draw_endpoint_marker_gpu(d2d, factory, cache, points[0], dir, start_marker, sw, color, opacity);
+    }
+    if end_marker != EndpointMarker::None {
+        if let Some(&prev) = points.last() {
+            let base = if prev.distance_to(live_tip) > 0.5 {
+                prev
+            } else if points.len() >= 2 {
+                points[points.len() - 2]
+            } else {
+                prev
+            };
+            let dir = unit_vec(live_tip.x - base.x, live_tip.y - base.y);
+            draw_endpoint_marker_gpu(d2d, factory, cache, live_tip, dir, end_marker, sw, color, opacity);
+        }
     }
 }
 
@@ -2952,12 +3670,75 @@ fn draw_pencil_gpu(
     }
 }
 
+/// Zero-copy live Pencil preview drawing smoothed interior points PLUS a crisp live segment
+/// straight to the exact `live_tip` cursor pixel (zero EMA tip lag, zero `Vec<PointF>` clone!).
+#[allow(clippy::too_many_arguments)]
+fn draw_pencil_live_gpu(
+    d2d: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    cache: &mut MonitorRenderCache,
+    points: &[PointF],
+    live_tip: PointF,
+    smoothed: bool,
+    dash: LineDashStyle,
+    stroke_width: f32,
+    color: RgbaColor,
+    opacity: f32,
+) {
+    if points.is_empty() || opacity <= 0.001 {
+        return;
+    }
+    let sw = stroke_width.max(1.0);
+    if points.len() == 1 && points[0].distance_to(live_tip) < 0.5 {
+        let ell = D2D1_ELLIPSE {
+            point: d2d_pt!(live_tip.x, live_tip.y),
+            radiusX: sw * 0.5,
+            radiusY: sw * 0.5,
+        };
+        unsafe {
+            d2d.FillEllipse(&ell, cache.brush(color, opacity));
+        }
+        return;
+    }
+    let Some(path) = build_ink_path_with_tip(factory, points, Some(live_tip), smoothed) else {
+        return;
+    };
+    let stroke_style =
+        cache.get_stroke_style(factory, dash, LineCapStyle::Round, LineJoinStyle::Round);
+    let ss_ref: Option<&ID2D1StrokeStyle> = stroke_style.as_deref();
+    unsafe {
+        if opacity < 0.99 {
+            let bbox = points_bounds_with_tip(points, Some(live_tip), sw + 4.0);
+            let br = rectf_to_d2d(bbox);
+            push_layer_clipped(d2d, &br, None, opacity);
+            d2d.DrawGeometry(&path, cache.brush(color, 1.0), sw, ss_ref);
+            d2d.PopLayer();
+        } else {
+            d2d.DrawGeometry(&path, cache.brush(color, 1.0), sw, ss_ref);
+        }
+    }
+}
+
 fn build_ink_path(
     factory: &ID2D1Factory1,
     points: &[PointF],
     smoothed: bool,
 ) -> Option<ID2D1PathGeometry> {
-    if points.len() < 2 {
+    build_ink_path_with_tip(factory, points, None, smoothed)
+}
+
+/// Build a smooth Direct2D ink path through `points` PLUS an optional crisp live segment straight
+/// to `live_tip` (exact current cursor pixel) so freehand strokes NEVER trail behind the cursor!
+fn build_ink_path_with_tip(
+    factory: &ID2D1Factory1,
+    points: &[PointF],
+    live_tip: Option<PointF>,
+    smoothed: bool,
+) -> Option<ID2D1PathGeometry> {
+    let has_distinct_tip = live_tip
+        .is_some_and(|tip| points.last().is_none_or(|last| last.distance_to(tip) > 0.25));
+    let eff_len = points.len() + usize::from(has_distinct_tip);
+    if eff_len < 2 || points.is_empty() {
         return None;
     }
     let path = unsafe { factory.CreatePathGeometry().ok()? };
@@ -2965,7 +3746,7 @@ fn build_ink_path(
     unsafe {
         sink.BeginFigure(d2d_pt!(points[0].x, points[0].y), D2D1_FIGURE_BEGIN_HOLLOW);
         if smoothed && points.len() >= 3 {
-            // Quadratic midpoint Bezier ink smoothing (butter-smooth zero-overshoot freehand!)
+            // Quadratic midpoint Bezier ink smoothing for interior points
             for i in 1..(points.len() - 1) {
                 let ctrl = points[i];
                 let mid = points[i].midpoint(points[i + 1]);
@@ -2979,6 +3760,12 @@ fn build_ink_path(
         } else {
             for pt in &points[1..] {
                 sink.AddLine(d2d_pt!(pt.x, pt.y));
+            }
+        }
+        // Crisp zero-lag live tail connecting straight to exact current cursor pixel!
+        if has_distinct_tip {
+            if let Some(tip) = live_tip {
+                sink.AddLine(d2d_pt!(tip.x, tip.y));
             }
         }
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
@@ -2995,13 +3782,31 @@ fn draw_highlighter_gpu(
     d2d: &ID2D1DeviceContext,
     cache: &MonitorRenderCache,
     item_id: AnnotationId,
+    is_preview: bool,
     hl: &HighlighterAnnotation,
 ) {
     if hl.opacity <= 0.001 {
         return;
     }
     if hl.blend == HighlighterBlend::Multiply {
-        if let Some(CachedGpuAnnotation::MultiplyRoi { src_rect, bmp, .. }) =
+        if is_preview {
+            if let (Some((_, dst_local, sub_rect)), Some((_, _, bmp))) = (
+                cache.preview_multiply_roi.as_ref(),
+                cache.preview_multiply_out_scratch.as_ref(),
+            ) {
+                unsafe {
+                    d2d.DrawBitmap(
+                        bmp,
+                        Some(dst_local),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        Some(sub_rect),
+                        None,
+                    );
+                }
+                return;
+            }
+        } else if let Some(CachedGpuAnnotation::MultiplyRoi { src_rect, bmp, .. }) =
             cache.annot_cache.get(&item_id)
         {
             unsafe {
@@ -3091,7 +3896,25 @@ fn draw_mosaic_gpu(
             }
         }
         MosaicEffect::GaussianBlur => {
-            if let Some(CachedGpuAnnotation::BlurRoi { src_rect, bmp, .. }) =
+            if is_preview {
+                if let (Some((_, dst_local, sub_rect)), Some((_, _, bmp))) = (
+                    cache.preview_blur_roi.as_ref(),
+                    cache.preview_blur_scratch.as_ref(),
+                ) {
+                    unsafe {
+                        push_layer_clipped(d2d, &bounds_d2d, Some(&mask_geo), 1.0);
+                        d2d.DrawBitmap(
+                            bmp,
+                            Some(dst_local),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            Some(sub_rect),
+                            None,
+                        );
+                        d2d.PopLayer();
+                    }
+                }
+            } else if let Some(CachedGpuAnnotation::BlurRoi { src_rect, bmp, .. }) =
                 cache.annot_cache.get(&item_id)
             {
                 unsafe {
@@ -3145,11 +3968,100 @@ fn draw_mosaic_gpu(
     }
 }
 
+/// Zero-copy live Mosaic brush stroke preview (connects straight to `live_tip`, uses scratch blur GPU bitmap!).
+#[allow(clippy::too_many_arguments)]
+fn draw_mosaic_brush_live_gpu(
+    d2d: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    cache: &mut MonitorRenderCache,
+    sel: PhysicalRect,
+    points: &[PointF],
+    live_tip: PointF,
+    width: f32,
+    effect: MosaicEffect,
+    strength: u8,
+) {
+    if points.is_empty() {
+        return;
+    }
+    let w = width.max(2.0);
+    let mask_geo: ID2D1Geometry = if points.len() == 1 && points[0].distance_to(live_tip) < 0.5 {
+        let ell = D2D1_ELLIPSE {
+            point: d2d_pt!(live_tip.x, live_tip.y),
+            radiusX: w * 0.5,
+            radiusY: w * 0.5,
+        };
+        let Ok(eg) = (unsafe { factory.CreateEllipseGeometry(&ell) }) else {
+            return;
+        };
+        let Ok(g) = eg.cast() else { return };
+        g
+    } else if let Some(widened) = build_widened_stroke_path_with_tip(factory, cache, points, Some(live_tip), w) {
+        let Ok(g) = widened.cast() else { return };
+        g
+    } else {
+        return;
+    };
+    let bbox = points_bounds_with_tip(points, Some(live_tip), w + 4.0);
+    let bounds_d2d = rectf_to_d2d(bbox);
+    match effect {
+        MosaicEffect::SolidFill { color } => unsafe {
+            d2d.FillGeometry(&mask_geo, cache.brush(color, 1.0), None);
+        },
+        MosaicEffect::Pixelate => {
+            if let Some(tile) = cache.pixelate_tiles.get(&(strength, sel)) {
+                let sel_dst = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: sel.width as f32,
+                    bottom: sel.height as f32,
+                };
+                unsafe {
+                    push_layer_clipped(d2d, &bounds_d2d, Some(&mask_geo), 1.0);
+                    d2d.DrawBitmap(
+                        tile,
+                        Some(&sel_dst),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        None,
+                        None,
+                    );
+                    d2d.PopLayer();
+                }
+            }
+        }
+        MosaicEffect::GaussianBlur => {
+            if let (Some((_, dst_local, sub_rect)), Some((_, _, bmp))) = (
+                cache.preview_blur_roi.as_ref(),
+                cache.preview_blur_scratch.as_ref(),
+            ) {
+                unsafe {
+                    push_layer_clipped(d2d, &bounds_d2d, Some(&mask_geo), 1.0);
+                    d2d.DrawBitmap(
+                        bmp,
+                        Some(dst_local),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        Some(sub_rect),
+                        None,
+                    );
+                    d2d.PopLayer();
+                }
+            }
+        }
+        MosaicEffect::SmartErase => unsafe {
+            d2d.FillGeometry(&mask_geo, cache.brush(RgbaColor::rgb(168, 85, 247), 0.42), None);
+            d2d.DrawGeometry(&mask_geo, cache.brush(RgbaColor::rgb(192, 132, 252), 0.85), 1.2, None);
+        },
+    }
+}
+
 fn draw_auto_mosaic_gpu(
     d2d: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
     cache: &mut MonitorRenderCache,
     item_id: AnnotationId,
+    is_preview: bool,
     sel: PhysicalRect,
     am: &AutoMosaicAnnotation,
 ) {
@@ -3198,7 +4110,28 @@ fn draw_auto_mosaic_gpu(
             }
         }
         MosaicEffect::GaussianBlur => {
-            if let Some(CachedGpuAnnotation::BlurRoi { src_rect, bmp, .. }) =
+            if is_preview {
+                if let (Some((_, dst_local, sub_rect)), Some((_, _, bmp))) = (
+                    cache.preview_blur_roi.as_ref(),
+                    cache.preview_blur_scratch.as_ref(),
+                ) {
+                    unsafe {
+                        for r in &masked {
+                            let dr = rectf_to_d2d(*r);
+                            d2d.PushAxisAlignedClip(&dr, D2D1_ANTIALIAS_MODE_ALIASED);
+                            d2d.DrawBitmap(
+                                bmp,
+                                Some(dst_local),
+                                1.0,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                Some(sub_rect),
+                                None,
+                            );
+                            d2d.PopAxisAlignedClip();
+                        }
+                    }
+                }
+            } else if let Some(CachedGpuAnnotation::BlurRoi { src_rect, bmp, .. }) =
                 cache.annot_cache.get(&item_id)
             {
                 unsafe {
@@ -3320,7 +4253,17 @@ fn build_widened_stroke_path(
     points: &[PointF],
     width: f32,
 ) -> Option<ID2D1PathGeometry> {
-    let raw = build_ink_path(factory, points, true)?;
+    build_widened_stroke_path_with_tip(factory, cache, points, None, width)
+}
+
+fn build_widened_stroke_path_with_tip(
+    factory: &ID2D1Factory1,
+    cache: &mut MonitorRenderCache,
+    points: &[PointF],
+    live_tip: Option<PointF>,
+    width: f32,
+) -> Option<ID2D1PathGeometry> {
+    let raw = build_ink_path_with_tip(factory, points, live_tip, true)?;
     let round_style = cache.get_stroke_style(
         factory,
         LineDashStyle::Solid,
@@ -3446,11 +4389,29 @@ fn draw_text_gpu(
         return;
     }
 
-    let (layout, metrics, effective_caret) = if is_editing {
-        let Some(built) = build_text_annotation_layout(dwrite, cache, t, edit_info) else {
-            return;
-        };
-        built
+    let (layout, metrics, effective_caret) = if let Some(info) = edit_info {
+        let edit_hash = hash_text_edit(t, info);
+        if let Some((cid, chash, ref lay, met, eff_c)) = cache.editing_text_cache {
+            if cid == item_id && chash == edit_hash {
+                (lay.clone(), met, eff_c)
+            } else {
+                let Some((lay, met, eff_c)) =
+                    build_text_annotation_layout(dwrite, cache, t, edit_info)
+                else {
+                    return;
+                };
+                cache.editing_text_cache = Some((item_id, edit_hash, lay.clone(), met, eff_c));
+                (lay, met, eff_c)
+            }
+        } else {
+            let Some((lay, met, eff_c)) =
+                build_text_annotation_layout(dwrite, cache, t, edit_info)
+            else {
+                return;
+            };
+            cache.editing_text_cache = Some((item_id, edit_hash, lay.clone(), met, eff_c));
+            (lay, met, eff_c)
+        }
     } else {
         let hash = hash_text(t);
         match cache.annot_cache.get(&item_id) {
@@ -3700,6 +4661,76 @@ fn draw_eraser_gpu(
         bottom: sel.height as f32,
     };
 
+    unsafe {
+        push_layer_clipped(d2d, &clip_bounds, Some(&mask_geo), 1.0);
+        if let Some((_, ref hist_bmp)) = cache.history_override_bmp {
+            d2d.DrawBitmap(
+                hist_bmp,
+                Some(&sel_dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+        } else {
+            let src = to_local_rect(sel, mon_origin);
+            d2d.DrawBitmap(
+                frozen_bitmap,
+                Some(&sel_dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                Some(&src),
+                None,
+            );
+        }
+        d2d.PopLayer();
+    }
+}
+
+/// Zero-copy live Eraser brush stroke preview connecting straight to `live_tip`.
+#[allow(clippy::too_many_arguments)]
+fn draw_eraser_brush_live_gpu(
+    d2d: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    cache: &mut MonitorRenderCache,
+    frozen_bitmap: &ID2D1Bitmap1,
+    sel: PhysicalRect,
+    mon_origin: PhysicalPoint,
+    points: &[PointF],
+    live_tip: PointF,
+    width: f32,
+) {
+    if points.is_empty() {
+        return;
+    }
+    let w = width.max(2.0);
+    let mask_geo: ID2D1Geometry = if points.len() == 1 && points[0].distance_to(live_tip) < 0.5 {
+        let ell = D2D1_ELLIPSE {
+            point: d2d_pt!(live_tip.x, live_tip.y),
+            radiusX: w * 0.5,
+            radiusY: w * 0.5,
+        };
+        let Ok(eg) = (unsafe { factory.CreateEllipseGeometry(&ell) }) else {
+            return;
+        };
+        let Ok(g) = eg.cast() else { return };
+        g
+    } else if let Some(built) =
+        build_widened_stroke_path_with_tip(factory, cache, points, Some(live_tip), w)
+    {
+        let Ok(g) = built.cast() else { return };
+        g
+    } else {
+        return;
+    };
+    let bbox = points_bounds_with_tip(points, Some(live_tip), w + 4.0);
+    let clip_bounds = rectf_to_d2d(bbox);
+    let sel_dst = D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: sel.width as f32,
+        bottom: sel.height as f32,
+    };
     unsafe {
         push_layer_clipped(d2d, &clip_bounds, Some(&mask_geo), 1.0);
         if let Some((_, ref hist_bmp)) = cache.history_override_bmp {
@@ -4629,6 +5660,56 @@ fn hash_pencil(p: &PencilAnnotation) -> u64 {
     h.finish()
 }
 
+fn points_bounds_with_tip(pts: &[PointF], tip: Option<PointF>, pad: f32) -> RectF {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in pts.iter().chain(tip.iter()) {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    if !min_x.is_finite() {
+        return RectF::default();
+    }
+    RectF::new(
+        min_x - pad,
+        min_y - pad,
+        (max_x - min_x + pad * 2.0).max(1.0),
+        (max_y - min_y + pad * 2.0).max(1.0),
+    )
+}
+
+fn hash_text_edit(t: &TextAnnotation, info: &InlineTextEditRenderInfo<'_>) -> u64 {
+    let mut h = DefaultHasher::new();
+    hash_text(t).hash(&mut h);
+    info.cursor_utf16.hash(&mut h);
+    info.ime_comp_str.hash(&mut h);
+    info.ime_comp_cursor.hash(&mut h);
+    h.finish()
+}
+
+fn hash_preview_blur_brush(
+    points: &[PointF],
+    live_tip: PointF,
+    width: f32,
+    strength: u8,
+    sel: PhysicalRect,
+    is_hist: bool,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    strength.hash(&mut h);
+    sel.hash(&mut h);
+    is_hist.hash(&mut h);
+    hash_points(&mut h, points);
+    hash_f32(&mut h, live_tip.x);
+    hash_f32(&mut h, live_tip.y);
+    hash_f32(&mut h, width);
+    h.finish()
+}
+
 fn hash_text(t: &TextAnnotation) -> u64 {
     let mut h = DefaultHasher::new();
     t.text.hash(&mut h);
@@ -5044,6 +6125,7 @@ mod tests {
                 show_info_bar: true,
                 dpi_scale: 1.0,
                 icon_size: SizeTier::Medium,
+                toolbar_modules: cfg.screenshot.toolbar_modules.clone(),
                 display_unit: DisplayUnit::Px,
                 corner_radius: 8,
                 frame_effect: None,

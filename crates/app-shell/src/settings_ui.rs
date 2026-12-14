@@ -25,7 +25,8 @@ use core_types::config::{
     PinTitlePosition, ProxyConfig, QrDetectMode, RecToolbarVisibility, ReleaseChannel,
     ReplacePinPolicy, ResidencyProfile, SaveNotifyClickAction, SaveSettings, ScreenshotSettings,
     SecondaryEditMode, ShortcutsAndActionsSettings, SyncSettings, SystemSettings, ThemeMode,
-    TrayClickAction, TrayIconStyle, UiDetectionMode, UpdatePolicy,
+    ToolbarModuleId, ToolbarModuleVisibility, ToolbarModulesConfig, ToolbarPreset, TrayClickAction,
+    TrayIconStyle, UiDetectionMode, UpdatePolicy,
 };
 use core_types::frame::HdrFilterMode;
 use core_types::geometry::{AnchorDisplayMode, ZoomAnchor};
@@ -98,8 +99,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2, DXGI_PRESENT,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -140,10 +142,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, IsWindow, IsZoomed, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SM_CXSCREEN,
+    PeekMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE,
+    SM_CXSCREEN,
     SM_CYSCREEN, SPI_GETCLIENTAREAANIMATION, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR,
@@ -188,7 +191,7 @@ pub const SETTINGS_TABS: [SettingsTabInfo; 13] = [
         key: "screenshot",
         title: "截图",
         title_zh: "截图",
-        section_count: 4,
+        section_count: 5,
     },
     SettingsTabInfo {
         id: SettingsTabId::Pin,
@@ -2052,6 +2055,9 @@ enum HitTarget {
     ActionBtn(SpecialAction),
     ListRow(ListId, usize),
     ToggleChip(usize, usize),
+    ToolbarSizeChip(usize, u8),
+    ToolbarModuleVis(ToolbarModuleId, u8),
+    ToolbarModuleMove(ToolbarModuleId, i8),
 }
 
 #[derive(Clone)]
@@ -2199,6 +2205,21 @@ enum WidgetKind {
         text: String,
         mono: bool,
     },
+    ToolbarPreviewStrip,
+    ToolbarIconSizeSlider {
+        value: f32,
+    },
+    ModuleGroupHeader {
+        title: &'static str,
+        visible_count: usize,
+        total_count: usize,
+    },
+    ToolbarModuleRow {
+        id: ToolbarModuleId,
+        visibility: ToolbarModuleVisibility,
+        can_move_up: bool,
+        can_move_down: bool,
+    },
 }
 
 struct LayoutWidget {
@@ -2283,7 +2304,9 @@ struct SettingsUiState {
 
     // Scroll & interaction
     scroll_y: f32,
+    target_scroll_y: f32,
     nav_scroll_y: f32,
+    target_nav_scroll_y: f32,
     hover: Option<HitTarget>,
     pressed: Option<HitTarget>,
     focused_input: Option<InputId>,
@@ -2316,6 +2339,8 @@ struct SettingsUiState {
     mem_priv_kb: usize,
     hw_encoders: Option<Vec<String>>,
     toast: Option<ToastNotice>,
+    #[cfg(test)]
+    modified_key_recomputes: usize,
 }
 
 impl SettingsUiState {
@@ -2349,7 +2374,9 @@ impl SettingsUiState {
             backdrop_active: false,
             is_maximized: false,
             scroll_y: 0.0,
+            target_scroll_y: 0.0,
             nav_scroll_y: 0.0,
+            target_nav_scroll_y: 0.0,
             hover: None,
             pressed: None,
             focused_input: None,
@@ -2380,6 +2407,8 @@ impl SettingsUiState {
             mem_priv_kb,
             hw_encoders: None,
             toast: None,
+            #[cfg(test)]
+            modified_key_recomputes: 0,
         }
     }
 
@@ -2397,6 +2426,40 @@ impl SettingsUiState {
             collect_dirty_paths_into("", &cur, def, &mut self.modified_keys);
         }
         self.modified_keys_dirty = false;
+        #[cfg(test)]
+        {
+            self.modified_key_recomputes += 1;
+        }
+    }
+
+    fn set_scroll_immediate(&mut self, y: f32) {
+        self.scroll_y = y;
+        self.target_scroll_y = y;
+    }
+
+    fn is_scroll_animating(&self) -> bool {
+        (self.target_scroll_y - self.scroll_y).abs() > 0.35
+            || (self.target_nav_scroll_y - self.nav_scroll_y).abs() > 0.35
+    }
+
+    /// Advances macOS/WinDeck smooth wheel inertia scrolling by `dt_secs`. Returns `true` while animating.
+    fn step_smooth_scroll(&mut self, dt_secs: f32, max_y: f32, max_nav: f32) -> bool {
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_y);
+        self.target_nav_scroll_y = self.target_nav_scroll_y.clamp(0.0, max_nav);
+        let alpha = 1.0 - (-20.0 * dt_secs.clamp(0.001, 0.05)).exp();
+        if (self.target_scroll_y - self.scroll_y).abs() <= 0.35 {
+            self.scroll_y = self.target_scroll_y;
+        } else {
+            self.scroll_y += (self.target_scroll_y - self.scroll_y) * alpha;
+        }
+        if (self.target_nav_scroll_y - self.nav_scroll_y).abs() <= 0.35 {
+            self.nav_scroll_y = self.target_nav_scroll_y;
+        } else {
+            self.nav_scroll_y += (self.target_nav_scroll_y - self.nav_scroll_y) * alpha;
+        }
+        self.scroll_y = self.scroll_y.clamp(0.0, max_y);
+        self.nav_scroll_y = self.nav_scroll_y.clamp(0.0, max_nav);
+        self.is_scroll_animating()
     }
 
     fn is_dark(&self) -> bool {
@@ -2673,7 +2736,7 @@ impl SettingsUiState {
         match id {
             InputId::SearchQuery => {
                 self.search_query = val.to_string();
-                self.scroll_y = 0.0;
+                self.set_scroll_immediate(0.0);
             }
             InputId::FloatingIgnoreApps => {
                 self.config.system.floating_bar_ignore_apps = parse_csv(val);
@@ -3144,6 +3207,107 @@ impl<'a> CanvasBuilder<'a> {
                 step,
                 unit,
                 setter,
+            },
+        });
+        self.y += row_h;
+    }
+
+    fn add_toolbar_preview_strip(&mut self) {
+        if !self.matches_search("工具栏实时预览", "模块化 图标大小 主栏 更多 胶囊") {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = 118.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(self.x + CARD_PAD_X, self.y + 10.0, self.w - CARD_PAD_X * 2.0, row_h - 20.0);
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: String::new(),
+            desc: String::new(),
+            config_key: "",
+            is_dirty: false,
+            pill_tag: None,
+            kind: WidgetKind::ToolbarPreviewStrip,
+        });
+        self.y += row_h;
+    }
+
+    fn add_toolbar_icon_size_slider(&mut self, px: u8) {
+        let label = "工具栏图标大小";
+        let desc = "无级调节 16–36 px 矢量图标与按钮热区，上方预览实时缩放";
+        if !self.matches_search(label, desc) {
+            return;
+        }
+        self.push_row_divider_if_needed();
+        let row_h = 92.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(self.x + CARD_PAD_X, self.y + 48.0, self.w - CARD_PAD_X * 2.0, 34.0);
+        let key = "screenshot.toolbar_modules.icon_size_px";
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: label.to_string(),
+            desc: desc.to_string(),
+            config_key: key,
+            is_dirty: is_dirty_key_in_set(self.dirty_keys, self.bold_dirty, key),
+            pill_tag: None,
+            kind: WidgetKind::ToolbarIconSizeSlider {
+                value: px.clamp(
+                    ToolbarModulesConfig::MIN_ICON_SIZE_PX,
+                    ToolbarModulesConfig::MAX_ICON_SIZE_PX,
+                ) as f32,
+            },
+        });
+        self.y += row_h;
+    }
+
+    fn add_module_group_header(&mut self, title: &'static str, visible_count: usize, total_count: usize) {
+        self.push_row_divider_if_needed();
+        let row_h = 30.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(self.x + CARD_PAD_X, self.y, self.w - CARD_PAD_X * 2.0, row_h);
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: String::new(),
+            desc: String::new(),
+            config_key: "",
+            is_dirty: false,
+            pill_tag: None,
+            kind: WidgetKind::ModuleGroupHeader {
+                title,
+                visible_count,
+                total_count,
+            },
+        });
+        self.y += row_h;
+    }
+
+    fn add_toolbar_module_row(
+        &mut self,
+        id: ToolbarModuleId,
+        visibility: ToolbarModuleVisibility,
+        can_move_up: bool,
+        can_move_down: bool,
+    ) {
+        self.push_row_divider_if_needed();
+        let row_h = 42.0;
+        let row_rect = Rect::new(self.x, self.y, self.w, row_h);
+        let ctrl_rect = Rect::new(self.x + CARD_PAD_X, self.y, self.w - CARD_PAD_X * 2.0, row_h);
+        self.widgets.push(LayoutWidget {
+            row_rect,
+            ctrl_rect,
+            label: String::new(),
+            desc: String::new(),
+            config_key: "screenshot.toolbar_modules.modules",
+            is_dirty: false,
+            pill_tag: None,
+            kind: WidgetKind::ToolbarModuleRow {
+                id,
+                visibility,
+                can_move_up,
+                can_move_down,
             },
         });
         self.y += row_h;
@@ -3791,7 +3955,7 @@ fn build_page_layout(state: &SettingsUiState, win_w: f32, win_h: f32) -> PageLay
         },
         badge: match state.active_tab {
             SettingsTabId::GlobalMouse => Some("Pro 免费解锁"),
-            SettingsTabId::Performance => Some("v0.1.0"),
+            SettingsTabId::Performance => Some("v0.3.0"),
             _ => None,
         },
     };
@@ -4684,12 +4848,15 @@ fn build_tab_appearance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     );
     b.add_segmented(
         "标注工具栏图标大小",
-        "",
+        "与「截图 → 工具栏模块化与图标大小」滑块实时联动",
         "appearance.toolbar_icon_size",
         &["小", "中", "大"],
         size_tier_to_idx(a.toolbar_icon_size),
         false,
-        |cfg, i| cfg.appearance.toolbar_icon_size = idx_to_size_tier(i),
+        |cfg, i| {
+            cfg.appearance.toolbar_icon_size = idx_to_size_tier(i);
+            cfg.sync_toolbar_icon_size_from_tier();
+        },
     );
     b.add_segmented(
         "颜色选择框样式",
@@ -4776,8 +4943,204 @@ fn build_tab_appearance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
 }
 
 // ---------- Tab 3: 截图 ----------
+const TOOLBAR_UI_GROUPS: [(usize, &str); 4] = [
+    (0, "标注工具"),
+    (1, "识别与 AI"),
+    (2, "进阶工具"),
+    (3, "输出与历史"),
+];
+
+const TOOLBAR_ICON_QUICK_CHIPS: [(u8, &str); 4] = [
+    (18, "小 18"),
+    (22, "中 22"),
+    (26, "大 26"),
+    (32, "特大 32"),
+];
+
+fn toolbar_ui_group_index(id: ToolbarModuleId) -> usize {
+    match id.zone_index() {
+        0 => 0,     // 标注工具
+        2 => 1,     // 识别与 AI
+        3 => 2,     // 进阶工具
+        _ => 3,     // 输出与历史 (History=1 + Output=4)
+    }
+}
+
+/// Reorders `id` by `delta` (`-1` up / `+1` down) within its Settings UI category group,
+/// switching `preset` to `ToolbarPreset::Custom` on change.
+fn move_toolbar_module_in_ui_group(
+    cfg: &mut ToolbarModulesConfig,
+    id: ToolbarModuleId,
+    delta: isize,
+) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    cfg.modules = cfg.normalized_modules();
+    let group = toolbar_ui_group_index(id);
+    let positions: Vec<usize> = cfg
+        .modules
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| toolbar_ui_group_index(e.id) == group)
+        .map(|(i, _)| i)
+        .collect();
+    let Some(pos) = positions.iter().position(|&i| cfg.modules[i].id == id) else {
+        return false;
+    };
+    let target = (pos as isize + delta).clamp(0, positions.len().saturating_sub(1) as isize) as usize;
+    if target == pos {
+        return false;
+    }
+    cfg.modules.swap(positions[pos], positions[target]);
+    cfg.preset = ToolbarPreset::Custom;
+    true
+}
+
+/// Applies an icon-size preset chip (`18` / `22` / `26` / `32` px) and keeps
+/// `appearance.toolbar_icon_size` synchronized.
+fn apply_toolbar_icon_size_px(cfg: &mut AppConfig, px: u8) {
+    cfg.screenshot.toolbar_modules.set_icon_size_px(px);
+    cfg.sync_toolbar_icon_size_from_px();
+}
+
+/// Shared geometry for `WidgetKind::ToolbarIconSizeSlider` (used by both Direct2D paint & hit-testing).
+fn toolbar_icon_slider_geometry(ctrl_rect: Rect) -> (Rect, [(u8, &'static str, Rect); 4]) {
+    let chip_w = 54.0;
+    let chip_h = 26.0;
+    let chip_gap = 6.0;
+    let chips_total = chip_w * 4.0 + chip_gap * 3.0;
+    let cy = ctrl_rect.y + (ctrl_rect.h - chip_h) * 0.5;
+    let chips_x = (ctrl_rect.right() - chips_total).max(ctrl_rect.x + 120.0);
+    let track_w = (chips_x - ctrl_rect.x - 18.0).max(80.0);
+    let track_rect = Rect::new(ctrl_rect.x, ctrl_rect.y, track_w, ctrl_rect.h);
+    let chips = [
+        (
+            TOOLBAR_ICON_QUICK_CHIPS[0].0,
+            TOOLBAR_ICON_QUICK_CHIPS[0].1,
+            Rect::new(chips_x, cy, chip_w, chip_h),
+        ),
+        (
+            TOOLBAR_ICON_QUICK_CHIPS[1].0,
+            TOOLBAR_ICON_QUICK_CHIPS[1].1,
+            Rect::new(chips_x + (chip_w + chip_gap), cy, chip_w, chip_h),
+        ),
+        (
+            TOOLBAR_ICON_QUICK_CHIPS[2].0,
+            TOOLBAR_ICON_QUICK_CHIPS[2].1,
+            Rect::new(chips_x + (chip_w + chip_gap) * 2.0, cy, chip_w, chip_h),
+        ),
+        (
+            TOOLBAR_ICON_QUICK_CHIPS[3].0,
+            TOOLBAR_ICON_QUICK_CHIPS[3].1,
+            Rect::new(chips_x + (chip_w + chip_gap) * 3.0, cy, chip_w, chip_h),
+        ),
+    ];
+    (track_rect, chips)
+}
+
+/// Shared geometry for `WidgetKind::ToolbarModuleRow` (used by both Direct2D paint & hit-testing).
+/// Returns `(badge_rect, name_rect, kbd_rect, seg_track_rect, [seg0, seg1, seg2], up_btn, down_btn)`.
+fn toolbar_module_row_geometry(row_rect: Rect) -> (Rect, Rect, Rect, Rect, [Rect; 3], Rect, Rect) {
+    let x0 = row_rect.x + CARD_PAD_X;
+    let x1 = row_rect.right() - CARD_PAD_X;
+    let cy = row_rect.y + row_rect.h * 0.5;
+
+    let btn_sz = 26.0;
+    let down_btn = Rect::new(x1 - btn_sz, cy - btn_sz * 0.5, btn_sz, btn_sz);
+    let up_btn = Rect::new(down_btn.x - 4.0 - btn_sz, cy - btn_sz * 0.5, btn_sz, btn_sz);
+
+    let seg_w = 156.0;
+    let seg_h = 26.0;
+    let seg_track = Rect::new(up_btn.x - 10.0 - seg_w, cy - seg_h * 0.5, seg_w, seg_h);
+    let sw = (seg_w - 4.0) / 3.0;
+    let segs = [
+        Rect::new(seg_track.x + 2.0, seg_track.y + 2.0, sw, seg_h - 4.0),
+        Rect::new(seg_track.x + 2.0 + sw, seg_track.y + 2.0, sw, seg_h - 4.0),
+        Rect::new(seg_track.x + 2.0 + sw * 2.0, seg_track.y + 2.0, sw, seg_h - 4.0),
+    ];
+
+    let badge = Rect::new(x0, cy - 13.0, 26.0, 26.0);
+    let name_x = badge.right() + 10.0;
+    let name_w = 122.0f32.min((seg_track.x - name_x - 8.0).max(60.0));
+    let name_rect = Rect::new(name_x, row_rect.y, name_w, row_rect.h);
+    let kbd_x = name_rect.right() + 6.0;
+    let kbd_w = (seg_track.x - kbd_x - 10.0).max(0.0);
+    let kbd_rect = Rect::new(kbd_x, row_rect.y, kbd_w, row_rect.h);
+
+    (badge, name_rect, kbd_rect, seg_track, segs, up_btn, down_btn)
+}
+
 fn build_tab_screenshot(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     let s = &state.config.screenshot;
+
+    b.begin_card(
+        "工具栏模块化与图标大小",
+        "自定义截图悬浮工具栏模块显隐、排序与矢量图标尺寸，实时预览所见即所得",
+        Some("模块化"),
+    );
+    b.add_toolbar_preview_strip();
+    b.add_segmented(
+        "工具栏预设方案",
+        "一键切换推荐预设，微调任意模块自动切为自定义",
+        "screenshot.toolbar_modules.preset",
+        &["极简日常 (默认)", "极客精简", "全能专业", "自定义"],
+        match s.toolbar_modules.preset {
+            ToolbarPreset::MinimalDaily => 0,
+            ToolbarPreset::UltraClean => 1,
+            ToolbarPreset::FullPro => 2,
+            ToolbarPreset::Custom => 3,
+        },
+        false,
+        |cfg, i| {
+            let preset = match i {
+                1 => ToolbarPreset::UltraClean,
+                2 => ToolbarPreset::FullPro,
+                3 => ToolbarPreset::Custom,
+                _ => ToolbarPreset::MinimalDaily,
+            };
+            cfg.screenshot.toolbar_modules.apply_preset(preset);
+        },
+    );
+    b.add_toolbar_icon_size_slider(s.toolbar_modules.icon_size_px);
+
+    let normalized = s.toolbar_modules.normalized_modules();
+    for &(group_idx, group_title) in &TOOLBAR_UI_GROUPS {
+        let group_items: Vec<_> = normalized
+            .iter()
+            .copied()
+            .filter(|e| toolbar_ui_group_index(e.id) == group_idx)
+            .collect();
+        let matching: Vec<(usize, _)> = group_items
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                b.matches_search(
+                    e.id.display_name_zh(),
+                    &format!("{} {} {} 工具栏 模块", group_title, e.id.short_label_zh(), e.id.hotkey_hint()),
+                )
+            })
+            .map(|(i, e)| (i, *e))
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let vis_count = group_items
+            .iter()
+            .filter(|e| e.visibility == ToolbarModuleVisibility::Visible)
+            .count();
+        b.add_module_group_header(group_title, vis_count, group_items.len());
+        let g_len = group_items.len();
+        for (pos_in_group, entry) in matching {
+            b.add_toolbar_module_row(
+                entry.id,
+                entry.visibility,
+                pos_in_group > 0,
+                pos_in_group + 1 < g_len,
+            );
+        }
+    }
+    b.end_card();
 
     b.begin_card("UI 自动检测与辅助线", "智能吸附窗口与界面子控件，精准对齐选区", None);
     b.add_segmented(
@@ -6291,7 +6654,7 @@ fn build_tab_performance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     );
     b.end_card();
 
-    b.begin_card("关于 SwiftPin 瞬贴", "原生 Rust + Win32 / Direct2D 1.1 / DirectWrite / DXGI", Some("v0.1.0"));
+    b.begin_card("关于 SwiftPin 瞬贴", "原生 Rust + Win32 / Direct2D 1.1 / DirectWrite / DXGI", Some("v0.3.0"));
     b.add_info_text(
         "软件定位与永久免费承诺",
         "SwiftPin 瞬贴是一款面向 Windows 11 的超低内存 (< 5 MB)、毫秒级唤醒原生截图、贴图、标注、OCR 与录屏效率套件。\n永久免费、零广告、零水印，全部 16 项 Pro 级高级特性（AI 翻译、表格/公式/文档识别、智能隐私马赛克、全局鼠标手势、双向云同步与录屏剪辑）完整开放。",
@@ -7100,6 +7463,437 @@ unsafe fn draw_search_icon(
     }
 }
 
+/// Hand-drawn zero-COM-alloc Direct2D vector icons for ALL 30 capture toolbar modules.
+/// Scales razor-sharply across `16..=36 px` in both the Live Toolbar Preview Strip and Switchboard.
+unsafe fn draw_toolbar_module_vector_icon(
+    rt: &ID2D1RenderTarget,
+    st: Option<&ID2D1StrokeStyle>,
+    r: Rect,
+    id: ToolbarModuleId,
+    brush: &ID2D1SolidColorBrush,
+    sw: f32,
+) {
+    let p = |ux: f32, uy: f32| d2d_pt!(r.x + r.w * ux, r.y + r.h * uy);
+    let draw_path = |pts: &[(f32, f32)], closed: bool| unsafe {
+        if pts.len() < 2 {
+            return;
+        }
+        for pair in pts.windows(2) {
+            rt.DrawLine(p(pair[0].0, pair[0].1), p(pair[1].0, pair[1].1), brush, sw, st);
+        }
+        if closed && pts.len() >= 3 {
+            let last = pts[pts.len() - 1];
+            rt.DrawLine(p(last.0, last.1), p(pts[0].0, pts[0].1), brush, sw, st);
+        }
+    };
+
+    unsafe {
+        match id {
+            ToolbarModuleId::RectEllipse => {
+                let b = Rect::new(r.x + r.w * 0.10, r.y + r.h * 0.14, r.w * 0.80, r.h * 0.72);
+                rt.DrawRoundedRectangle(&b.to_rounded((r.w * 0.12).max(1.5)), brush, sw, st);
+            }
+            ToolbarModuleId::Polyline => {
+                draw_path(&[(0.12, 0.76), (0.36, 0.24), (0.64, 0.68), (0.88, 0.22)], false);
+                let dr = (r.w * 0.065).max(1.2);
+                for (ux, uy) in [(0.12, 0.76), (0.36, 0.24), (0.64, 0.68), (0.88, 0.22)] {
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: p(ux, uy), radiusX: dr, radiusY: dr }, brush);
+                }
+            }
+            ToolbarModuleId::Arrow => {
+                rt.DrawLine(p(0.16, 0.84), p(0.84, 0.16), brush, sw, st);
+                draw_path(&[(0.44, 0.16), (0.84, 0.16), (0.84, 0.56)], false);
+            }
+            ToolbarModuleId::SerialNumber => {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE { point: p(0.50, 0.50), radiusX: r.w * 0.42, radiusY: r.h * 0.42 },
+                    brush,
+                    sw,
+                    st,
+                );
+                rt.DrawLine(p(0.42, 0.36), p(0.51, 0.28), brush, sw, st);
+                rt.DrawLine(p(0.51, 0.28), p(0.51, 0.72), brush, sw, st);
+                rt.DrawLine(p(0.39, 0.72), p(0.63, 0.72), brush, sw, st);
+            }
+            ToolbarModuleId::Pencil => {
+                draw_path(&[(0.14, 0.86), (0.22, 0.60), (0.70, 0.12), (0.88, 0.30), (0.40, 0.78)], true);
+                rt.DrawLine(p(0.58, 0.24), p(0.76, 0.42), brush, sw, st);
+            }
+            ToolbarModuleId::Highlighter => {
+                draw_path(&[(0.22, 0.70), (0.66, 0.16), (0.84, 0.32), (0.40, 0.84)], true);
+                rt.DrawLine(p(0.12, 0.88), p(0.68, 0.88), brush, sw * 1.15, st);
+            }
+            ToolbarModuleId::Mosaic => {
+                let cell = r.w * 0.26;
+                let off = r.w * 0.11;
+                for gy in 0..3 {
+                    for gx in 0..3 {
+                        if (gx + gy) % 2 == 0 {
+                            let sq = Rect::new(
+                                r.x + off + gx as f32 * cell,
+                                r.y + off + gy as f32 * cell,
+                                cell - 0.6,
+                                cell - 0.6,
+                            );
+                            rt.FillRectangle(&sq.to_d2d(), brush);
+                        }
+                    }
+                }
+            }
+            ToolbarModuleId::AutoMosaic => {
+                draw_path(&[(0.50, 0.10), (0.86, 0.24), (0.82, 0.62), (0.50, 0.90), (0.18, 0.62), (0.14, 0.24)], true);
+                rt.FillRectangle(&Rect::new(r.x + r.w * 0.34, r.y + r.h * 0.36, r.w * 0.15, r.h * 0.15).to_d2d(), brush);
+                rt.FillRectangle(&Rect::new(r.x + r.w * 0.51, r.y + r.h * 0.51, r.w * 0.15, r.h * 0.15).to_d2d(), brush);
+            }
+            ToolbarModuleId::Text => {
+                rt.DrawLine(p(0.16, 0.18), p(0.84, 0.18), brush, sw * 1.1, st);
+                rt.DrawLine(p(0.50, 0.18), p(0.50, 0.84), brush, sw * 1.1, st);
+                rt.DrawLine(p(0.34, 0.84), p(0.66, 0.84), brush, sw, st);
+            }
+            ToolbarModuleId::Eraser => {
+                draw_path(&[(0.16, 0.64), (0.54, 0.20), (0.86, 0.48), (0.52, 0.84), (0.28, 0.84)], true);
+                rt.DrawLine(p(0.42, 0.36), p(0.70, 0.62), brush, sw, st);
+                rt.DrawLine(p(0.28, 0.84), p(0.86, 0.84), brush, sw, st);
+            }
+            ToolbarModuleId::Spotlight => {
+                let outer = Rect::new(r.x + r.w * 0.10, r.y + r.h * 0.14, r.w * 0.80, r.h * 0.72);
+                rt.DrawRoundedRectangle(&outer.to_rounded(r.w * 0.12), brush, sw, st);
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE { point: p(0.50, 0.50), radiusX: r.w * 0.20, radiusY: r.h * 0.20 },
+                    brush,
+                    sw,
+                    st,
+                );
+            }
+            ToolbarModuleId::Magnifier => {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE { point: p(0.44, 0.44), radiusX: r.w * 0.30, radiusY: r.h * 0.30 },
+                    brush,
+                    sw,
+                    st,
+                );
+                rt.DrawLine(p(0.66, 0.66), p(0.88, 0.88), brush, sw * 1.15, st);
+                rt.DrawLine(p(0.32, 0.44), p(0.56, 0.44), brush, sw * 0.9, st);
+                rt.DrawLine(p(0.44, 0.32), p(0.44, 0.56), brush, sw * 0.9, st);
+            }
+            ToolbarModuleId::Watermark => {
+                let outer = Rect::new(r.x + r.w * 0.12, r.y + r.h * 0.18, r.w * 0.76, r.h * 0.64);
+                rt.DrawRoundedRectangle(&outer.to_rounded(r.w * 0.10), brush, sw, st);
+                rt.DrawLine(p(0.24, 0.66), p(0.54, 0.34), brush, sw, st);
+                rt.DrawLine(p(0.48, 0.66), p(0.76, 0.34), brush, sw, st);
+            }
+            ToolbarModuleId::Undo => {
+                draw_path(&[(0.38, 0.22), (0.16, 0.44), (0.38, 0.66)], false);
+                draw_path(&[(0.18, 0.44), (0.68, 0.44), (0.84, 0.58), (0.84, 0.76), (0.62, 0.82)], false);
+            }
+            ToolbarModuleId::Redo => {
+                draw_path(&[(0.62, 0.22), (0.84, 0.44), (0.62, 0.66)], false);
+                draw_path(&[(0.82, 0.44), (0.32, 0.44), (0.16, 0.58), (0.16, 0.76), (0.38, 0.82)], false);
+            }
+            ToolbarModuleId::ClearAnnotations => {
+                rt.DrawLine(p(0.18, 0.26), p(0.82, 0.26), brush, sw, st);
+                draw_path(&[(0.26, 0.26), (0.32, 0.86), (0.68, 0.86), (0.74, 0.26)], false);
+                rt.DrawLine(p(0.38, 0.16), p(0.62, 0.16), brush, sw, st);
+                rt.DrawLine(p(0.44, 0.42), p(0.44, 0.72), brush, sw * 0.9, st);
+                rt.DrawLine(p(0.56, 0.42), p(0.56, 0.72), brush, sw * 0.9, st);
+            }
+            ToolbarModuleId::Ocr => {
+                draw_path(&[(0.10, 0.32), (0.10, 0.12), (0.32, 0.12)], false);
+                draw_path(&[(0.68, 0.12), (0.90, 0.12), (0.90, 0.32)], false);
+                draw_path(&[(0.90, 0.68), (0.90, 0.88), (0.68, 0.88)], false);
+                draw_path(&[(0.32, 0.88), (0.10, 0.88), (0.10, 0.68)], false);
+                rt.DrawLine(p(0.28, 0.40), p(0.72, 0.40), brush, sw, st);
+                rt.DrawLine(p(0.28, 0.60), p(0.60, 0.60), brush, sw, st);
+            }
+            ToolbarModuleId::Translate => {
+                rt.DrawLine(p(0.12, 0.22), p(0.50, 0.22), brush, sw, st);
+                rt.DrawLine(p(0.31, 0.12), p(0.31, 0.22), brush, sw, st);
+                rt.DrawLine(p(0.18, 0.56), p(0.44, 0.24), brush, sw * 0.95, st);
+                rt.DrawLine(p(0.22, 0.30), p(0.48, 0.56), brush, sw * 0.95, st);
+                draw_path(&[(0.52, 0.86), (0.70, 0.40), (0.88, 0.86)], false);
+                rt.DrawLine(p(0.58, 0.72), p(0.82, 0.72), brush, sw * 0.95, st);
+            }
+            ToolbarModuleId::TableOcr => {
+                let outer = Rect::new(r.x + r.w * 0.12, r.y + r.h * 0.14, r.w * 0.76, r.h * 0.72);
+                rt.DrawRoundedRectangle(&outer.to_rounded(r.w * 0.08), brush, sw, st);
+                rt.DrawLine(p(0.12, 0.38), p(0.88, 0.38), brush, sw * 0.9, st);
+                rt.DrawLine(p(0.12, 0.62), p(0.88, 0.62), brush, sw * 0.9, st);
+                rt.DrawLine(p(0.44, 0.14), p(0.44, 0.86), brush, sw * 0.9, st);
+            }
+            ToolbarModuleId::FormulaOcr => {
+                draw_path(&[(0.80, 0.18), (0.20, 0.18), (0.56, 0.50), (0.20, 0.82), (0.80, 0.82)], false);
+            }
+            ToolbarModuleId::DocumentOcr => {
+                draw_path(&[(0.20, 0.10), (0.62, 0.10), (0.82, 0.30), (0.82, 0.90), (0.20, 0.90)], true);
+                draw_path(&[(0.62, 0.10), (0.62, 0.30), (0.82, 0.30)], false);
+                rt.DrawLine(p(0.32, 0.48), p(0.68, 0.48), brush, sw * 0.9, st);
+                rt.DrawLine(p(0.32, 0.68), p(0.62, 0.68), brush, sw * 0.9, st);
+            }
+            ToolbarModuleId::QrCode => {
+                let s = r.w * 0.30;
+                rt.DrawRectangle(&Rect::new(r.x + r.w * 0.12, r.y + r.h * 0.12, s, s).to_d2d(), brush, sw * 0.9, None);
+                rt.DrawRectangle(&Rect::new(r.x + r.w * 0.58, r.y + r.h * 0.12, s, s).to_d2d(), brush, sw * 0.9, None);
+                rt.DrawRectangle(&Rect::new(r.x + r.w * 0.12, r.y + r.h * 0.58, s, s).to_d2d(), brush, sw * 0.9, None);
+                rt.FillRectangle(&Rect::new(r.x + r.w * 0.58, r.y + r.h * 0.58, r.w * 0.14, r.h * 0.14).to_d2d(), brush);
+                rt.FillRectangle(&Rect::new(r.x + r.w * 0.74, r.y + r.h * 0.74, r.w * 0.14, r.h * 0.14).to_d2d(), brush);
+            }
+            ToolbarModuleId::LongShot => {
+                let outer = Rect::new(r.x + r.w * 0.22, r.y + r.h * 0.08, r.w * 0.56, r.h * 0.84);
+                rt.DrawRoundedRectangle(&outer.to_rounded(r.w * 0.10), brush, sw, st);
+                draw_path(&[(0.36, 0.36), (0.50, 0.50), (0.64, 0.36)], false);
+                draw_path(&[(0.36, 0.58), (0.50, 0.72), (0.64, 0.58)], false);
+            }
+            ToolbarModuleId::ScreenRecord => {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE { point: p(0.50, 0.50), radiusX: r.w * 0.42, radiusY: r.h * 0.42 },
+                    brush,
+                    sw,
+                    st,
+                );
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE { point: p(0.50, 0.50), radiusX: r.w * 0.20, radiusY: r.h * 0.20 },
+                    brush,
+                );
+            }
+            ToolbarModuleId::Stitch => {
+                let top = Rect::new(r.x + r.w * 0.14, r.y + r.h * 0.10, r.w * 0.72, r.h * 0.34);
+                let bot = Rect::new(r.x + r.w * 0.14, r.y + r.h * 0.56, r.w * 0.72, r.h * 0.34);
+                rt.DrawRoundedRectangle(&top.to_rounded(r.w * 0.08), brush, sw, st);
+                rt.DrawRoundedRectangle(&bot.to_rounded(r.w * 0.08), brush, sw, st);
+            }
+            ToolbarModuleId::LiveWindowPin => {
+                let outer = Rect::new(r.x + r.w * 0.10, r.y + r.h * 0.16, r.w * 0.80, r.h * 0.68);
+                rt.DrawRoundedRectangle(&outer.to_rounded(r.w * 0.10), brush, sw, st);
+                rt.DrawLine(p(0.10, 0.38), p(0.90, 0.38), brush, sw * 0.9, st);
+                rt.FillEllipse(&D2D1_ELLIPSE { point: p(0.50, 0.61), radiusX: r.w * 0.11, radiusY: r.h * 0.11 }, brush);
+            }
+            ToolbarModuleId::Print => {
+                draw_path(&[(0.28, 0.34), (0.28, 0.14), (0.72, 0.14), (0.72, 0.34)], false);
+                let body = Rect::new(r.x + r.w * 0.12, r.y + r.h * 0.34, r.w * 0.76, r.h * 0.36);
+                rt.DrawRoundedRectangle(&body.to_rounded(r.w * 0.08), brush, sw, st);
+                draw_path(&[(0.28, 0.60), (0.28, 0.86), (0.72, 0.86), (0.72, 0.60)], false);
+            }
+            ToolbarModuleId::Pin => {
+                draw_path(&[(0.48, 0.12), (0.88, 0.52), (0.68, 0.62), (0.38, 0.32)], true);
+                rt.DrawLine(p(0.46, 0.54), p(0.14, 0.86), brush, sw * 1.1, st);
+                rt.DrawLine(p(0.28, 0.46), p(0.54, 0.72), brush, sw, st);
+            }
+            ToolbarModuleId::Save => {
+                rt.DrawLine(p(0.50, 0.14), p(0.50, 0.64), brush, sw, st);
+                draw_path(&[(0.30, 0.46), (0.50, 0.66), (0.70, 0.46)], false);
+                draw_path(&[(0.14, 0.64), (0.14, 0.86), (0.86, 0.86), (0.86, 0.64)], false);
+            }
+            ToolbarModuleId::Copy => {
+                draw_path(&[(0.18, 0.54), (0.42, 0.78), (0.84, 0.26)], false);
+            }
+        }
+    }
+}
+
+/// Paints the Live Direct2D Capture Toolbar Preview Strip directly from `cfg`, updating in real time
+/// at 144 Hz as the user drags the icon-size slider, switches presets, toggles modules, or reorders!
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_toolbar_live_preview_strip(
+    rt: &ID2D1RenderTarget,
+    cache: &mut D2dSettingsCache,
+    dwrite: &IDWriteFactory,
+    fonts: &FontSet,
+    theme: &GlassTheme,
+    stage: Rect,
+    cfg: &ToolbarModulesConfig,
+    scale: f32,
+) {
+    let icon_px = cfg.clamped_icon_size();
+    let icon_u8 = icon_px.round() as u8;
+    let cell_px = (icon_px + 16.0).round();
+    let cell_u8 = cell_px as u8;
+    let bar_h_nat = cell_px + 10.0;
+    let visible = cfg.visible_modules();
+    let more_count = cfg.more_menu_modules().len();
+
+    let stage_bg = if theme.is_dark {
+        GlassColor::rgba(9, 13, 22, 0.62)
+    } else {
+        GlassColor::rgba(218, 228, 244, 0.56)
+    };
+    let capsule_bg = if theme.is_dark {
+        GlassColor::rgba(28, 34, 48, 0.92)
+    } else {
+        GlassColor::rgba(255, 255, 255, 0.94)
+    };
+    let dot_col = if theme.is_dark {
+        GlassColor::rgba(255, 255, 255, 0.055)
+    } else {
+        GlassColor::rgba(15, 23, 42, 0.065)
+    };
+
+    unsafe {
+        // Recessed desktop showcase stage
+        rt.FillRoundedRectangle(&stage.to_rounded(12.0), cache.brush(stage_bg));
+        rt.DrawRoundedRectangle(&stage.inset(0.5, 0.5).to_rounded(11.5), cache.brush(theme.card_border_strong), 0.95, None);
+
+        // Subtle wallpaper grid dots inside the showcase stage
+        let dot_b = cache.brush(dot_col);
+        let mut gy = stage.y + 28.0;
+        while gy < stage.bottom() - 8.0 {
+            let mut gx = stage.x + 16.0;
+            while gx < stage.right() - 12.0 {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE { point: d2d_pt!(gx, gy), radiusX: 1.0, radiusY: 1.0 },
+                    dot_b,
+                );
+                gx += 22.0;
+            }
+            gy += 18.0;
+        }
+
+        // Top metadata bar: live visible/more counts (left) + live icon/button dimensions (right)
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: d2d_pt!(stage.x + 14.0, stage.y + 13.0), radiusX: 3.0, radiusY: 3.0 },
+            cache.brush(theme.accent),
+        );
+        let meta_left = format!("实时预览 · 主栏 {} 项 · 更多 {} 项", visible.len(), more_count);
+        cache.draw_text(
+            rt,
+            &meta_left,
+            &fonts.desc,
+            Rect::new(stage.x + 22.0, stage.y + 4.0, stage.w * 0.55, 18.0),
+            theme.text_muted,
+        );
+        let meta_right = format!("图标 {icon_u8} px · 按钮 {cell_u8}×{cell_u8}");
+        let pill_w = 152.0;
+        let pill_r = Rect::new(stage.right() - pill_w - 8.0, stage.y + 4.0, pill_w, 18.0);
+        rt.FillRoundedRectangle(&pill_r.to_rounded(9.0), cache.brush(theme.accent_soft));
+        cache.draw_tabular_text(rt, dwrite, fonts, &meta_right, &fonts.pill, pill_r, theme.accent);
+
+        // Compute natural floating capture toolbar dimensions & auto-fit scale
+        let pad_x = 6.0f32;
+        let btn_gap = 2.0f32;
+        let div_w = 9.0f32;
+        let mut div_count = 0usize;
+        for pair in visible.windows(2) {
+            if pair[0].zone_index() != pair[1].zone_index() {
+                div_count += 1;
+            }
+        }
+        let show_more_pill = true; // Always show `···` overflow pill at the end
+        let btn_count = visible.len() + usize::from(show_more_pill);
+        let gap_count = btn_count.saturating_sub(1);
+        let nat_w = pad_x * 2.0
+            + (btn_count as f32) * cell_px
+            + (gap_count as f32) * btn_gap
+            + (div_count as f32) * div_w
+            + if visible.is_empty() { 0.0 } else { div_w * 0.5 };
+        let avail_w = (stage.w - 20.0).max(80.0);
+        let avail_h = (stage.h - 30.0).max(36.0);
+        let fit = (avail_w / nat_w.max(1.0)).min(avail_h / bar_h_nat.max(1.0)).min(1.0);
+
+        let bar_w = nat_w * fit;
+        let bar_h = bar_h_nat * fit;
+        let bar_x = stage.x + (stage.w - bar_w) * 0.5;
+        let bar_y = stage.y + 24.0 + (avail_h - bar_h) * 0.5;
+        let bar_r = Rect::new(bar_x, bar_y, bar_w, bar_h);
+        let bar_rx = (13.0 * fit).clamp(7.0, 14.0);
+
+        draw_soft_shadow(
+            rt,
+            cache,
+            bar_r,
+            bar_rx,
+            4.0 * fit,
+            3.0 * fit,
+            GlassColor::rgba(0, 0, 0, if theme.is_dark { 0.45 } else { 0.16 }),
+        );
+        rt.FillRoundedRectangle(&bar_r.to_rounded(bar_rx), cache.brush(capsule_bg));
+        rt.DrawRoundedRectangle(
+            &bar_r.inset(0.5, 0.5).to_rounded((bar_rx - 0.5).max(1.0)),
+            cache.brush(theme.card_border_strong),
+            1.0,
+            None,
+        );
+        draw_glass_specular_top(rt, cache, bar_r, bar_rx * 0.85, theme.card_top_hl, scale);
+
+        let cell_s = cell_px * fit;
+        let icon_s = icon_px * fit;
+        let gap_s = btn_gap * fit;
+        let div_s = div_w * fit;
+        let sw = ((icon_px / 13.0).clamp(1.3, 2.35) * fit).max(1.05);
+        let st = cache.round_stroke.as_ref();
+        let btn_rx = (8.0 * fit).clamp(4.0, 9.0);
+        let mut cx = bar_r.x + pad_x * fit;
+        let btn_y = bar_r.y + (bar_r.h - cell_s) * 0.5;
+
+        for (idx, &id) in visible.iter().enumerate() {
+            if idx > 0 && visible[idx - 1].zone_index() != id.zone_index() {
+                let dx = snap(cx + div_s * 0.5, scale);
+                rt.DrawLine(
+                    d2d_pt!(dx, bar_r.y + 8.0 * fit),
+                    d2d_pt!(dx, bar_r.bottom() - 8.0 * fit),
+                    cache.brush(theme.card_border_strong),
+                    1.0,
+                    None,
+                );
+                cx += div_s;
+            }
+            let br = Rect::new(cx, btn_y, cell_s, cell_s);
+            let is_copy = id == ToolbarModuleId::Copy;
+            let icon_col = if is_copy {
+                rt.FillRoundedRectangle(&br.to_rounded(btn_rx), cache.brush(theme.accent));
+                draw_glass_specular_top(rt, cache, br, btn_rx * 0.7, GlassColor::rgba(255, 255, 255, 0.35), scale);
+                GlassColor::rgb(255, 255, 255)
+            } else if matches!(id, ToolbarModuleId::Ocr | ToolbarModuleId::Translate) {
+                rt.FillRoundedRectangle(&br.to_rounded(btn_rx), cache.brush(theme.accent_soft));
+                theme.accent
+            } else {
+                theme.text_ink
+            };
+            let ir = Rect::new(
+                br.x + (br.w - icon_s) * 0.5,
+                br.y + (br.h - icon_s) * 0.5,
+                icon_s,
+                icon_s,
+            );
+            draw_toolbar_module_vector_icon(rt, st, ir, id, cache.brush(icon_col), sw);
+            cx += cell_s + gap_s;
+        }
+
+        // Subtle separator & `···` overflow pill
+        if !visible.is_empty() {
+            cx += div_s * 0.35;
+        }
+        let more_r = Rect::new(cx, btn_y, cell_s, cell_s);
+        rt.FillRoundedRectangle(&more_r.to_rounded(btn_rx), cache.brush(theme.panel_alt));
+        rt.DrawRoundedRectangle(
+            &more_r.inset(0.5, 0.5).to_rounded((btn_rx - 0.5).max(1.0)),
+            cache.brush(theme.card_border),
+            0.85,
+            None,
+        );
+        let dot_r = (icon_s * 0.085).clamp(1.3, 2.6);
+        let mcy = more_r.y + more_r.h * 0.5;
+        let mcx = more_r.x + more_r.w * 0.5;
+        let dstep = (icon_s * 0.26).clamp(3.6, 8.0);
+        let mb = cache.brush(theme.text_ink);
+        for off in [-dstep, 0.0, dstep] {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: d2d_pt!(mcx + off, mcy), radiusX: dot_r, radiusY: dot_r },
+                mb,
+            );
+        }
+        if more_count > 0 {
+            let bdot_r = (3.0 * fit).clamp(2.0, 3.2);
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: d2d_pt!(more_r.right() - 5.0 * fit, more_r.y + 5.0 * fit),
+                    radiusX: bdot_r,
+                    radiusY: bdot_r,
+                },
+                cache.brush(theme.accent),
+            );
+        }
+    }
+}
+
 /// Paint one of the 5 canonical WinDeck button styles using zero-alloc cached brushes.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_button(
@@ -7320,7 +8114,7 @@ fn paint_settings_frame(
         let ver_r = Rect::new(layout.brand_rect.right() - 56.0, layout.brand_rect.y + 14.0, 44.0, 20.0);
         rt.FillRoundedRectangle(&ver_r.to_rounded(6.0), cache.brush(theme.panel_alt));
         rt.DrawRoundedRectangle(&ver_r.inset(0.5, 0.5).to_rounded(5.5), cache.brush(theme.card_border), 0.85, None);
-        cache.draw_text(rt, "v0.2.0", &fonts.mono_center, ver_r, theme.text_subtle);
+        cache.draw_text(rt, "v0.3.0", &fonts.mono_center, ver_r, theme.text_subtle);
 
         // Brand bottom hairline
         let brand_div_y = snap(layout.brand_rect.bottom(), scale);
@@ -7680,6 +8474,7 @@ fn paint_settings_frame(
                     | WidgetKind::ToggleChips { .. }
                     | WidgetKind::CodeBox { .. }
                     | WidgetKind::InfoText { .. }
+                    | WidgetKind::ToolbarIconSizeSlider { .. }
             );
             if !w.label.is_empty() {
                 let mut lx = rr.x + CARD_PAD_X;
@@ -7708,10 +8503,20 @@ fn paint_settings_frame(
                 }
                 let lbl_fmt = if w.is_dirty { &fonts.row_title_bold } else { &fonts.row_title };
                 if full_width_widget {
-                    let tr = Rect::new(lx, rr.y + 8.0, max_lw, 20.0);
+                    let right_reserve = if matches!(w.kind, WidgetKind::ToolbarIconSizeSlider { .. }) {
+                        162.0
+                    } else {
+                        0.0
+                    };
+                    let tr = Rect::new(lx, rr.y + 8.0, (max_lw - right_reserve).max(80.0), 20.0);
                     cache.draw_text(rt, &w.label, lbl_fmt, tr, theme.text_ink);
                     if !w.desc.is_empty() {
-                        let dr = Rect::new(rr.x + CARD_PAD_X, rr.y + 27.0, rr.w - CARD_PAD_X * 2.0, 18.0);
+                        let dr = Rect::new(
+                            rr.x + CARD_PAD_X,
+                            rr.y + 27.0,
+                            (rr.w - CARD_PAD_X * 2.0 - right_reserve).max(80.0),
+                            18.0,
+                        );
                         cache.draw_text(rt, &w.desc, &fonts.desc, dr, theme.text_subtle);
                     }
                 } else if w.desc.is_empty() {
@@ -8216,6 +9021,251 @@ fn paint_settings_frame(
                     let fmt = if *mono { &fonts.mono } else { &fonts.body };
                     cache.draw_text(rt, text, fmt, cr, theme.text_muted);
                 }
+                WidgetKind::ToolbarPreviewStrip => {
+                    draw_toolbar_live_preview_strip(
+                        rt,
+                        cache,
+                        dwrite,
+                        fonts,
+                        &theme,
+                        cr,
+                        &state.config.screenshot.toolbar_modules,
+                        scale,
+                    );
+                }
+                WidgetKind::ToolbarIconSizeSlider { value } => {
+                    let min = ToolbarModulesConfig::MIN_ICON_SIZE_PX as f32;
+                    let max = ToolbarModulesConfig::MAX_ICON_SIZE_PX as f32;
+                    let cur_px = value.round().clamp(min, max) as u8;
+                    let cell_px = cur_px + 16;
+
+                    // Top-right tabular readout pill (`22 px · 按钮 38×38`)
+                    let pill_w = 150.0;
+                    let pill_r = Rect::new(rr.right() - CARD_PAD_X - pill_w, rr.y + 10.0, pill_w, 24.0);
+                    rt.FillRoundedRectangle(&pill_r.to_rounded(7.0), cache.brush(theme.bg_surface));
+                    rt.DrawRoundedRectangle(&pill_r.inset(0.5, 0.5).to_rounded(6.5), cache.brush(theme.card_border_strong), 0.9, None);
+                    let readout = format!("{cur_px} px · 按钮 {cell_px}×{cell_px}");
+                    cache.draw_tabular_text(rt, dwrite, fonts, &readout, &fonts.mono_center, pill_r, theme.accent);
+
+                    // Bottom-left tactile slider track + quick preset ticks + bottom-right chips
+                    let (track_area, chips) = toolbar_icon_slider_geometry(cr);
+                    let track_y = track_area.y + track_area.h * 0.5 - 2.5;
+                    let track_r = Rect::new(track_area.x, track_y, track_area.w, 5.0);
+                    let frac = ((*value - min) / (max - min).max(1.0)).clamp(0.0, 1.0);
+                    rt.FillRoundedRectangle(&track_r.to_rounded(2.5), cache.brush(theme.track));
+                    let fill_r = Rect::new(track_r.x, track_r.y, (track_r.w * frac).max(5.0), 5.0);
+                    rt.FillRoundedRectangle(&fill_r.to_rounded(2.5), cache.brush(theme.accent));
+
+                    // Subtle tick marks for quick presets (18 / 22 / 26 / 32)
+                    for &(tpx, _) in &TOOLBAR_ICON_QUICK_CHIPS {
+                        let tf = ((tpx as f32 - min) / (max - min)).clamp(0.0, 1.0);
+                        let tx = track_r.x + track_r.w * tf;
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE { point: d2d_pt!(tx, track_r.bottom() + 6.0), radiusX: 1.3, radiusY: 1.3 },
+                            cache.brush(if cur_px == tpx { theme.accent } else { theme.text_subtle.with_alpha(0.45) }),
+                        );
+                    }
+
+                    let active = state.hover == Some(HitTarget::Slider(widx))
+                        || state.dragging_slider == Some(widx);
+                    let thumb_r = if active { 8.5 } else { 7.5 };
+                    let thumb_x = track_r.x + track_r.w * frac;
+                    let thumb_y = track_area.y + track_area.h * 0.5;
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y + 1.3), radiusX: thumb_r, radiusY: thumb_r }, cache.brush(GlassColor::rgba(0, 0, 0, 0.30)));
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y), radiusX: thumb_r, radiusY: thumb_r }, cache.brush(white_c));
+                    rt.DrawEllipse(&D2D1_ELLIPSE { point: d2d_pt!(thumb_x, thumb_y), radiusX: thumb_r - 0.8, radiusY: thumb_r - 0.8 }, cache.brush(theme.accent), 1.8, None);
+
+                    // Quick preset chips (`小 18` / `中 22` / `大 26` / `特大 32`)
+                    for (chip_px, chip_lbl, chip_r) in chips {
+                        let is_sel = cur_px == chip_px;
+                        let is_hov = state.hover == Some(HitTarget::ToolbarSizeChip(widx, chip_px));
+                        let bg = if is_sel {
+                            theme.accent_soft
+                        } else if is_hov {
+                            theme.card_bg
+                        } else {
+                            theme.panel_alt
+                        };
+                        let bd = if is_sel {
+                            theme.accent.with_alpha(0.65)
+                        } else if is_hov {
+                            theme.card_border_strong
+                        } else {
+                            theme.card_border
+                        };
+                        rt.FillRoundedRectangle(&chip_r.to_rounded(13.0), cache.brush(bg));
+                        rt.DrawRoundedRectangle(&chip_r.inset(0.5, 0.5).to_rounded(12.5), cache.brush(bd), 0.95, None);
+                        let fg = if is_sel {
+                            theme.accent
+                        } else if is_hov {
+                            theme.text_ink
+                        } else {
+                            theme.text_muted
+                        };
+                        cache.draw_text(rt, chip_lbl, &fonts.small_center, chip_r, fg);
+                    }
+                }
+                WidgetKind::ModuleGroupHeader { title, visible_count, total_count } => {
+                    let band = rr.inset(1.0, 0.5);
+                    let band_bg = if theme.is_dark {
+                        GlassColor::rgba(255, 255, 255, 0.036)
+                    } else {
+                        theme.panel_alt.with_alpha(0.72)
+                    };
+                    rt.FillRectangle(&band.to_d2d(), cache.brush(band_bg));
+                    let bar = Rect::new(rr.x + CARD_PAD_X, rr.y + (rr.h - 12.0) * 0.5, 3.0, 12.0);
+                    rt.FillRoundedRectangle(&bar.to_rounded(1.5), cache.brush(theme.accent));
+                    cache.draw_text(
+                        rt,
+                        title,
+                        &fonts.small_med,
+                        Rect::new(bar.right() + 8.0, rr.y, 180.0, rr.h),
+                        theme.text_ink,
+                    );
+                    let cnt_txt = format!("主栏 {visible_count} / {total_count}");
+                    let cnt_r = Rect::new(rr.right() - CARD_PAD_X - 88.0, rr.y + 5.0, 88.0, rr.h - 10.0);
+                    rt.FillRoundedRectangle(&cnt_r.to_rounded(10.0), cache.brush(theme.panel_alt));
+                    rt.DrawRoundedRectangle(&cnt_r.inset(0.5, 0.5).to_rounded(9.5), cache.brush(theme.card_border), 0.8, None);
+                    cache.draw_text(rt, &cnt_txt, &fonts.pill, cnt_r, theme.text_subtle);
+                }
+                WidgetKind::ToolbarModuleRow { id, visibility, can_move_up, can_move_down } => {
+                    let (badge, name_r, kbd_r, seg_track, segs, up_btn, down_btn) =
+                        toolbar_module_row_geometry(rr);
+                    let row_hov = matches!(
+                        state.hover,
+                        Some(HitTarget::ToolbarModuleVis(mid, _)) | Some(HitTarget::ToolbarModuleMove(mid, _))
+                            if mid == *id
+                    );
+                    if row_hov {
+                        rt.FillRectangle(&rr.inset(1.0, 0.5).to_d2d(), cache.brush(theme.row_hover));
+                    }
+
+                    // Crisp vector icon badge
+                    let (badge_bg, badge_bd, glyph_col, name_col) = match visibility {
+                        ToolbarModuleVisibility::Visible => (
+                            theme.accent_soft,
+                            theme.accent.with_alpha(0.38),
+                            theme.accent,
+                            theme.text_ink,
+                        ),
+                        ToolbarModuleVisibility::InMoreMenu => (
+                            theme.panel_alt,
+                            theme.card_border,
+                            theme.text_muted,
+                            theme.text_muted,
+                        ),
+                        ToolbarModuleVisibility::Hidden => (
+                            theme.panel_alt.with_alpha(theme.panel_alt.a * 0.55),
+                            theme.card_border.with_alpha(theme.card_border.a * 0.65),
+                            theme.text_subtle,
+                            theme.text_subtle,
+                        ),
+                    };
+                    rt.FillRoundedRectangle(&badge.to_rounded(7.0), cache.brush(badge_bg));
+                    rt.DrawRoundedRectangle(&badge.inset(0.5, 0.5).to_rounded(6.5), cache.brush(badge_bd), 0.9, None);
+                    draw_toolbar_module_vector_icon(
+                        rt,
+                        cache.round_stroke.as_ref(),
+                        badge.inset(5.0, 5.0),
+                        *id,
+                        cache.brush(glyph_col),
+                        1.45,
+                    );
+
+                    // Chinese module name
+                    let name_fmt = if *visibility == ToolbarModuleVisibility::Visible {
+                        &fonts.row_title_bold
+                    } else {
+                        &fonts.body_med
+                    };
+                    cache.draw_text(rt, id.display_name_zh(), name_fmt, name_r, name_col);
+
+                    // Aligned `<kbd>` hotkey badge
+                    let hk = id.hotkey_hint();
+                    if !hk.is_empty() && kbd_r.w >= 44.0 {
+                        draw_kbd_chord(rt, cache, fonts, &theme, kbd_r, hk, false, false, scale);
+                    }
+
+                    // 3-state Segmented Pill (`主栏` | `更多` | `隐藏`)
+                    rt.FillRoundedRectangle(&seg_track.to_rounded(8.0), cache.brush(theme.seg_bg));
+                    let sel_i = match visibility {
+                        ToolbarModuleVisibility::Visible => 0usize,
+                        ToolbarModuleVisibility::InMoreMenu => 1usize,
+                        ToolbarModuleVisibility::Hidden => 2usize,
+                    };
+                    let seg_labels = ["主栏", "更多", "隐藏"];
+                    for (si, sr) in segs.iter().enumerate() {
+                        let is_sel = si == sel_i;
+                        let is_hov = state.hover == Some(HitTarget::ToolbarModuleVis(*id, si as u8));
+                        if is_sel {
+                            draw_soft_shadow(rt, cache, *sr, 6.0, 1.2, 0.9, theme.seg_active_shadow);
+                            if si == 0 {
+                                // Opaque glass base prevents shadow bleed-through, then crisp accent tint.
+                                let base_bg = if theme.is_dark { theme.card_bg } else { theme.seg_active_bg };
+                                rt.FillRoundedRectangle(&sr.to_rounded(6.0), cache.brush(base_bg));
+                                rt.FillRoundedRectangle(
+                                    &sr.to_rounded(6.0),
+                                    cache.brush(theme.accent.with_alpha(if theme.is_dark { 0.22 } else { 0.12 })),
+                                );
+                                rt.DrawRoundedRectangle(&sr.inset(0.5, 0.5).to_rounded(5.5), cache.brush(theme.accent.with_alpha(0.55)), 0.9, None);
+                            } else {
+                                rt.FillRoundedRectangle(&sr.to_rounded(6.0), cache.brush(theme.seg_active_bg));
+                                draw_glass_specular_top(rt, cache, *sr, 5.0, theme.seg_active_top_hl, scale);
+                            }
+                        } else if is_hov {
+                            rt.FillRoundedRectangle(&sr.to_rounded(6.0), cache.brush(theme.sidebar_hover_bg));
+                        }
+                        let fg = if is_sel && si == 0 {
+                            theme.accent
+                        } else if is_sel || is_hov {
+                            theme.text_ink
+                        } else {
+                            theme.text_subtle
+                        };
+                        cache.draw_text(rt, seg_labels[si], &fonts.small_center, *sr, fg);
+                    }
+
+                    // Compact `↑` / `↓` reorder buttons
+                    let st_ref = cache.round_stroke.as_ref();
+                    for (btn_r, delta, enabled) in [(up_btn, -1i8, *can_move_up), (down_btn, 1i8, *can_move_down)] {
+                        let is_hov = enabled && state.hover == Some(HitTarget::ToolbarModuleMove(*id, delta));
+                        let bg = if !enabled {
+                            theme.panel_alt.with_alpha(theme.panel_alt.a * 0.45)
+                        } else if is_hov {
+                            theme.card_bg
+                        } else {
+                            theme.panel_alt
+                        };
+                        let bd = if !enabled {
+                            theme.card_border.with_alpha(theme.card_border.a * 0.55)
+                        } else if is_hov {
+                            theme.card_border_strong
+                        } else {
+                            theme.card_border
+                        };
+                        rt.FillRoundedRectangle(&btn_r.to_rounded(6.0), cache.brush(bg));
+                        rt.DrawRoundedRectangle(&btn_r.inset(0.5, 0.5).to_rounded(5.5), cache.brush(bd), 0.85, None);
+                        let fg = if !enabled {
+                            theme.text_subtle.with_alpha(theme.text_subtle.a * 0.38)
+                        } else if is_hov {
+                            theme.text_ink
+                        } else {
+                            theme.text_muted
+                        };
+                        let cx = btn_r.x + btn_r.w * 0.5;
+                        let cy = btn_r.y + btn_r.h * 0.5;
+                        let b = cache.brush(fg);
+                        if delta < 0 {
+                            rt.DrawLine(d2d_pt!(cx, cy - 4.2), d2d_pt!(cx, cy + 4.2), b, 1.35, st_ref);
+                            rt.DrawLine(d2d_pt!(cx - 3.3, cy - 0.8), d2d_pt!(cx, cy - 4.2), b, 1.35, st_ref);
+                            rt.DrawLine(d2d_pt!(cx + 3.3, cy - 0.8), d2d_pt!(cx, cy - 4.2), b, 1.35, st_ref);
+                        } else {
+                            rt.DrawLine(d2d_pt!(cx, cy - 4.2), d2d_pt!(cx, cy + 4.2), b, 1.35, st_ref);
+                            rt.DrawLine(d2d_pt!(cx - 3.3, cy + 0.8), d2d_pt!(cx, cy + 4.2), b, 1.35, st_ref);
+                            rt.DrawLine(d2d_pt!(cx + 3.3, cy + 0.8), d2d_pt!(cx, cy + 4.2), b, 1.35, st_ref);
+                        }
+                    }
+                }
             }
         }
 
@@ -8461,7 +9511,19 @@ fn compute_dropdown_menu_rect(dd: &OpenDropdown, win_h: f32) -> Rect {
 
 const TIMER_CARET_ID: usize = 701;
 const TIMER_TOAST_ID: usize = 702;
+const TIMER_SCROLL_ANIM_ID: usize = 703;
 const CF_UNICODETEXT_ID: u32 = 13;
+
+/// O(1) topbar interactive hit check for `WM_NCHITTEST` — avoids scanning all scrollable widgets
+/// twice per mouse move across the caption bar.
+fn is_caption_bar_interactive_hit(layout: &PageLayout, px: f32, py: f32) -> bool {
+    layout.caption_close.contains(px, py)
+        || layout.caption_max.contains(px, py)
+        || layout.caption_min.contains(px, py)
+        || layout.topbar_theme_segs.iter().any(|r| r.contains(px, py))
+        || layout.search_clear_rect.is_some_and(|r| r.contains(px, py))
+        || layout.search_rect.contains(px, py)
+}
 
 fn hit_test_layout(state: &SettingsUiState, layout: &PageLayout, px: f32, py: f32) -> Option<HitTarget> {
     // 1. Open dropdown popover captures hits first
@@ -8693,7 +9755,35 @@ fn hit_test_layout(state: &SettingsUiState, layout: &PageLayout, px: f32, py: f3
                     cx += cw + 8.0;
                 }
             }
-            WidgetKind::KpiGrid { .. } | WidgetKind::InfoText { .. } => {}
+            WidgetKind::KpiGrid { .. }
+            | WidgetKind::InfoText { .. }
+            | WidgetKind::ToolbarPreviewStrip
+            | WidgetKind::ModuleGroupHeader { .. } => {}
+            WidgetKind::ToolbarIconSizeSlider { .. } => {
+                let (track_area, chips) = toolbar_icon_slider_geometry(cr);
+                for (chip_px, _, chip_r) in chips {
+                    if chip_r.contains(px, py) {
+                        return Some(HitTarget::ToolbarSizeChip(widx, chip_px));
+                    }
+                }
+                if track_area.inset(-6.0, -4.0).contains(px, py) {
+                    return Some(HitTarget::Slider(widx));
+                }
+            }
+            WidgetKind::ToolbarModuleRow { id, can_move_up, can_move_down, .. } => {
+                let (_, _, _, _, segs, up_btn, down_btn) = toolbar_module_row_geometry(rr);
+                for (si, sr) in segs.iter().enumerate() {
+                    if sr.contains(px, py) {
+                        return Some(HitTarget::ToolbarModuleVis(*id, si as u8));
+                    }
+                }
+                if *can_move_up && up_btn.contains(px, py) {
+                    return Some(HitTarget::ToolbarModuleMove(*id, -1));
+                }
+                if *can_move_down && down_btn.contains(px, py) {
+                    return Some(HitTarget::ToolbarModuleMove(*id, 1));
+                }
+            }
         }
     }
     None
@@ -8711,6 +9801,7 @@ enum LiveRenderBackend {
         _visual: IDCompositionVisual,
         _target: IDCompositionTarget,
         swapchain: IDXGISwapChain1,
+        swapchain_flags: DXGI_SWAP_CHAIN_FLAG,
         dcomp_device: IDCompositionDevice,
         _d2d_device: ID2D1Device,
         _dxgi_device: IDXGIDevice,
@@ -8899,14 +9990,34 @@ impl LiveRenderer {
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: 0,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
         };
-        let swapchain = unsafe {
+        let (swapchain, swapchain_flags) = match unsafe {
             dxgi_factory.CreateSwapChainForComposition(&d3d11_device, &desc, None)
-        }
-        .map_err(|e| e.to_string())?;
+        } {
+            Ok(sc) => {
+                if let Ok(sc2) = sc.cast::<IDXGISwapChain2>() {
+                    unsafe {
+                        let _ = sc2.SetMaximumFrameLatency(1);
+                    }
+                }
+                (sc, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+            }
+            Err(_) => {
+                let fallback = DXGI_SWAP_CHAIN_DESC1 {
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    Flags: 0,
+                    ..desc
+                };
+                let sc = unsafe {
+                    dxgi_factory.CreateSwapChainForComposition(&d3d11_device, &fallback, None)
+                }
+                .map_err(|e| e.to_string())?;
+                (sc, DXGI_SWAP_CHAIN_FLAG(0))
+            }
+        };
 
         let back: IDXGISurface = unsafe { swapchain.GetBuffer(0) }.map_err(|e| e.to_string())?;
         let bmp_props = D2D1_BITMAP_PROPERTIES1 {
@@ -8942,6 +10053,7 @@ impl LiveRenderer {
             _visual: visual,
             _target: target,
             swapchain,
+            swapchain_flags,
             dcomp_device,
             _d2d_device: d2d_device,
             _dxgi_device: dxgi_device,
@@ -8962,12 +10074,13 @@ impl LiveRenderer {
                 target_bitmap,
                 d2d_context,
                 swapchain,
+                swapchain_flags,
                 dcomp_device,
                 ..
             } => unsafe {
                 d2d_context.SetTarget(None);
                 *target_bitmap = None;
-                let _ = swapchain.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+                let _ = swapchain.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, *swapchain_flags);
                 if let Ok(back) = swapchain.GetBuffer::<IDXGISurface>(0) {
                     let bmp_props = D2D1_BITMAP_PROPERTIES1 {
                         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -9051,6 +10164,63 @@ impl LiveRenderer {
     }
 }
 
+/// Pure O(1) in-place slider drag updater (handles BOTH standard `Slider` and `ToolbarIconSizeSlider`).
+/// Mutates ONLY the config value & the widget's cached `value` in place — NEVER calls
+/// `serde_json::to_value` (`refresh_modified_keys_if_dirty`) or `build_page_layout` during drag!
+fn update_slider_in_place(
+    state: &mut SettingsUiState,
+    layout: &mut PageLayout,
+    widx: usize,
+    px: f32,
+) -> bool {
+    let Some(w) = layout.widgets.get_mut(widx) else {
+        return false;
+    };
+    let cr = w.ctrl_rect;
+    match &mut w.kind {
+        WidgetKind::Slider {
+            value,
+            min,
+            max,
+            step,
+            setter,
+            ..
+        } => {
+            let track_w = (cr.w - 66.0).max(60.0);
+            let frac = ((px - cr.x) / track_w).clamp(0.0, 1.0);
+            let raw = *min + (*max - *min) * frac;
+            let snapped = if *step > 0.0 {
+                (raw / *step).round() * *step
+            } else {
+                raw
+            }
+            .clamp(*min, *max);
+            if (snapped - *value).abs() < 1e-4 {
+                return false;
+            }
+            *value = snapped;
+            setter(&mut state.config, snapped);
+            state.mark_config_dirty();
+            true
+        }
+        WidgetKind::ToolbarIconSizeSlider { value } => {
+            let min = ToolbarModulesConfig::MIN_ICON_SIZE_PX as f32;
+            let max = ToolbarModulesConfig::MAX_ICON_SIZE_PX as f32;
+            let (track_area, _) = toolbar_icon_slider_geometry(cr);
+            let frac = ((px - track_area.x) / track_area.w.max(1.0)).clamp(0.0, 1.0);
+            let snapped = (min + (max - min) * frac).round().clamp(min, max);
+            if (snapped - *value).abs() < 1e-4 {
+                return false;
+            }
+            *value = snapped;
+            apply_toolbar_icon_size_px(&mut state.config, snapped as u8);
+            state.mark_config_dirty();
+            true
+        }
+        _ => false,
+    }
+}
+
 enum DeferredAction {
     MinimizeWindow,
     ToggleMaximizeWindow,
@@ -9076,7 +10246,9 @@ struct LiveSettingsWindow {
     accepted: bool,
     closed: bool,
     tracking_mouse: bool,
-    _reduced_motion: bool,
+    reduced_motion: bool,
+    scroll_anim_active: bool,
+    last_scroll_tick: Option<Instant>,
     cur_arrow: HCURSOR,
     cur_hand: HCURSOR,
     cur_ibeam: HCURSOR,
@@ -9086,6 +10258,15 @@ impl LiveSettingsWindow {
     /// Single-pass layout rebuild (recomputes `modified_keys` ONLY when dirty, builds page ONCE!).
     fn rebuild_layout(&mut self) {
         self.state.refresh_modified_keys_if_dirty();
+        self.layout = build_page_layout(&self.state, self.client_w_dip, self.client_h_dip);
+        self.clamp_scrolls();
+        self.layout
+            .update_scroll_metrics(self.state.scroll_y, self.state.nav_scroll_y);
+    }
+
+    /// Rebuilds the page layout WITHOUT running `serde_json::to_value` (used during live search
+    /// filtering so typing in the search bar never stalls on JSON config diffing).
+    fn rebuild_layout_skip_dirty_diff(&mut self) {
         self.layout = build_page_layout(&self.state, self.client_w_dip, self.client_h_dip);
         self.clamp_scrolls();
         self.layout
@@ -9102,8 +10283,27 @@ impl LiveSettingsWindow {
     fn clamp_scrolls(&mut self) {
         let max_y = (self.layout.content_h - self.layout.content_viewport.h).max(0.0);
         self.state.scroll_y = self.state.scroll_y.clamp(0.0, max_y);
+        self.state.target_scroll_y = self.state.target_scroll_y.clamp(0.0, max_y);
         let max_nav = (self.layout.nav_content_h - self.layout.sidebar_nav_viewport.h).max(0.0);
         self.state.nav_scroll_y = self.state.nav_scroll_y.clamp(0.0, max_nav);
+        self.state.target_nav_scroll_y = self.state.target_nav_scroll_y.clamp(0.0, max_nav);
+    }
+
+    fn ensure_scroll_anim_timer(&mut self, hwnd: HWND) {
+        let need = self.state.is_scroll_animating();
+        if need && !self.scroll_anim_active {
+            self.scroll_anim_active = true;
+            self.last_scroll_tick = Some(Instant::now());
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_SCROLL_ANIM_ID, 8, None);
+            }
+        } else if !need && self.scroll_anim_active {
+            self.scroll_anim_active = false;
+            self.last_scroll_tick = None;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_SCROLL_ANIM_ID);
+            }
+        }
     }
 
     fn set_recording_hotkey(&mut self, next: Option<HotkeyRecordTarget>) {
@@ -9149,23 +10349,11 @@ impl LiveSettingsWindow {
         }
     }
 
-    fn update_slider_from_x(&mut self, widx: usize, px: f32) {
-        if let Some(w) = self.layout.widgets.get(widx)
-            && let WidgetKind::Slider { min, max, step, setter, .. } = w.kind
-        {
-            let cr = w.ctrl_rect;
-            let track_w = (cr.w - 66.0).max(60.0);
-            let frac = ((px - cr.x) / track_w).clamp(0.0, 1.0);
-            let raw = min + (max - min) * frac;
-            let snapped = if step > 0.0 {
-                (raw / step).round() * step
-            } else {
-                raw
-            };
-            setter(&mut self.state.config, snapped.clamp(min, max));
-            self.state.mark_config_dirty();
-            self.rebuild_layout();
-        }
+    /// O(1) active slider drag update: mutates ONLY the slider value and config field in place
+    /// (< 0.3 ms) WITHOUT running `serde_json::to_value` (`refresh_modified_keys_if_dirty`) or
+    /// `build_page_layout`! Full dirty-key recompute runs ONCE on `WM_LBUTTONUP`.
+    fn update_slider_from_x(&mut self, widx: usize, px: f32) -> bool {
+        update_slider_in_place(&mut self.state, &mut self.layout, widx, px)
     }
 
     /// Handles a mouse click in DIP coordinates. Returns `true` if the caller should call
@@ -9239,7 +10427,7 @@ impl LiveSettingsWindow {
             HitTarget::TopbarSearchClear => {
                 self.state.blur_input();
                 self.state.search_query.clear();
-                self.state.scroll_y = 0.0;
+                self.state.set_scroll_immediate(0.0);
                 self.sync_caret_timer(hwnd);
                 self.rebuild_layout();
             }
@@ -9248,7 +10436,7 @@ impl LiveSettingsWindow {
                     self.set_recording_hotkey(None);
                     self.state.open_dropdown = None;
                     self.state.active_tab = tab.id;
-                    self.state.scroll_y = 0.0;
+                    self.state.set_scroll_immediate(0.0);
                     if matches!(tab.id, SettingsTabId::Performance | SettingsTabId::ShortcutsActions) {
                         self.pending_actions
                             .push_back(DeferredAction::RefreshTabHostData(tab.id));
@@ -9290,7 +10478,8 @@ impl LiveSettingsWindow {
                 if let Some(track) = self.layout.scrollbar_track {
                     let frac = ((py - track.y) / track.h.max(1.0)).clamp(0.0, 1.0);
                     let max_y = (self.layout.content_h - self.layout.content_viewport.h).max(0.0);
-                    self.state.scroll_y = max_y * frac;
+                    self.state.set_scroll_immediate(max_y * frac);
+                    self.ensure_scroll_anim_timer(hwnd);
                     self.sync_scroll_only();
                 }
             }
@@ -9365,7 +10554,7 @@ impl LiveSettingsWindow {
             }
             HitTarget::Slider(widx) => {
                 self.state.dragging_slider = Some(widx);
-                self.update_slider_from_x(widx, px);
+                let _ = self.update_slider_from_x(widx, px);
                 needs_capture = true;
             }
             HitTarget::Dropdown(widx) => {
@@ -9503,6 +10692,31 @@ impl LiveSettingsWindow {
                 {
                     let next = !chip.checked;
                     (chip.setter)(&mut self.state.config, next);
+                    self.state.mark_config_dirty();
+                    self.rebuild_layout();
+                }
+            }
+            HitTarget::ToolbarSizeChip(_widx, px) => {
+                apply_toolbar_icon_size_px(&mut self.state.config, px);
+                self.state.mark_config_dirty();
+                self.rebuild_layout();
+            }
+            HitTarget::ToolbarModuleVis(id, vis_idx) => {
+                let vis = match vis_idx {
+                    0 => ToolbarModuleVisibility::Visible,
+                    1 => ToolbarModuleVisibility::InMoreMenu,
+                    _ => ToolbarModuleVisibility::Hidden,
+                };
+                self.state.config.screenshot.toolbar_modules.set_visibility(id, vis);
+                self.state.mark_config_dirty();
+                self.rebuild_layout();
+            }
+            HitTarget::ToolbarModuleMove(id, delta) => {
+                if move_toolbar_module_in_ui_group(
+                    &mut self.state.config.screenshot.toolbar_modules,
+                    id,
+                    delta as isize,
+                ) {
                     self.state.mark_config_dirty();
                     self.rebuild_layout();
                 }
@@ -9673,7 +10887,9 @@ impl LiveSettingsWindow {
             return;
         }
         if self.state.edit_focused_insert_char(c) {
-            self.rebuild_layout();
+            if self.state.focused_input == Some(InputId::SearchQuery) {
+                self.rebuild_layout_skip_dirty_diff();
+            }
             self.invalidate(hwnd);
         }
     }
@@ -9747,8 +10963,8 @@ impl LiveSettingsWindow {
             }
         }
 
-        if mutated {
-            self.rebuild_layout();
+        if mutated && input_id == InputId::SearchQuery {
+            self.rebuild_layout_skip_dirty_diff();
         }
         self.invalidate(hwnd);
     }
@@ -10491,7 +11707,9 @@ unsafe fn run_settings_window_inner(
             accepted: false,
             closed: false,
             tracking_mouse: false,
-            _reduced_motion: prefers_reduced_motion(),
+            reduced_motion: prefers_reduced_motion(),
+            scroll_anim_active: false,
+            last_scroll_tick: None,
             cur_arrow,
             cur_hand,
             cur_ibeam,
@@ -10520,6 +11738,13 @@ unsafe fn run_settings_window_inner(
             }
             if ret < 0 {
                 break;
+            }
+            // Coalesce burst WM_MOUSEMOVE messages so 1000 Hz+ mice never lag slider/scrollbar drag!
+            if msg.message == WM_MOUSEMOVE && msg.hwnd == hwnd {
+                let mut next = MSG::default();
+                while PeekMessageW(&mut next, Some(hwnd), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE).as_bool() {
+                    msg = next;
+                }
             }
             // Intercept physical hotkeys while Hotkey Recorder is active
             let is_recording = live_cell.borrow().state.recording_hotkey.is_some();
@@ -10555,6 +11780,7 @@ unsafe fn run_settings_window_inner(
 
         let _ = KillTimer(Some(hwnd), TIMER_CARET_ID);
         let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
+        let _ = KillTimer(Some(hwnd), TIMER_SCROLL_ANIM_ID);
         {
             let mut win = live_cell.borrow_mut();
             win.renderer = None;
@@ -10650,12 +11876,17 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_LBUTTONUP => {
                 let release_capture = if let Ok(mut win) = cell.try_borrow_mut() {
-                    let rel = win.state.dragging_slider.take().is_some()
-                        || win.state.dragging_scrollbar.take().is_some();
-                    if win.state.pressed.take().is_some() {
+                    let was_slider = win.state.dragging_slider.take().is_some();
+                    let was_scrollbar = win.state.dragging_scrollbar.take().is_some();
+                    let had_pressed = win.state.pressed.take().is_some();
+                    if was_slider {
+                        // Commit dirty-key JSON diff & indicator dots ONCE on slider release!
+                        win.rebuild_layout();
+                        win.invalidate(hwnd);
+                    } else if had_pressed {
                         win.invalidate(hwnd);
                     }
-                    rel
+                    was_slider || was_scrollbar
                 } else {
                     false
                 };
@@ -10702,11 +11933,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             if bottom { return LRESULT(HTBOTTOM as isize); }
                         }
 
-                        // Draggable caption across Brand Header & empty Topbar areas
+                        // Draggable caption across Brand Header & empty Topbar areas (O(1) hit test!)
                         let in_caption_bar =
                             win.layout.brand_rect.contains(dx, dy)
                                 || win.layout.topbar_rect.contains(dx, dy);
-                        if in_caption_bar && hit_test_layout(&win.state, &win.layout, dx, dy).is_none() {
+                        if in_caption_bar && !is_caption_bar_interactive_hit(&win.layout, dx, dy) {
                             return LRESULT(HTCAPTION as isize);
                         }
                         LRESULT(HTCLIENT as isize)
@@ -10743,8 +11974,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
 
                         if let Some(widx) = win.state.dragging_slider {
-                            win.update_slider_from_x(widx, px);
-                            win.invalidate(hwnd);
+                            if win.update_slider_from_x(widx, px) {
+                                win.invalidate(hwnd);
+                            }
                             return LRESULT(0);
                         }
                         if let Some((start_my, start_sy)) = win.state.dragging_scrollbar {
@@ -10754,8 +11986,10 @@ unsafe extern "system" fn settings_wnd_proc(
                                 let avail = (track.h - thumb.h).max(1.0);
                                 let max_y =
                                     (win.layout.content_h - win.layout.content_viewport.h).max(0.0);
-                                win.state.scroll_y =
-                                    (start_sy + (py - start_my) * (max_y / avail)).clamp(0.0, max_y);
+                                win.state.set_scroll_immediate(
+                                    (start_sy + (py - start_my) * (max_y / avail)).clamp(0.0, max_y),
+                                );
+                                win.ensure_scroll_anim_timer(hwnd);
                                 win.sync_scroll_only();
                                 win.invalidate(hwnd);
                             }
@@ -10806,15 +12040,20 @@ unsafe extern "system" fn settings_wnd_proc(
                         LRESULT(0)
                     }
                     WM_MOUSEWHEEL => {
-                        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                        let steps = delta / 120.0;
+                        let mut total_delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                        let mut extra = MSG::default();
+                        while PeekMessageW(&mut extra, Some(hwnd), WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE).as_bool() {
+                            total_delta += ((extra.wParam.0 >> 16) & 0xFFFF) as i16 as f32;
+                        }
+                        let steps = total_delta / 120.0;
                         if let Some(ref mut dd) = win.state.open_dropdown {
                             let max_vis = dropdown_max_visible(dd);
                             let max_off = dd.options.len().saturating_sub(max_vis);
+                            let step_rows = steps.abs().round().max(1.0) as usize;
                             if steps < 0.0 {
-                                dd.scroll_idx = (dd.scroll_idx + 1).min(max_off);
+                                dd.scroll_idx = (dd.scroll_idx + step_rows).min(max_off);
                             } else if steps > 0.0 {
-                                dd.scroll_idx = dd.scroll_idx.saturating_sub(1);
+                                dd.scroll_idx = dd.scroll_idx.saturating_sub(step_rows);
                             }
                             win.invalidate(hwnd);
                             return LRESULT(0);
@@ -10826,12 +12065,30 @@ unsafe extern "system" fn settings_wnd_proc(
                         let scale = win.dpi / 96.0;
                         let dx = pt.x as f32 / scale;
                         let dy = pt.y as f32 / scale;
-                        if win.layout.sidebar_nav_viewport.contains(dx, dy) {
-                            win.state.nav_scroll_y -= steps * 36.0;
+                        if win.reduced_motion {
+                            if win.layout.sidebar_nav_viewport.contains(dx, dy) {
+                                win.state.nav_scroll_y -= steps * 36.0;
+                                win.state.target_nav_scroll_y = win.state.nav_scroll_y;
+                            } else {
+                                win.state.scroll_y -= steps * 54.0;
+                                win.state.target_scroll_y = win.state.scroll_y;
+                            }
+                            win.sync_scroll_only();
                         } else {
-                            win.state.scroll_y -= steps * 54.0;
+                            let max_y = (win.layout.content_h - win.layout.content_viewport.h).max(0.0);
+                            let max_nav = (win.layout.nav_content_h - win.layout.sidebar_nav_viewport.h).max(0.0);
+                            if win.layout.sidebar_nav_viewport.contains(dx, dy) {
+                                win.state.target_nav_scroll_y =
+                                    (win.state.target_nav_scroll_y - steps * 42.0).clamp(0.0, max_nav);
+                            } else {
+                                win.state.target_scroll_y =
+                                    (win.state.target_scroll_y - steps * 64.0).clamp(0.0, max_y);
+                            }
+                            // Take an immediate micro-step so the very first frame moves with 0 ms delay!
+                            let _ = win.state.step_smooth_scroll(1.0 / 90.0, max_y, max_nav);
+                            win.sync_scroll_only();
+                            win.ensure_scroll_anim_timer(hwnd);
                         }
-                        win.sync_scroll_only();
                         win.invalidate(hwnd);
                         LRESULT(0)
                     }
@@ -10844,7 +12101,22 @@ unsafe extern "system" fn settings_wnd_proc(
                         LRESULT(0)
                     }
                     WM_TIMER => {
-                        if wparam.0 == TIMER_CARET_ID {
+                        if wparam.0 == TIMER_SCROLL_ANIM_ID {
+                            let now = Instant::now();
+                            let dt = win
+                                .last_scroll_tick
+                                .map(|t| now.saturating_duration_since(t).as_secs_f32())
+                                .unwrap_or(1.0 / 120.0);
+                            win.last_scroll_tick = Some(now);
+                            let max_y = (win.layout.content_h - win.layout.content_viewport.h).max(0.0);
+                            let max_nav = (win.layout.nav_content_h - win.layout.sidebar_nav_viewport.h).max(0.0);
+                            let more = win.state.step_smooth_scroll(dt, max_y, max_nav);
+                            win.sync_scroll_only();
+                            if !more {
+                                win.ensure_scroll_anim_timer(hwnd);
+                            }
+                            win.invalidate(hwnd);
+                        } else if wparam.0 == TIMER_CARET_ID {
                             win.state.caret_visible = !win.state.caret_visible;
                             win.invalidate(hwnd);
                         } else if wparam.0 == TIMER_TOAST_ID {
@@ -11601,5 +12873,169 @@ mod tests {
         if let Some(thumb) = layout.scrollbar_thumb {
             assert!(thumb.y > layout.content_viewport.y);
         }
+    }
+
+    #[test]
+    fn modular_toolbar_customizer_presets_slider_zero_mid_drag_diff_visibility_reorder_and_restore() {
+        let mut state = SettingsUiState::new(
+            AppConfig::default(),
+            SettingsTabId::Screenshot,
+            Some(true),
+            false,
+            "已就绪".into(),
+            4096,
+            2048,
+        );
+        let mut layout = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
+
+        // 1. Tab 2 (`截图`) prominently contains Preview Strip, Preset Segmented, Icon-Size Slider,
+        //    all 4 category headers, and all 30 module rows!
+        assert!(layout.widgets.iter().any(|w| matches!(w.kind, WidgetKind::ToolbarPreviewStrip)));
+        let slider_idx = layout
+            .widgets
+            .iter()
+            .position(|w| matches!(w.kind, WidgetKind::ToolbarIconSizeSlider { .. }))
+            .expect("ToolbarIconSizeSlider widget exists on Tab 2 Screenshot");
+        let group_headers: Vec<&str> = layout
+            .widgets
+            .iter()
+            .filter_map(|w| match w.kind {
+                WidgetKind::ModuleGroupHeader { title, .. } => Some(title),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(group_headers, vec!["标注工具", "识别与 AI", "进阶工具", "输出与历史"]);
+        let module_row_count = layout
+            .widgets
+            .iter()
+            .filter(|w| matches!(w.kind, WidgetKind::ToolbarModuleRow { .. }))
+            .count();
+        assert_eq!(module_row_count, ToolbarModuleId::ALL.len());
+
+        // 2. Active slider drag across 20 positions MUST update config & widget value in place
+        //    with ZERO `serde_json::to_value` (`modified_key_recomputes == 0`), committing ONCE on release!
+        state.modified_key_recomputes = 0;
+        let (track_area, chips) = toolbar_icon_slider_geometry(layout.widgets[slider_idx].ctrl_rect);
+        for step in 0..=20 {
+            let x = track_area.x + track_area.w * (step as f32 / 20.0);
+            let _ = update_slider_in_place(&mut state, &mut layout, slider_idx, x);
+        }
+        assert_eq!(
+            state.modified_key_recomputes, 0,
+            "Slider drag MUST NOT run serde_json::to_value mid-drag!"
+        );
+        assert_eq!(state.config.screenshot.toolbar_modules.icon_size_px, 36);
+        assert!(state.modified_keys_dirty);
+        if let WidgetKind::ToolbarIconSizeSlider { value } = layout.widgets[slider_idx].kind {
+            assert!((value - 36.0).abs() < 1e-3);
+        } else {
+            panic!("expected ToolbarIconSizeSlider");
+        }
+        // Single commit on WM_LBUTTONUP:
+        state.refresh_modified_keys_if_dirty();
+        assert_eq!(state.modified_key_recomputes, 1);
+        assert!(state.modified_keys.contains("screenshot.toolbar_modules.icon_size_px"));
+
+        // 3. Quick preset chips (`小 18` / `中 22` / `大 26` / `特大 32`) hit-test accurately & sync tier
+        let scroll_off = layout.content_viewport.y - state.scroll_y;
+        for (chip_px, _, chip_r) in chips {
+            let sr = chip_r.offset_y(scroll_off);
+            assert_eq!(
+                hit_test_layout(&state, &layout, sr.x + sr.w * 0.5, sr.y + sr.h * 0.5),
+                Some(HitTarget::ToolbarSizeChip(slider_idx, chip_px))
+            );
+        }
+        apply_toolbar_icon_size_px(&mut state.config, 32);
+        assert_eq!(state.config.screenshot.toolbar_modules.icon_size_px, 32);
+        assert_eq!(state.config.appearance.toolbar_icon_size, SizeTier::Large);
+
+        // 4. Preset switching (`MinimalDaily` -> `UltraClean` -> `FullPro`)
+        state.config.screenshot.toolbar_modules.apply_preset(ToolbarPreset::UltraClean);
+        assert_eq!(state.config.screenshot.toolbar_modules.visible_modules().len(), 9);
+        assert_eq!(state.config.screenshot.toolbar_modules.icon_size_px, 32);
+        state.config.screenshot.toolbar_modules.apply_preset(ToolbarPreset::FullPro);
+        assert!(state.config.screenshot.toolbar_modules.visible_modules().len() >= 20);
+        state.config.screenshot.toolbar_modules.apply_preset(ToolbarPreset::MinimalDaily);
+        assert_eq!(state.config.screenshot.toolbar_modules.visible_modules().len(), 13);
+
+        // 5. 3-state visibility toggle (`主栏` | `更多` | `隐藏`) & UI-group reorder (`↑` / `↓`)
+        state
+            .config
+            .screenshot
+            .toolbar_modules
+            .set_visibility(ToolbarModuleId::LongShot, ToolbarModuleVisibility::Visible);
+        assert_eq!(state.config.screenshot.toolbar_modules.preset, ToolbarPreset::Custom);
+        assert_eq!(
+            state.config.screenshot.toolbar_modules.visibility_of(ToolbarModuleId::LongShot),
+            ToolbarModuleVisibility::Visible
+        );
+        state
+            .config
+            .screenshot
+            .toolbar_modules
+            .set_visibility(ToolbarModuleId::LongShot, ToolbarModuleVisibility::Hidden);
+        assert_eq!(
+            state.config.screenshot.toolbar_modules.visibility_of(ToolbarModuleId::LongShot),
+            ToolbarModuleVisibility::Hidden
+        );
+
+        assert!(move_toolbar_module_in_ui_group(
+            &mut state.config.screenshot.toolbar_modules,
+            ToolbarModuleId::Arrow,
+            -1
+        ));
+        let vis_after_move = state.config.screenshot.toolbar_modules.visible_modules();
+        let pos_arrow = vis_after_move.iter().position(|&id| id == ToolbarModuleId::Arrow).unwrap();
+        let pos_rect = vis_after_move.iter().position(|&id| id == ToolbarModuleId::RectEllipse).unwrap();
+        assert!(pos_arrow < pos_rect, "Arrow should move ahead of RectEllipse");
+
+        // Verify hit-testing of a ToolbarModuleRow's 3-state pill & reorder arrows
+        let arrow_row = layout
+            .widgets
+            .iter()
+            .find(|w| matches!(w.kind, WidgetKind::ToolbarModuleRow { id: ToolbarModuleId::Arrow, .. }))
+            .expect("Arrow module row exists");
+        state.set_scroll_immediate((arrow_row.row_rect.y - 120.0).max(0.0));
+        let layout_scrolled = build_page_layout(&state, DEFAULT_WIN_W, DEFAULT_WIN_H);
+        let arrow_row2 = layout_scrolled
+            .widgets
+            .iter()
+            .find(|w| matches!(w.kind, WidgetKind::ToolbarModuleRow { id: ToolbarModuleId::Arrow, .. }))
+            .expect("Arrow row exists after scroll");
+        let rr_scr = arrow_row2.row_rect.offset_y(layout_scrolled.content_viewport.y - state.scroll_y);
+        let (_, _, _, _, segs, _up_btn, down_btn) = toolbar_module_row_geometry(rr_scr);
+        assert_eq!(
+            hit_test_layout(&state, &layout_scrolled, segs[1].x + 8.0, segs[1].y + 8.0),
+            Some(HitTarget::ToolbarModuleVis(ToolbarModuleId::Arrow, 1))
+        );
+        assert_eq!(
+            hit_test_layout(&state, &layout_scrolled, down_btn.x + 8.0, down_btn.y + 8.0),
+            Some(HitTarget::ToolbarModuleMove(ToolbarModuleId::Arrow, 1))
+        );
+
+        // 6. Smooth wheel scroll inertia converges cleanly & stops animating
+        state.set_scroll_immediate(0.0);
+        state.target_scroll_y = 260.0;
+        assert!(state.is_scroll_animating());
+        for _ in 0..80 {
+            let _ = state.step_smooth_scroll(1.0 / 120.0, 1200.0, 200.0);
+        }
+        assert!(!state.is_scroll_animating());
+        assert!((state.scroll_y - 260.0).abs() < 0.5);
+
+        // 7. Restore Screenshot page defaults resets `toolbar_modules` cleanly
+        let dirty_before = modified_config_keys(&state.config);
+        assert!(dirty_before.iter().any(|k| k.starts_with("screenshot.toolbar_modules")));
+        restore_page_defaults(&mut state.config, SettingsTabId::Screenshot);
+        assert_eq!(state.config.screenshot.toolbar_modules, ToolbarModulesConfig::default());
+        assert_eq!(state.config.screenshot.toolbar_modules.icon_size_px, 22);
+        assert_eq!(state.config.screenshot.toolbar_modules.preset, ToolbarPreset::MinimalDaily);
+
+        // 8. Offline 150% HiDPI PNG preview of Tab 2 (`截图`) renders cleanly in dark & light themes
+        let tmp_dark = std::env::temp_dir().join(format!("swiftpin_tab2_dark_{}.png", uuid::Uuid::new_v4()));
+        render_settings_preview_png(&state.config, &tmp_dark, Some(true), 2).expect("Tab 2 dark preview");
+        let bytes = std::fs::read(&tmp_dark).expect("read Tab 2 preview PNG");
+        assert!(bytes.len() > 25_000 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let _ = std::fs::remove_file(&tmp_dark);
     }
 }

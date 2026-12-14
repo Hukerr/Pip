@@ -73,8 +73,8 @@ use ocr_barcode::{
 use parking_lot::Mutex;
 use pin_manager::{PinContextAction, PinEvent, PinManager, PinRuntimeMode};
 use render_canvas::{
-    composite_annotations, export_image_to_file, CaptureOverlay, GpuContext, OverlayHost,
-    WM_APP_QR_READY, WM_APP_UIA_READY,
+    composite_annotations, export_image_to_file, render_toolbar_preview_png, CaptureOverlay,
+    GpuContext, OverlayHost, WM_APP_AUTOMOSAIC_READY, WM_APP_QR_READY, WM_APP_UIA_READY,
 };
 use screen_recorder::{probe_hardware_h264_encoders, RecordedClip, RecordingSession};
 use std::collections::{HashMap, VecDeque};
@@ -135,6 +135,7 @@ const WM_DRAIN_SHELL_QUEUE: u32 = WM_APP + 26;
 const WM_APP_PIN_OCR_READY: u32 = WM_APP + 53;
 const WM_APP_BG_TOAST: u32 = WM_APP + 54;
 const WM_APP_PIN_EVENT: u32 = WM_APP + 55;
+const WM_APP_SYNC_DONE: u32 = WM_APP + 56;
 
 const TIMER_REAPER_ID: usize = 901;
 const TIMER_PIN_TICK_ID: usize = 902;
@@ -156,6 +157,7 @@ enum ShellEvent {
     PinOcrReady,
     ToastReady,
     PinEventReady,
+    SyncDone,
     Timer(usize),
 }
 
@@ -189,6 +191,7 @@ impl ShellWindowBridge {
                 | ShellEvent::PinOcrReady
                 | ShellEvent::ToastReady
                 | ShellEvent::PinEventReady
+                | ShellEvent::SyncDone
         ) && q.back() == Some(&ev)
         {
             return;
@@ -252,6 +255,10 @@ enum CliAction {
         out_path: PathBuf,
         dark_override: Option<bool>,
     },
+    PreviewToolbar {
+        out_path: PathBuf,
+        show_more_popover: bool,
+    },
     ForwardCommand(AppCommand),
 }
 
@@ -284,6 +291,20 @@ fn parse_cli_args(args: &[String]) -> CliAction {
                     return CliAction::PreviewTranslate {
                         out_path: PathBuf::from(out),
                         dark_override: parse_dark_override_arg(args.get(i + 2)),
+                    };
+                }
+            }
+            "--preview-toolbar" => {
+                if let Some(out) = args.get(i + 1) {
+                    let show_more_popover = args.get(i + 2).is_some_and(|flag| {
+                        matches!(
+                            flag.to_ascii_lowercase().as_str(),
+                            "more" | "popover" | "true" | "1" | "open"
+                        )
+                    });
+                    return CliAction::PreviewToolbar {
+                        out_path: PathBuf::from(out),
+                        show_more_popover,
                     };
                 }
             }
@@ -861,6 +882,8 @@ struct ShellOverlayHost<'a> {
     uia_notify_hwnd: isize,
     qr_latest_seq: Arc<AtomicU64>,
     qr_result: Arc<Mutex<Option<(u64, Vec<BarcodeResult>)>>>,
+    automosaic_latest_seq: Arc<AtomicU64>,
+    automosaic_result: Arc<Mutex<Option<(u64, Vec<PrivacyDetection>)>>>,
 }
 
 impl<'a> ShellOverlayHost<'a> {
@@ -881,6 +904,8 @@ impl<'a> ShellOverlayHost<'a> {
             uia_notify_hwnd: 0,
             qr_latest_seq: Arc::new(AtomicU64::new(0)),
             qr_result: Arc::new(Mutex::new(None)),
+            automosaic_latest_seq: Arc::new(AtomicU64::new(0)),
+            automosaic_result: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -900,6 +925,8 @@ impl<'a> OverlayHost for ShellOverlayHost<'a> {
     fn on_overlay_windows_destroyed(&mut self) {
         self.qr_latest_seq.store(u64::MAX, Ordering::Release);
         self.qr_result.lock().take();
+        self.automosaic_latest_seq.store(u64::MAX, Ordering::Release);
+        self.automosaic_result.lock().take();
         self.excluded_hwnds.clear();
         self.uia_notify_hwnd = 0;
         if let Some(det) = self.ui_detector {
@@ -963,6 +990,56 @@ impl<'a> OverlayHost for ShellOverlayHost<'a> {
             .unwrap_or_default();
         let barcodes = scan_qr_fast(crop);
         detect_privacy_regions(crop, &ocr, &barcodes)
+    }
+
+    fn request_async_auto_mosaic(
+        &mut self,
+        seq: u64,
+        crop: RgbaFrame,
+        notify_hwnd: isize,
+    ) -> bool {
+        if notify_hwnd == 0 {
+            return false;
+        }
+        self.automosaic_latest_seq.store(seq, Ordering::Release);
+        let latest_seq = Arc::clone(&self.automosaic_latest_seq);
+        let result_slot = Arc::clone(&self.automosaic_result);
+        thread::Builder::new()
+            .name("swiftpin-automosaic-async".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                if latest_seq.load(Ordering::Acquire) != seq {
+                    return;
+                }
+                let ocr = WinRtOcrEngine::new()
+                    .recognize(&crop, None)
+                    .unwrap_or_default();
+                if latest_seq.load(Ordering::Acquire) != seq {
+                    return;
+                }
+                let barcodes = scan_qr_fast(&crop);
+                let detections = detect_privacy_regions(&crop, &ocr, &barcodes);
+                if latest_seq.load(Ordering::Acquire) != seq {
+                    return;
+                }
+                *result_slot.lock() = Some((seq, detections));
+                let hwnd = HWND(notify_hwnd as *mut _);
+                unsafe {
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_APP_AUTOMOSAIC_READY,
+                            WPARAM(seq as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            })
+            .is_ok()
+    }
+
+    fn poll_async_auto_mosaic(&mut self) -> Option<(u64, Vec<PrivacyDetection>)> {
+        self.automosaic_result.lock().take()
     }
 
     fn detect_barcodes(&mut self, crop: &RgbaFrame) -> Vec<BarcodeResult> {
@@ -1120,6 +1197,9 @@ struct AppController {
     pending_script_capture: PendingScriptCaptureState,
     last_quick_saved_path: Option<PathBuf>,
     last_auto_sync_at: Instant,
+    config_revision: u64,
+    auto_sync_in_flight: Arc<AtomicBool>,
+    pending_sync_result: Arc<Mutex<Option<(u64, AppConfig, SyncReport)>>>,
 
     reaper_timer_armed: bool,
     pin_timer_armed: bool,
@@ -1227,6 +1307,9 @@ impl AppController {
             pending_script_capture: PendingScriptCaptureState::default(),
             last_quick_saved_path: None,
             last_auto_sync_at: Instant::now(),
+            config_revision: 0,
+            auto_sync_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_sync_result: Arc::new(Mutex::new(None)),
             reaper_timer_armed: false,
             pin_timer_armed: false,
             housekeeping_timer_armed: false,
@@ -1367,6 +1450,7 @@ impl AppController {
                         FloatingBallEvent::PositionChanged(pt) => {
                             // `P0-25`: Persist snapped floating ball position into config.toml!
                             self.config.system.floating_ball_pos = Some((pt.x, pt.y));
+                            self.config_revision = self.config_revision.wrapping_add(1);
                             let _ = self.paths.save_config(&self.config);
                         }
                         FloatingBallEvent::ToggleMode => {
@@ -1375,6 +1459,7 @@ impl AppController {
                                 _ => FloatingBarMode::ExpandedToolbar,
                             };
                             self.config.system.floating_bar_mode = next;
+                            self.config_revision = self.config_revision.wrapping_add(1);
                             if let Some(ref mut fb) = self.floating_ball {
                                 fb.set_mode(
                                     next,
@@ -1391,6 +1476,7 @@ impl AppController {
                         }
                         FloatingBallEvent::DisablePermanently => {
                             self.config.system.floating_bar_mode = FloatingBarMode::Disabled;
+                            self.config_revision = self.config_revision.wrapping_add(1);
                             self.floating_ball = None;
                             let _ = self.paths.save_config(&self.config);
                             self.sync_timers();
@@ -1415,6 +1501,8 @@ impl AppController {
                 self.process_pin_events();
                 if self.pin_manager.active_count() == 0 {
                     self.sync_pin_residency();
+                } else {
+                    self.sync_timers();
                 }
             }
             ShellEvent::PinOcrReady => {
@@ -1444,6 +1532,31 @@ impl AppController {
                     self.notify_toast(&title, &body);
                 }
             }
+            ShellEvent::SyncDone => {
+                let sync_res = self.pending_sync_result.lock().take();
+                if let Some((base_rev, synced_cfg, report)) = sync_res {
+                    if self.config_revision == base_rev {
+                        if report.pulled_keys > 0 {
+                            self.apply_updated_config(synced_cfg);
+                        } else {
+                            self.config = synced_cfg;
+                            let _ = self.paths.save_config(&self.config);
+                        }
+                    } else {
+                        // Preserve newer local edits made while background sync was in flight.
+                        self.config.sync.last_sync_ms = synced_cfg.sync.last_sync_ms;
+                        for (k, ts) in synced_cfg.sync.key_updated_at_ms {
+                            self.config
+                                .sync
+                                .key_updated_at_ms
+                                .entry(k)
+                                .and_modify(|cur| *cur = (*cur).max(ts))
+                                .or_insert(ts);
+                        }
+                        let _ = self.paths.save_config(&self.config);
+                    }
+                }
+            }
             ShellEvent::Timer(timer_id) => self.on_timer(timer_id),
         }
     }
@@ -1468,7 +1581,9 @@ impl AppController {
             self.reaper_timer_armed = false;
         }
 
-        let want_pins = self.pin_manager.active_count() > 0;
+        // Gate 33ms pin timer strictly on pins that need periodic ticks (playing GIF/APNG/WebP,
+        // LiveWindow, Click-Through strip, or pending zoom sharpen) — 0% wakeup for static pins!
+        let want_pins = self.pin_manager.needs_periodic_tick();
         if want_pins && !self.pin_timer_armed {
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), TIMER_PIN_TICK_ID, 33, None);
@@ -1557,6 +1672,32 @@ impl AppController {
         let hdr = self.config.screenshot.hdr_filter;
         self.capture_session
             .get_or_insert_with(|| CaptureSession::new(mode, hdr))
+    }
+
+    /// Return the cached `VirtualDesktop` topology from `CaptureSession` without redundant
+    /// `EnumDisplayMonitors` / DXGI enumeration (`-10.3 ms` per capture trigger!), automatically
+    /// refreshing after `WM_DISPLAYCHANGE` calls `invalidate_desktop_topology()`.
+    fn ensure_desktop_cached(&mut self) -> Result<core_types::VirtualDesktop, capture_engine::CaptureError> {
+        let cap = self.ensure_capture_session();
+        if let Some(desktop) = cap.cached_desktop() {
+            return Ok(desktop.clone());
+        }
+        cap.refresh_monitors().cloned()
+    }
+
+    fn persist_toolbar_icon_size_if_changed(&mut self, updated_px: Option<u8>) {
+        if let Some(px) = updated_px {
+            let clamped = px.clamp(
+                core_types::ToolbarModulesConfig::MIN_ICON_SIZE_PX,
+                core_types::ToolbarModulesConfig::MAX_ICON_SIZE_PX,
+            );
+            if self.config.screenshot.toolbar_modules.icon_size_px != clamped {
+                self.config.screenshot.toolbar_modules.set_icon_size_px(clamped);
+                self.config.sync_toolbar_icon_size_from_px();
+                self.config_revision = self.config_revision.wrapping_add(1);
+                let _ = self.paths.save_config(&self.config);
+            }
+        }
     }
 
     fn current_template_context(&self, width: u32, height: u32) -> TemplateContext {
@@ -1705,6 +1846,7 @@ impl AppController {
             AppCommand::ToggleClickThrough(opt_id) => {
                 if let Some(id) = opt_id.or_else(|| self.pin_manager.focused_pin()) {
                     self.pin_manager.toggle_click_through(id);
+                    self.sync_timers();
                 }
             }
             AppCommand::SetAllPinsThumbnailMode(enabled) => {
@@ -1858,7 +2000,7 @@ impl AppController {
 
         let show_cursor = self.config.screenshot.show_cursor_by_default;
         let cropped_outcome = {
-            let desktop = enumerate_virtual_desktop().ok();
+            let desktop = self.ensure_desktop_cached().ok();
             let captured = desktop.as_ref().and_then(|d| {
                 self.ensure_capture_session()
                     .capture_all_monitors_with_desktop(d, show_cursor)
@@ -1896,20 +2038,30 @@ impl AppController {
                     )
                     .ok()
                     .flatten()
-                    .and_then(|outcome| {
-                        let bbox = outcome.region.bounding_box();
-                        let base = outcome
-                            .base_override
-                            .clone()
-                            .or_else(|| crop_from_monitor_frames(&monitor_frames, bbox).map(|b| b.to_rgba()))?;
-                        Some((outcome, base))
+                    .map(|outcome| {
+                        let base = if outcome.action == ShotAction::OpenToolbarSettings {
+                            None
+                        } else {
+                            let bbox = outcome.region.bounding_box();
+                            outcome.base_override.clone().or_else(|| {
+                                crop_from_monitor_frames(&monitor_frames, bbox).map(|b| b.to_rgba())
+                            })
+                        };
+                        (outcome, base)
                     })
             } else {
                 None
             }
         }; // <-- drop ALL monitor_frames & overlay swapchains BEFORE compositing!
 
-        let out_rgba = cropped_outcome.map(|(outcome, base)| {
+        let mut open_toolbar_settings = false;
+        let out_rgba = cropped_outcome.and_then(|(outcome, base_opt)| {
+            self.persist_toolbar_icon_size_if_changed(outcome.updated_toolbar_icon_size);
+            if outcome.action == ShotAction::OpenToolbarSettings {
+                open_toolbar_settings = true;
+                return None;
+            }
+            let base = base_opt?;
             let eff_radius = outcome.corner_radius.max(outcome.region.corner_radius);
             let is_plain = matches!(outcome.region.mode, CaptureShapeMode::Rectangle)
                 && outcome.region.ops.len() <= 1
@@ -1917,7 +2069,7 @@ impl AppController {
                 && outcome.frame_effect.is_none()
                 && (outcome.scene.annotations_hidden
                     || !outcome.scene.items.iter().any(|it| it.visible));
-            if is_plain {
+            Some(if is_plain {
                 base
             } else {
                 composite_annotations(
@@ -1928,7 +2080,7 @@ impl AppController {
                     outcome.frame_effect,
                 )
                 .unwrap_or(base)
-            }
+            })
         });
 
         self.update_floating_ball_visibility(false);
@@ -1936,6 +2088,9 @@ impl AppController {
             .reaper
             .on_session_end(self.pin_manager.active_count(), Instant::now());
         self.execute_reaper_action(act);
+        if open_toolbar_settings {
+            self.run_settings_window(Some("screenshot"));
+        }
         out_rgba
     }
 
@@ -1968,7 +2123,7 @@ impl AppController {
         // Strict inner scope: drop ALL 5 monitor_frames (100+ MiB) & overlay swapchains
         // STRICTLY BEFORE launching OCR / Translation / Save / Pin / LongShot / Recording!
         let commit_payload = {
-            let desktop_res = enumerate_virtual_desktop();
+            let desktop_res = self.ensure_desktop_cached();
             let monitors_res = match desktop_res {
                 Ok(ref d) => self
                     .ensure_capture_session()
@@ -2014,6 +2169,7 @@ impl AppController {
                         let bbox = outcome.region.bounding_box();
                         let cropped = if outcome.picked_color.is_some()
                             || outcome.qr_text.is_some()
+                            || outcome.action == ShotAction::OpenToolbarSettings
                             || bbox.is_empty()
                         {
                             None
@@ -2040,9 +2196,13 @@ impl AppController {
             det.set_excluded_hwnds(Vec::new());
         }
 
+        let mut open_toolbar_settings = false;
         if let Some((outcome, cropped_opt)) = commit_payload {
+            self.persist_toolbar_icon_size_if_changed(outcome.updated_toolbar_icon_size);
             let bbox = outcome.region.bounding_box();
-            if let Some(picked) = outcome.picked_color {
+            if outcome.action == ShotAction::OpenToolbarSettings {
+                open_toolbar_settings = true;
+            } else if let Some(picked) = outcome.picked_color {
                 let _ = write_text_to_clipboard(&picked, None);
                 self.notify_toast("已复制颜色值", &picked);
             } else if let Some(qr) = outcome.qr_text {
@@ -2075,6 +2235,10 @@ impl AppController {
             .reaper
             .on_session_end(self.pin_manager.active_count(), Instant::now());
         self.execute_reaper_action(act);
+
+        if open_toolbar_settings {
+            self.run_settings_window(Some("screenshot"));
+        }
     }
 
     fn run_direct_screenshot(
@@ -2656,6 +2820,9 @@ impl AppController {
                     Some(RecordingFormat::Gif),
                 );
             }
+            ShotAction::OpenToolbarSettings => {
+                self.run_settings_window(Some("screenshot"));
+            }
             ShotAction::AirDrop | ShotAction::Close => {}
         }
     }
@@ -2698,8 +2865,12 @@ impl AppController {
             .ok()
             .flatten();
 
+        let mut open_toolbar_settings = false;
         if let Some(out) = outcome {
-            if let Some(picked) = out.picked_color {
+            self.persist_toolbar_icon_size_if_changed(out.updated_toolbar_icon_size);
+            if out.action == ShotAction::OpenToolbarSettings {
+                open_toolbar_settings = true;
+            } else if let Some(picked) = out.picked_color {
                 let _ = write_text_to_clipboard(&picked, None);
                 self.notify_toast("已复制颜色值", &picked);
             } else {
@@ -2723,6 +2894,9 @@ impl AppController {
             .reaper
             .on_session_end(self.pin_manager.active_count(), Instant::now());
         self.execute_reaper_action(act);
+        if open_toolbar_settings {
+            self.run_settings_window(Some("screenshot"));
+        }
     }
 
     fn print_rgba_frame(&self, frame: &RgbaFrame) {
@@ -3422,6 +3596,7 @@ impl AppController {
     fn apply_updated_config(&mut self, updated: AppConfig) {
         let prev = self.config.clone();
         self.config = updated;
+        self.config_revision = self.config_revision.wrapping_add(1);
         let _ = self.paths.save_config(&self.config);
 
         enable_win11_dark_menus(!matches!(
@@ -3563,13 +3738,19 @@ impl AppController {
     fn resolve_special_rect(&self, sp: SpecialRect) -> PhysicalRect {
         match sp {
             SpecialRect::LastShotRect => self.region_history.last().unwrap_or_default(),
-            SpecialRect::AllScreen => enumerate_virtual_desktop()
+            SpecialRect::AllScreen => self
+                .capture_session
+                .as_ref()
+                .and_then(|c| c.cached_desktop().cloned())
+                .or_else(|| enumerate_virtual_desktop().ok())
                 .map(|d| d.bounds)
                 .unwrap_or_default(),
             SpecialRect::ScreenUnderMouse => {
                 let pt = self.cursor_pos();
-                enumerate_virtual_desktop()
-                    .ok()
+                self.capture_session
+                    .as_ref()
+                    .and_then(|c| c.cached_desktop().cloned())
+                    .or_else(|| enumerate_virtual_desktop().ok())
                     .and_then(|d| {
                         d.monitor_at_point(pt)
                             .or_else(|| d.primary_monitor())
@@ -4267,8 +4448,12 @@ impl AppController {
             .ok()
             .flatten();
 
+        let mut open_toolbar_settings = false;
         if let Some(out) = outcome {
-            if let Some(picked) = out.picked_color {
+            self.persist_toolbar_icon_size_if_changed(out.updated_toolbar_icon_size);
+            if out.action == ShotAction::OpenToolbarSettings {
+                open_toolbar_settings = true;
+            } else if let Some(picked) = out.picked_color {
                 let _ = write_text_to_clipboard(&picked, None);
                 self.notify_toast("已复制颜色值", &picked);
             } else {
@@ -4282,6 +4467,9 @@ impl AppController {
             .reaper
             .on_session_end(self.pin_manager.active_count(), Instant::now());
         self.execute_reaper_action(act);
+        if open_toolbar_settings {
+            self.run_settings_window(Some("screenshot"));
+        }
     }
 
     fn on_timer(&mut self, timer_id: usize) {
@@ -4298,6 +4486,8 @@ impl AppController {
                 self.process_pin_events();
                 if self.pin_manager.active_count() == 0 {
                     self.sync_pin_residency();
+                } else {
+                    self.sync_timers();
                 }
             }
             TIMER_HOUSEKEEPING_ID => {
@@ -4305,18 +4495,51 @@ impl AppController {
                 if self.floating_ball.is_some() {
                     self.update_floating_ball_visibility(false);
                 }
-                // 2. Periodic `auto_sync` timer (`P1-25`)
+                // 2. Non-blocking background `auto_sync` timer (`P1-25`) — NEVER stalls UI thread!
                 if self.config.sync.auto_sync {
                     let interval_secs = (self.config.sync.sync_interval_mins.max(1) as u64) * 60;
-                    if self.last_auto_sync_at.elapsed() >= Duration::from_secs(interval_secs) {
+                    if self.last_auto_sync_at.elapsed() >= Duration::from_secs(interval_secs)
+                        && !self.auto_sync_in_flight.swap(true, Ordering::AcqRel)
+                    {
                         self.last_auto_sync_at = Instant::now();
-                        if app_shell::sync::run_cloud_sync(
-                            &mut self.config,
-                            &self.paths.sync_state_file,
-                        )
-                        .is_ok()
-                        {
-                            let _ = self.paths.save_config(&self.config);
+                        let base_rev = self.config_revision;
+                        let mut cfg_clone = self.config.clone();
+                        let state_file = self.paths.sync_state_file.clone();
+                        let in_flight = Arc::clone(&self.auto_sync_in_flight);
+                        let result_slot = Arc::clone(&self.pending_sync_result);
+                        let hwnd_raw = self.hwnd.0 as isize;
+                        let spawned = thread::Builder::new()
+                            .name("swiftpin-cloud-sync".into())
+                            .stack_size(256 * 1024)
+                            .spawn(move || {
+                                struct ResetGuard(Arc<AtomicBool>);
+                                impl Drop for ResetGuard {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, Ordering::Release);
+                                    }
+                                }
+                                let _guard = ResetGuard(in_flight);
+                                if let Ok(report) =
+                                    app_shell::sync::run_cloud_sync(&mut cfg_clone, &state_file)
+                                {
+                                    *result_slot.lock() = Some((base_rev, cfg_clone, report));
+                                    if hwnd_raw != 0 {
+                                        let hwnd = HWND(hwnd_raw as *mut _);
+                                        unsafe {
+                                            if IsWindow(Some(hwnd)).as_bool() {
+                                                let _ = PostMessageW(
+                                                    Some(hwnd),
+                                                    WM_APP_SYNC_DONE,
+                                                    WPARAM(0),
+                                                    LPARAM(0),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        if spawned.is_err() {
+                            self.auto_sync_in_flight.store(false, Ordering::Release);
                         }
                     }
                 }
@@ -4658,6 +4881,10 @@ unsafe extern "system" fn shell_wnd_proc(
             if !bridge.in_modal.load(Ordering::Acquire) {
                 bridge.push(hwnd, ShellEvent::PinEventReady);
             }
+            LRESULT(0)
+        }
+        WM_APP_SYNC_DONE => {
+            bridge.push(hwnd, ShellEvent::SyncDone);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -5611,6 +5838,8 @@ fn main() {
             println!("                                   离线渲染 150% HiDPI 液态玻璃文字识别窗口预览图");
             println!("  swiftpin.exe --preview-translate <out.png> [dark|light]");
             println!("                                   离线渲染 150% HiDPI 液态玻璃 AI 翻译窗口预览图");
+            println!("  swiftpin.exe --preview-toolbar <out.png> [more]");
+            println!("                                   离线渲染 150% HiDPI 模块化液态玻璃工具栏（可选展开 ··· 菜单）预览图");
             println!("  swiftpin.exe --version           显示版本信息");
             println!("  swiftpin.exe --help              显示此帮助信息");
             return;
@@ -5698,6 +5927,27 @@ fn main() {
                 }
                 Err(e) => {
                     eprintln!("Failed to render translation preview: {e}");
+                    let _ = std::io::stderr().flush();
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        CliAction::PreviewToolbar {
+            out_path,
+            show_more_popover,
+        } => {
+            unsafe {
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            let cfg = AppConfig::default();
+            match render_toolbar_preview_png(&cfg, show_more_popover, &out_path) {
+                Ok(()) => {
+                    println!("Rendered toolbar preview to {}", out_path.display());
+                    let _ = std::io::stdout().flush();
+                }
+                Err(e) => {
+                    eprintln!("Failed to render toolbar preview: {e}");
                     let _ = std::io::stderr().flush();
                     std::process::exit(1);
                 }
@@ -5808,7 +6058,10 @@ mod tests {
 
         let timed_out =
             run_system_sync_with_timeout("ping -n 6 127.0.0.1 >nul", Duration::from_millis(250));
-        assert!(timed_out.is_err());
+        assert!(
+            timed_out.is_err(),
+            "expected timeout Err, got {timed_out:?}"
+        );
     }
 
     #[test]
@@ -5874,11 +6127,14 @@ mod tests {
         b.push(HWND::default(), ShellEvent::Timer(TIMER_PIN_TICK_ID));
         b.push(HWND::default(), ShellEvent::PinOcrReady);
         b.push(HWND::default(), ShellEvent::PinOcrReady);
+        b.push(HWND::default(), ShellEvent::SyncDone);
+        b.push(HWND::default(), ShellEvent::SyncDone);
         b.push(HWND::default(), ShellEvent::Tray(WM_RBUTTONUP));
 
         assert_eq!(b.pop_next(), Some(ShellEvent::Hotkey(100)));
         assert_eq!(b.pop_next(), Some(ShellEvent::Timer(TIMER_PIN_TICK_ID)));
         assert_eq!(b.pop_next(), Some(ShellEvent::PinOcrReady));
+        assert_eq!(b.pop_next(), Some(ShellEvent::SyncDone));
         assert_eq!(b.pop_next(), Some(ShellEvent::Tray(WM_RBUTTONUP)));
         assert_eq!(b.pop_next(), None);
     }
@@ -5907,6 +6163,25 @@ mod tests {
             CliAction::PreviewTranslate {
                 out_path: PathBuf::from("tr.png"),
                 dark_override: Some(false),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["swiftpin.exe", "--preview-toolbar", "tb.png"])),
+            CliAction::PreviewToolbar {
+                out_path: PathBuf::from("tb.png"),
+                show_more_popover: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&[
+                "swiftpin.exe",
+                "--preview-toolbar",
+                "tb-more.png",
+                "more"
+            ])),
+            CliAction::PreviewToolbar {
+                out_path: PathBuf::from("tb-more.png"),
+                show_more_popover: true,
             }
         );
     }

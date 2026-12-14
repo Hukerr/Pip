@@ -21,18 +21,18 @@ pub use export::{export_image_bytes, export_image_to_file};
 pub use gpu_annot::{
     arrow_head_metrics, build_tapered_arrow_polygon, build_wavy_points,
     catmull_rom_to_cubic_beziers, compute_smart_erase_roi, rdp_simplify, smooth_ink_ema,
-    MonitorRenderCache, WheelHudState,
+    LivePreviewRef, MonitorRenderCache, WheelHudState,
 };
 pub use gpu_ctx::{GpuContext, MonitorSwapChain};
 pub use inpaint::apply_smart_erase_inpaint;
 pub use overlay::{
     CaptureOverlay, DirtyMonitorTracker, KeyMods, NoopOverlayHost, OverlayHost, OverlayOutcome,
-    OverlayState, WM_APP_INPAINT_READY, WM_APP_QR_READY, WM_APP_UIA_READY,
+    OverlayState, WM_APP_AUTOMOSAIC_READY, WM_APP_INPAINT_READY, WM_APP_QR_READY, WM_APP_UIA_READY,
 };
 pub use stitch_canvas::{render_stitch_canvas, resize_rgba_frame};
 pub use toolbar::{
-    compute_loupe_position_hysteresis, compute_magnifier_metrics, step_nonlinear_stroke_width,
-    ActiveToolStyle, LoupeQuadrant, ToolbarButton, ToolbarCommand, ToolbarComputeParams,
-    ToolbarIconKind, ToolbarLayout, WheelHudReading, CURATED_COMMON_PALETTE,
+    compute_loupe_position_hysteresis, compute_magnifier_metrics, render_toolbar_preview_png,
+    step_nonlinear_stroke_width, ActiveToolStyle, LoupeQuadrant, ToolbarButton, ToolbarCommand,
+    ToolbarComputeParams, ToolbarIconKind, ToolbarLayout, WheelHudReading, CURATED_COMMON_PALETTE,
     CURATED_HIGHLIGHTER_PALETTE, STROKE_WIDTH_STEPS,
 };

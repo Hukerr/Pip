@@ -1216,21 +1216,34 @@ pub fn composite_image_pin_surface(
     markups: &[TextMarkup],
     selection_rects: &[RectF],
 ) -> BgraFrame {
+    let needs_checker = transparency_mode == TransparencyHitMode::Checkerboard;
+    let needs_annots = !annotations_hidden && !scene.items.is_empty();
+    let needs_markups = !markups.is_empty() || !selection_rects.is_empty();
+
+    // Zero-copy fast path: when no pixel overlays are active, avoid cloning 33 MiB of raw pixels!
+    if !needs_checker && !needs_annots && !needs_markups {
+        return if transform.is_identity() {
+            base.clone()
+        } else {
+            base.apply_transform(transform)
+        };
+    }
+
     // First apply markups & annotations in pre-transform image coordinates so rotation/flip tracks them!
     let mut pixels = base.data.to_vec();
     let w = base.width;
     let h = base.height;
     let stride = base.stride;
 
-    if transparency_mode == TransparencyHitMode::Checkerboard {
+    if needs_checker {
         composite_over_checkerboard_bgra(&mut pixels, w, h, stride, 8);
     }
 
-    if !annotations_hidden && !scene.items.is_empty() {
+    if needs_annots {
         render_pin_annotations_bgra(&mut pixels, w, h, stride, scene);
     }
 
-    if !markups.is_empty() || !selection_rects.is_empty() {
+    if needs_markups {
         render_text_markups_bgra(&mut pixels, w, h, stride, markups, selection_rects);
     }
 
@@ -1239,6 +1252,409 @@ pub fn composite_image_pin_surface(
         combined
     } else {
         combined.apply_transform(transform)
+    }
+}
+
+/// Overlay ONLY static content chrome (drop shadow edge, click-through green halo, status banner,
+/// and optional `F2` title pill) WITHOUT baking the transient focus/lock perimeter border ring.
+/// Keeping the border separate lets focus/lock switches repaint only the 2px perimeter in `< 0.5 ms`!
+#[allow(clippy::too_many_arguments)]
+pub fn apply_pin_static_chrome_bgra(
+    surface: &BgraFrame,
+    click_through_halo: Option<RgbaColor>,
+    show_shadow: bool,
+    title: Option<&str>,
+    title_position: PinTitlePosition,
+    status_banner: Option<&str>,
+) -> BgraFrame {
+    let clean_title = title.filter(|t| !t.trim().is_empty());
+    let has_shadow = show_shadow && surface.width >= 4 && surface.height >= 4;
+    if !has_shadow && click_through_halo.is_none() && clean_title.is_none() && status_banner.is_none() {
+        return surface.clone();
+    }
+    apply_pin_chrome_bgra(
+        surface,
+        None,
+        0,
+        click_through_halo,
+        show_shadow,
+        clean_title,
+        title_position,
+        status_banner,
+    )
+}
+
+/// Paint a focus or lock perimeter border ring directly onto a `BgraFrame` (only touches `O(W + H)`
+/// perimeter pixels; returns immediately with zero work when `border_color` is `None`).
+pub fn paint_pin_border_in_place_bgra(
+    surface: &mut BgraFrame,
+    border_color: Option<RgbaColor>,
+    border_width: u32,
+) {
+    let Some(bc) = border_color else {
+        return;
+    };
+    if border_width == 0 || surface.width == 0 || surface.height == 0 {
+        return;
+    }
+    let w = surface.width;
+    let h = surface.height;
+    let pixels = std::sync::Arc::make_mut(&mut surface.data);
+    draw_rect_outline_bgra(
+        pixels,
+        w,
+        h,
+        0,
+        0,
+        w,
+        h,
+        border_width.min(w / 2).min(h / 2),
+        bc,
+    );
+}
+
+#[inline(always)]
+fn premul_div255(x: u32) -> u8 {
+    let t = x + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+/// Blend a filled rectangle directly onto a strided premultiplied BGRA8 buffer (e.g. `CachedDib`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_rect_premul_bgra(
+    dst_premul: &mut [u8],
+    dst_stride_bytes: usize,
+    width: u32,
+    height: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    color: RgbaColor,
+) {
+    if rw == 0 || rh == 0 || color.a == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let x0 = rx.min(width) as usize;
+    let y0 = ry.min(height) as usize;
+    let x1 = rx.saturating_add(rw).min(width) as usize;
+    let y1 = ry.saturating_add(rh).min(height) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let a = color.a as u32;
+    if a == 255 {
+        let solid = [color.b, color.g, color.r, 255u8];
+        for y in y0..y1 {
+            let row_off = y * dst_stride_bytes;
+            let end = row_off + x1 * 4;
+            if end > dst_premul.len() {
+                break;
+            }
+            for px in dst_premul[row_off + x0 * 4..end].chunks_exact_mut(4) {
+                px.copy_from_slice(&solid);
+            }
+        }
+    } else {
+        let inv = 255 - a;
+        let sb_p = premul_div255(color.b as u32 * a);
+        let sg_p = premul_div255(color.g as u32 * a);
+        let sr_p = premul_div255(color.r as u32 * a);
+        let sa_u8 = a as u8;
+        for y in y0..y1 {
+            let row_off = y * dst_stride_bytes;
+            let end = row_off + x1 * 4;
+            if end > dst_premul.len() {
+                break;
+            }
+            for px in dst_premul[row_off + x0 * 4..end].chunks_exact_mut(4) {
+                px[0] = sb_p.saturating_add(premul_div255(px[0] as u32 * inv));
+                px[1] = sg_p.saturating_add(premul_div255(px[1] as u32 * inv));
+                px[2] = sr_p.saturating_add(premul_div255(px[2] as u32 * inv));
+                px[3] = sa_u8.saturating_add(premul_div255(px[3] as u32 * inv));
+            }
+        }
+    }
+}
+
+/// Paint ONLY the thin outer focus/lock perimeter ring directly onto a premultiplied BGRA8
+/// DIB buffer (`O(W + H)` pixels, `< 0.05 ms` even at 4K, zero heap allocation!).
+pub fn paint_premul_border_bgra(
+    dst_premul: &mut [u8],
+    dst_stride_bytes: usize,
+    width: u32,
+    height: u32,
+    border_color: RgbaColor,
+    border_width: u32,
+) {
+    if width == 0 || height == 0 || border_width == 0 || border_color.a == 0 {
+        return;
+    }
+    let t = border_width.min(width / 2).min(height / 2).max(1);
+    fill_rect_premul_bgra(dst_premul, dst_stride_bytes, width, height, 0, 0, width, t, border_color);
+    fill_rect_premul_bgra(
+        dst_premul,
+        dst_stride_bytes,
+        width,
+        height,
+        0,
+        height.saturating_sub(t),
+        width,
+        t,
+        border_color,
+    );
+    let inner_h = height.saturating_sub(t * 2);
+    if inner_h > 0 {
+        fill_rect_premul_bgra(
+            dst_premul,
+            dst_stride_bytes,
+            width,
+            height,
+            0,
+            t,
+            t,
+            inner_h,
+            border_color,
+        );
+        fill_rect_premul_bgra(
+            dst_premul,
+            dst_stride_bytes,
+            width,
+            height,
+            width.saturating_sub(t),
+            t,
+            t,
+            inner_h,
+            border_color,
+        );
+    }
+}
+
+/// Paint static 1px shadow + optional 4px click-through halo directly onto premultiplied DIB bits
+/// (used by fast zero-alloc Thumbnail/ROI viewport resampling!).
+pub(crate) fn paint_premul_static_edges_bgra(
+    dst_premul: &mut [u8],
+    dst_stride_bytes: usize,
+    width: u32,
+    height: u32,
+    show_shadow: bool,
+    click_through_halo: Option<RgbaColor>,
+) {
+    if show_shadow && width >= 4 && height >= 4 {
+        let shadow_col = RgbaColor::rgba(0, 0, 0, 56);
+        fill_rect_premul_bgra(
+            dst_premul,
+            dst_stride_bytes,
+            width,
+            height,
+            0,
+            height - 1,
+            width,
+            1,
+            shadow_col,
+        );
+        fill_rect_premul_bgra(
+            dst_premul,
+            dst_stride_bytes,
+            width,
+            height,
+            width - 1,
+            0,
+            1,
+            height - 1,
+            shadow_col,
+        );
+    }
+    if let Some(halo) = click_through_halo {
+        let t = 4.min(width / 2).min(height / 2);
+        if t > 0 {
+            paint_premul_border_bgra(dst_premul, dst_stride_bytes, width, height, halo, t);
+        }
+    }
+}
+
+/// Restore ONLY the `ring`-pixel outer perimeter of a premultiplied BGRA8 DIB directly from
+/// `clean_content` (and optional `src_roi` when in Thumbnail/ROI mode), touching ONLY `O(W + H)`
+/// perimeter pixels so focus loss / border color swap finishes in `< 0.5 ms` with ZERO full
+/// image re-composite or 66 MiB copy!
+#[allow(clippy::too_many_arguments)]
+pub fn restore_premul_perimeter_from_content(
+    dst_premul: &mut [u8],
+    dst_stride_bytes: usize,
+    win_w: u32,
+    win_h: u32,
+    clean_content: &BgraFrame,
+    src_roi: Option<RectF>,
+    ring: u32,
+    show_shadow_if_roi: bool,
+    click_through_halo_if_roi: Option<RgbaColor>,
+) {
+    if win_w == 0 || win_h == 0 || ring == 0 || clean_content.width == 0 || clean_content.height == 0 {
+        return;
+    }
+    let t = ring.min(win_w / 2).min(win_h / 2).max(1);
+    let src_stride = clean_content.stride as usize;
+    let sw = clean_content.width;
+    let sh = clean_content.height;
+
+    let (roi_x, roi_y, roi_w, roi_h) = if let Some(r) = src_roi {
+        (
+            r.x.clamp(0.0, (sw - 1) as f32) as f64,
+            r.y.clamp(0.0, (sh - 1) as f32) as f64,
+            r.width.max(1.0).min(sw as f32) as f64,
+            r.height.max(1.0).min(sh as f32) as f64,
+        )
+    } else {
+        (0.0, 0.0, sw as f64, sh as f64)
+    };
+    let is_1to1 = src_roi.is_none() && win_w == sw && win_h == sh;
+    let scale_x = roi_w / (win_w as f64);
+    let scale_y = roi_h / (win_h as f64);
+    let max_sx = (sw - 1) as usize;
+    let max_sy = (sh - 1) as usize;
+
+    let write_px = |dst_buf: &mut [u8], dx: u32, dy: u32| {
+        let (sx, sy) = if is_1to1 {
+            (dx as usize, dy as usize)
+        } else {
+            let sx = ((roi_x + (dx as f64 + 0.5) * scale_x).floor() as isize)
+                .clamp(0, max_sx as isize) as usize;
+            let sy = ((roi_y + (dy as f64 + 0.5) * scale_y).floor() as isize)
+                .clamp(0, max_sy as isize) as usize;
+            (sx, sy)
+        };
+        let sidx = sy * src_stride + sx * 4;
+        let didx = (dy as usize) * dst_stride_bytes + (dx as usize) * 4;
+        if sidx + 4 <= clean_content.data.len() && didx + 4 <= dst_buf.len() {
+            let a = clean_content.data[sidx + 3] as u32;
+            dst_buf[didx] = premul_div255(clean_content.data[sidx] as u32 * a);
+            dst_buf[didx + 1] = premul_div255(clean_content.data[sidx + 1] as u32 * a);
+            dst_buf[didx + 2] = premul_div255(clean_content.data[sidx + 2] as u32 * a);
+            dst_buf[didx + 3] = a as u8;
+        }
+    };
+
+    // Top `t` rows
+    for dy in 0..t {
+        for dx in 0..win_w {
+            write_px(dst_premul, dx, dy);
+        }
+    }
+    // Bottom `t` rows
+    let bot_start = win_h.saturating_sub(t).max(t);
+    for dy in bot_start..win_h {
+        for dx in 0..win_w {
+            write_px(dst_premul, dx, dy);
+        }
+    }
+    // Left & right `t` columns on interior rows
+    for dy in t..bot_start {
+        for dx in 0..t {
+            write_px(dst_premul, dx, dy);
+        }
+        let right_start = win_w.saturating_sub(t).max(t);
+        for dx in right_start..win_w {
+            write_px(dst_premul, dx, dy);
+        }
+    }
+
+    if src_roi.is_some() {
+        paint_premul_static_edges_bgra(
+            dst_premul,
+            dst_stride_bytes,
+            win_w,
+            win_h,
+            show_shadow_if_roi,
+            click_through_halo_if_roi,
+        );
+    }
+}
+
+/// Paint a live right-drag ROI selection dim mask + crisp brand-blue selection outline directly
+/// onto a premultiplied BGRA8 scaled DIB buffer (ZERO base image re-composite!).
+pub fn paint_roi_drag_overlay_premul_bgra(
+    dst_premul: &mut [u8],
+    dst_stride_bytes: usize,
+    width: u32,
+    height: u32,
+    roi_client: RectF,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let rx = roi_client.x.floor().max(0.0).min(width as f32) as u32;
+    let ry = roi_client.y.floor().max(0.0).min(height as f32) as u32;
+    let rx2 = roi_client.right().ceil().max(rx as f32).min(width as f32) as u32;
+    let ry2 = roi_client.bottom().ceil().max(ry as f32).min(height as f32) as u32;
+    let rw = rx2.saturating_sub(rx);
+    let rh = ry2.saturating_sub(ry);
+    if rw == 0 || rh == 0 {
+        return;
+    }
+
+    let dim = RgbaColor::rgba(0, 0, 0, 110);
+    if ry > 0 {
+        fill_rect_premul_bgra(dst_premul, dst_stride_bytes, width, height, 0, 0, width, ry, dim);
+    }
+    if ry2 < height {
+        fill_rect_premul_bgra(
+            dst_premul,
+            dst_stride_bytes,
+            width,
+            height,
+            0,
+            ry2,
+            width,
+            height - ry2,
+            dim,
+        );
+    }
+    if rx > 0 {
+        fill_rect_premul_bgra(dst_premul, dst_stride_bytes, width, height, 0, ry, rx, rh, dim);
+    }
+    if rx2 < width {
+        fill_rect_premul_bgra(
+            dst_premul,
+            dst_stride_bytes,
+            width,
+            height,
+            rx2,
+            ry,
+            width - rx2,
+            rh,
+            dim,
+        );
+    }
+
+    // Crisp 2px brand-blue border around the selected ROI sub-rect
+    let t = 2.min(rw).min(rh);
+    let bc = RgbaColor::BRAND_BLUE;
+    fill_rect_premul_bgra(dst_premul, dst_stride_bytes, width, height, rx, ry, rw, t, bc);
+    fill_rect_premul_bgra(
+        dst_premul,
+        dst_stride_bytes,
+        width,
+        height,
+        rx,
+        ry + rh - t,
+        rw,
+        t,
+        bc,
+    );
+    let inner_h = rh.saturating_sub(t * 2);
+    if inner_h > 0 {
+        fill_rect_premul_bgra(dst_premul, dst_stride_bytes, width, height, rx, ry + t, t, inner_h, bc);
+        fill_rect_premul_bgra(
+            dst_premul,
+            dst_stride_bytes,
+            width,
+            height,
+            rx + rw - t,
+            ry + t,
+            t,
+            inner_h,
+            bc,
+        );
     }
 }
 

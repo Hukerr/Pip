@@ -2574,3 +2574,574 @@ fn quick_menu_clamping_for_small_pins_and_resampler_exactness() {
         assert!(rendered.width <= sw.ceil() as u32 + 1);
     }
 }
+
+// ============================================================================
+// Ship-Grade v0.3.0 Smoothness Tests (Zero-Round-Trip Direct Drag, <0.5ms Focus
+// Border Fast Path, Coalesced Wheel + 100ms Deferred Sharpen, Fast OCR/ROI Overlay)
+// ============================================================================
+
+#[test]
+fn focus_switch_and_lock_toggle_never_trigger_full_base_recomposite() {
+    let mut mgr = PinManager::new_headless(PinSettings::default());
+    let mut scene = AnnotationScene::default();
+    scene.items.push(AnnotationItem {
+        id: 1,
+        visible: true,
+        kind: AnnotationKind::Geometry(GeometryAnnotation {
+            bounds: RectF::new(40.0, 40.0, 80.0, 50.0),
+            shape: GeometryShape::Rectangle { corner_radius: 0.0 },
+            filled: true,
+            stroke_width: 2.0,
+            dash: LineDashStyle::Solid,
+            color: RgbaColor::rgb(20, 180, 90),
+            opacity: 1.0,
+            rotation_deg: 0.0,
+        }),
+    });
+
+    let pin_a = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(640, 480, RgbaColor::rgb(240, 240, 245)),
+            scene.clone(),
+            PhysicalRect::new(40, 40, 640, 480),
+        )
+        .unwrap();
+    let pin_b = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(640, 480, RgbaColor::rgb(235, 245, 240)),
+            scene,
+            PhysicalRect::new(720, 40, 640, 480),
+        )
+        .unwrap();
+
+    // Creating pin_b unfocused pin_a via border-only fast path (NOT a second base recomposite!).
+    assert_eq!(mgr.pin_surface_render_count(pin_a), 1);
+    assert_eq!(mgr.pin_surface_render_count(pin_b), 1);
+    let renders_baseline = mgr.surface_render_count();
+    let border_repaints_before = mgr.border_repaint_count();
+
+    // Switch focus back and forth 20 times + cycle_focus + ctrl_click_select + clear_selection + toggle_lock!
+    for i in 0..20 {
+        let target = if i % 2 == 0 { pin_a } else { pin_b };
+        mgr.set_focused_pin(Some(target));
+    }
+    let _ = mgr.cycle_focus();
+    mgr.ctrl_click_select(pin_a);
+    mgr.clear_selection();
+    let _ = mgr.toggle_lock(pin_a);
+    let _ = mgr.toggle_lock(pin_a);
+    let gid = mgr.active_group_id();
+    assert!(mgr.recolor_group(gid, RgbaColor::rgb(16, 185, 129)));
+
+    // ZERO full base surface recomposites across all focus/selection/lock/color switches!
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_baseline,
+        "focus/lock/selection switches MUST NOT trigger full base surface re-composite!"
+    );
+    assert_eq!(mgr.pin_surface_render_count(pin_a), 1);
+    assert_eq!(mgr.pin_surface_render_count(pin_b), 1);
+    assert!(
+        mgr.border_repaint_count() >= border_repaints_before + 40,
+        "focus/lock switches should execute fast border-only repaints"
+    );
+
+    // Verify rendered visual correctness: focused pin has group border on (0,0), unfocused does not!
+    mgr.set_focused_pin(Some(pin_a));
+    let surf_a = mgr.render_pin_surface(pin_a).unwrap();
+    let surf_b = mgr.render_pin_surface(pin_b).unwrap();
+    assert_eq!(surf_a.pixel_at(0, 0), Some(RgbaColor::rgb(16, 185, 129)));
+    assert_eq!(surf_b.pixel_at(0, 0), Some(RgbaColor::rgb(235, 245, 240)));
+
+    // Static pins require zero periodic polling ticks!
+    assert!(!mgr.needs_periodic_tick());
+}
+
+#[test]
+fn rapid_wheel_zoom_coalescing_accuracy_and_large_pin_deferred_sharpen() {
+    use pin_manager::{NativeWindowInput, TIMER_ID_ZOOM_SHARPEN, coalesce_native_inputs};
+    use std::time::{Duration, Instant};
+
+    // 1. Verify coalescing merges consecutive same-modifier wheel ticks and cancels opposite pairs!
+    let cursor = PhysicalPoint::new(300, 240);
+    let mut raw_burst = Vec::new();
+    for _ in 0..8 {
+        raw_burst.push(NativeWindowInput::Wheel {
+            pin_id: 1,
+            delta: 120,
+            cursor,
+            mods: KeyModifiers::default(),
+            win: false,
+        });
+    }
+    // Canceling pair on pin 2
+    raw_burst.push(NativeWindowInput::Wheel {
+        pin_id: 2,
+        delta: 120,
+        cursor,
+        mods: KeyModifiers::default(),
+        win: false,
+    });
+    raw_burst.push(NativeWindowInput::Wheel {
+        pin_id: 2,
+        delta: -120,
+        cursor,
+        mods: KeyModifiers::default(),
+        win: false,
+    });
+    // Distinct modifier (Ctrl+Wheel) must NOT merge with plain Wheel
+    raw_burst.push(NativeWindowInput::Wheel {
+        pin_id: 1,
+        delta: -120,
+        cursor,
+        mods: KeyModifiers { ctrl: true, ..Default::default() },
+        win: false,
+    });
+    let merged = coalesce_native_inputs(raw_burst);
+    assert_eq!(merged.len(), 2, "expected 1 coalesced zoom wheel + 1 Ctrl+Wheel (canceling pair dropped)");
+    assert!(matches!(
+        merged[0],
+        NativeWindowInput::Wheel { pin_id: 1, delta: 960, .. }
+    ));
+    assert!(matches!(
+        merged[1],
+        NativeWindowInput::Wheel {
+            pin_id: 1,
+            delta: -120,
+            mods: KeyModifiers { ctrl: true, .. },
+            ..
+        }
+    ));
+
+    // 2. Verify end-to-end scale accuracy + fast preview + 100ms deferred sharpen on large pin (> 512x512)!
+    let mut mgr = PinManager::new_headless(PinSettings::default());
+    let large_id = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(640, 600, RgbaColor::rgb(60, 120, 200)),
+            AnnotationScene::default(),
+            PhysicalRect::new(100, 100, 640, 600),
+        )
+        .unwrap();
+    let renders_before = mgr.surface_render_count();
+
+    // Enqueue 6 rapid +120 wheel ticks -> pump coalesces them into ONE zoom step!
+    let ticks: Vec<NativeWindowInput> = (0..6)
+        .map(|i| NativeWindowInput::Wheel {
+            pin_id: large_id,
+            delta: 120,
+            cursor: PhysicalPoint::new(420 + i, 400),
+            mods: KeyModifiers::default(),
+            win: false,
+        })
+        .collect();
+    mgr.enqueue_native_inputs(ticks);
+    mgr.pump_native_messages();
+
+    let expected_scale = 1.10_f32.powi(6);
+    let actual_scale = mgr.pin_state(large_id).unwrap().scale;
+    assert!(
+        (actual_scale - expected_scale).abs() < 1e-4,
+        "coalesced 6 wheel ticks must reach exact scale {expected_scale}, got {actual_scale}"
+    );
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_before,
+        "wheel zoom must NOT re-composite base surface"
+    );
+    assert_eq!(
+        mgr.pin_zoom_preview_count(large_id),
+        1,
+        "6 coalesced ticks should render exactly 1 fast interactive preview on >512x512 pin"
+    );
+    assert!(mgr.has_pending_zoom_sharpen(large_id));
+    assert!(mgr.needs_periodic_tick());
+
+    // 50ms later: still waiting for 100ms settle window
+    let early = mgr.flush_pending_zoom_sharpen(Instant::now() + Duration::from_millis(40));
+    assert!(early.is_empty());
+    assert_eq!(mgr.pin_zoom_sharpen_count(large_id), 0);
+
+    // 120ms later: fires ONE crisp separable bilinear sharpen pass!
+    let sharpened = mgr.flush_pending_zoom_sharpen(Instant::now() + Duration::from_millis(120));
+    assert_eq!(sharpened, vec![large_id]);
+    assert_eq!(mgr.pin_zoom_sharpen_count(large_id), 1);
+    assert!(!mgr.has_pending_zoom_sharpen(large_id));
+    assert_eq!(mgr.surface_render_count(), renders_before);
+
+    // Also verify HWND TIMER_ID_ZOOM_SHARPEN fires sharpen cleanly on next wheel zoom
+    mgr.handle_pin_wheel(
+        large_id,
+        -240,
+        PhysicalPoint::new(420, 400),
+        KeyModifiers::default(),
+    );
+    assert!(mgr.has_pending_zoom_sharpen(large_id));
+    mgr.process_native_input(NativeWindowInput::TimerTick {
+        pin_id: large_id,
+        timer_id: TIMER_ID_ZOOM_SHARPEN,
+        dt_ms: 100,
+    });
+    assert!(!mgr.has_pending_zoom_sharpen(large_id));
+    assert_eq!(mgr.pin_zoom_sharpen_count(large_id), 2);
+    let expected_after_out = expected_scale * 0.90_f32.powi(2);
+    assert!((mgr.pin_state(large_id).unwrap().scale - expected_after_out).abs() < 1e-4);
+
+    // 3. Small pin (<= 512x512) zooms directly at crisp quality without deferred preview
+    let small_id = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(240, 180, RgbaColor::rgb(80, 140, 220)),
+            AnnotationScene::default(),
+            PhysicalRect::new(20, 20, 240, 180),
+        )
+        .unwrap();
+    mgr.handle_pin_wheel(small_id, 120, PhysicalPoint::new(140, 110), KeyModifiers::default());
+    assert_eq!(mgr.pin_zoom_preview_count(small_id), 0);
+    assert!(!mgr.has_pending_zoom_sharpen(small_id));
+}
+
+#[test]
+fn direct_screen_delta_drag_math_zero_drift_jitter_and_multisel_followers() {
+    use pin_manager::{
+        DirectDragFollower, DirectDragState, NativeWindowInput, compute_direct_drag_origin,
+    };
+
+    // 1. Pure direct screen-delta math across negative multi-monitor coords & 500 erratic moves!
+    let start_cursor = PhysicalPoint::new(-1200, -400);
+    let start_origin = PhysicalPoint::new(-1350, -520);
+    let followers = vec![
+        DirectDragFollower {
+            pin_id: 2,
+            hwnd_raw: 0x2000,
+            start_origin: PhysicalPoint::new(-800, -500),
+            size: (200, 150),
+        },
+        DirectDragFollower {
+            pin_id: 3,
+            hwnd_raw: 0x3000,
+            start_origin: PhysicalPoint::new(100, 250),
+            size: (320, 240),
+        },
+    ];
+    let mut drag = DirectDragState::new(1, start_cursor, start_origin, (300, 200), followers);
+
+    // Duplicate cursor sample produces None (zero redundant SetWindowPos!)
+    assert_eq!(drag.step(start_cursor), None);
+
+    let mut cur = start_cursor;
+    for step in 1..=500i32 {
+        let dx = ((step * 37) % 19) - 9;
+        let dy = ((step * 23) % 17) - 8;
+        cur = cur.offset(dx, dy);
+        if let Some((origin, fmoves)) = drag.step(cur) {
+            let expected = compute_direct_drag_origin(start_origin, start_cursor, cur);
+            assert_eq!(origin, expected, "drift detected at step {step}");
+            assert_eq!(fmoves.len(), 2);
+            // Relative spacing between anchor and every follower stays invariant to the exact pixel!
+            assert_eq!(fmoves[0].2.x - origin.x, -800 - (-1350));
+            assert_eq!(fmoves[0].2.y - origin.y, -500 - (-520));
+            assert_eq!(fmoves[1].2.x - origin.x, 100 - (-1350));
+            assert_eq!(fmoves[1].2.y - origin.y, 250 - (-520));
+        }
+    }
+
+    // Returning to exact start_cursor returns anchor & ALL followers to exact initial origins (0 drift!)
+    let final_step = drag.step(start_cursor);
+    if let Some((origin, fmoves)) = final_step {
+        assert_eq!(origin, start_origin);
+        assert_eq!(fmoves[0].2, PhysicalPoint::new(-800, -500));
+        assert_eq!(fmoves[1].2, PhysicalPoint::new(100, 250));
+    }
+    assert_eq!(drag.last_origin, start_origin);
+    assert_eq!(
+        drag.current_follower_origins(),
+        vec![
+            (2, PhysicalPoint::new(-800, -500)),
+            (3, PhysicalPoint::new(100, 250)),
+        ]
+    );
+
+    // 2. Verify PinManager DirectDragBegin/Sync/End syncs logical rects + multi-select + Shake-to-Hide
+    //    with ZERO full base surface recomposites!
+    let mut mgr = PinManager::new_headless(PinSettings::default());
+    let p1 = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(160, 120, RgbaColor::WHITE),
+            AnnotationScene::default(),
+            PhysicalRect::new(100, 100, 160, 120),
+        )
+        .unwrap();
+    let p2 = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(160, 120, RgbaColor::WHITE),
+            AnnotationScene::default(),
+            PhysicalRect::new(300, 100, 160, 120),
+        )
+        .unwrap();
+    let renders_before = mgr.surface_render_count();
+
+    mgr.process_native_input(NativeWindowInput::DirectDragBegin {
+        pin_id: p1,
+        client_pt: PointF::new(20.0, 20.0),
+        screen_pt: PhysicalPoint::new(120, 120),
+        mods: KeyModifiers::default(),
+        win: false,
+    });
+    mgr.process_native_input(NativeWindowInput::DirectDragSync {
+        pin_id: p1,
+        screen_pt: PhysicalPoint::new(220, 190),
+        new_origin: PhysicalPoint::new(200, 170),
+        follower_origins: vec![(p2, PhysicalPoint::new(400, 170))],
+        timestamp_ms: 100,
+    });
+    mgr.process_native_input(NativeWindowInput::DirectDragEnd {
+        pin_id: p1,
+        new_origin: PhysicalPoint::new(210, 175),
+        follower_origins: vec![(p2, PhysicalPoint::new(410, 175))],
+    });
+
+    assert_eq!(mgr.pin_state(p1).unwrap().window_rect, PhysicalRect::new(210, 175, 160, 120));
+    assert_eq!(mgr.pin_state(p2).unwrap().window_rect, PhysicalRect::new(410, 175, 160, 120));
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_before,
+        "direct drag begin/sync/end (including focus switch) MUST NOT recomposite base surface!"
+    );
+}
+
+#[test]
+fn fast_ocr_drag_selection_roi_pan_and_coord_roundtrip_avoid_base_recomposite() {
+    use core_types::{ImageTransform, PinThumbnailState};
+    use pin_manager::{
+        NativeWindowInput, client_to_image_point, image_rect_to_client_rect,
+    };
+
+    // 1. Verify image_rect_to_client_rect is exact inverse of client_to_image_point across rotations/flips/ROI!
+    let win_rect = PhysicalRect::new(50, 50, 480, 320);
+    let base_rect = RectF::new(60.0, 40.0, 80.0, 24.0);
+    for rot in 0..4u8 {
+        for flip_h in [false, true] {
+            for flip_v in [false, true] {
+                let tf = ImageTransform {
+                    rotation_steps: rot,
+                    flip_h,
+                    flip_v,
+                    ..Default::default()
+                };
+                let thumb = PinThumbnailState::default();
+                let client_r =
+                    image_rect_to_client_rect(base_rect, win_rect, 300, 200, &tf, &thumb)
+                        .expect("mapped client rect");
+                let center_back = client_to_image_point(
+                    client_r.center(),
+                    win_rect,
+                    300,
+                    200,
+                    &tf,
+                    &thumb,
+                );
+                assert!(
+                    (center_back.x - base_rect.center().x).abs() < 1.0
+                        && (center_back.y - base_rect.center().y).abs() < 1.0,
+                    "roundtrip mismatch rot={rot} fh={flip_h} fv={flip_v}: expected {:?}, got {:?}",
+                    base_rect.center(),
+                    center_back
+                );
+            }
+        }
+    }
+
+    // 2. Verify OCR drag selection, double-click, Ctrl+A, live right-drag ROI, and Thumbnail pan
+    //    NEVER trigger full base surface re-composite!
+    let mut mgr = PinManager::new_headless(PinSettings::default());
+    let id = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(300, 160, RgbaColor::WHITE),
+            AnnotationScene::default(),
+            PhysicalRect::new(0, 0, 300, 160),
+        )
+        .unwrap();
+    mgr.attach_ocr_result(id, sample_ocr_result());
+    let renders_after_create = mgr.surface_render_count();
+
+    // OCR drag across multiple words
+    assert_eq!(
+        mgr.ocr_pointer_down(id, PointF::new(20.0, 18.0), false),
+        PointerOcrOutcome::StartedSelection
+    );
+    assert!(mgr.ocr_pointer_move(id, PointF::new(110.0, 18.0)));
+    assert!(mgr.ocr_pointer_move(id, PointF::new(30.0, 45.0)));
+    assert!(mgr.ocr_pointer_move(id, PointF::new(120.0, 45.0)));
+    assert!(mgr.ocr_pointer_up(id, PointF::new(120.0, 45.0)).is_some());
+    assert!(mgr.ocr_double_click(id, PointF::new(20.0, 18.0)));
+    mgr.handle_pin_key(
+        id,
+        PinKey::CharA,
+        KeyModifiers { ctrl: true, ..Default::default() },
+    );
+    let _ = mgr.apply_quick_menu_action(id, MarkupMenuAction::ClearSelection);
+
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_after_create,
+        "OCR drag selection, double-click, Ctrl+A, and ClearSelection MUST NOT recomposite base image!"
+    );
+    assert!(mgr.pin_overlay_repaint_count(id) >= 6);
+
+    // Live Right-Drag ROI box over 10 moves -> ZERO base recomposites during drag!
+    mgr.process_native_input(NativeWindowInput::RightButtonDown {
+        pin_id: id,
+        client_pt: PointF::new(20.0, 20.0),
+        screen_pt: PhysicalPoint::new(20, 20),
+        mods: KeyModifiers::default(),
+        win: false,
+    });
+    for step in 1..=10 {
+        let pt = PointF::new(20.0 + step as f32 * 14.0, 20.0 + step as f32 * 8.0);
+        mgr.process_native_input(NativeWindowInput::PointerMove {
+            pin_id: id,
+            client_pt: pt,
+            screen_pt: PhysicalPoint::new(pt.x as i32, pt.y as i32),
+            mods: KeyModifiers::default(),
+            win: false,
+        });
+    }
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_after_create,
+        "live right-drag ROI box updates MUST NOT recomposite base image!"
+    );
+
+    // Commit ROI into Thumbnail mode, then pan 15 times + ContentOnlyFixedWindow wheel zoom!
+    let mut s = mgr.settings().clone();
+    s.thumbnail_scale_mode = ThumbnailScaleMode::ContentOnlyFixedWindow;
+    mgr.update_settings(s);
+    mgr.process_native_input(NativeWindowInput::RightButtonUp {
+        pin_id: id,
+        client_pt: PointF::new(160.0, 100.0),
+        screen_pt: PhysicalPoint::new(160, 100),
+        mods: KeyModifiers::default(),
+        win: false,
+    });
+    let renders_after_roi_commit = mgr.surface_render_count();
+
+    for _ in 0..15 {
+        assert!(mgr.pan_pin_thumbnail(id, 3.0, 2.0));
+    }
+    mgr.handle_pin_wheel(id, 120, PhysicalPoint::new(80, 50), KeyModifiers::default());
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_after_roi_commit,
+        "Thumbnail ROI panning and ContentOnlyFixedWindow zoom MUST NOT recomposite base image!"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn native_win32_focus_border_fast_path_wheel_coalescing_and_dib_reuse() {
+    use pin_manager::{TIMER_ID_ZOOM_SHARPEN, NativeWindowInput};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEWHEEL};
+
+    let mut mgr = PinManager::new(PinSettings::default());
+    let p1 = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(600, 600, RgbaColor::rgb(64, 156, 255)),
+            AnnotationScene::default(),
+            PhysicalRect::new(80, 80, 600, 600),
+        )
+        .unwrap();
+    let p2 = mgr
+        .create_image_pin(
+            BgraFrame::new_solid(600, 600, RgbaColor::rgb(255, 140, 64)),
+            AnnotationScene::default(),
+            PhysicalRect::new(720, 80, 600, 600),
+        )
+        .unwrap();
+    let renders_after_create = mgr.surface_render_count();
+
+    // 1. Switch focus 10 times on real Win32 layered HWNDs -> 0 base recomposites!
+    for i in 0..10 {
+        mgr.set_focused_pin(Some(if i % 2 == 0 { p1 } else { p2 }));
+    }
+    assert_eq!(
+        mgr.surface_render_count(),
+        renders_after_create,
+        "native Win32 focus switches must repaint ONLY the 2px perimeter DIB without base recomposite!"
+    );
+
+    // 2. Send 6 rapid real WM_MOUSEWHEEL (+120) messages directly to p1's HWND!
+    let p1_hwnd = HWND(mgr.pin_hwnd(p1).unwrap() as *mut core::ffi::c_void);
+    let wp = WPARAM((120u16 as usize) << 16);
+    let lp = LPARAM(((380i16 as u16 as isize) << 16) | (380i16 as u16 as isize));
+    for _ in 0..6 {
+        unsafe {
+            let _ = SendMessageW(p1_hwnd, WM_MOUSEWHEEL, Some(wp), Some(lp));
+        }
+    }
+    mgr.pump_native_messages();
+    let expected_scale = 1.10_f32.powi(6);
+    assert!(
+        (mgr.pin_state(p1).unwrap().scale - expected_scale).abs() < 1e-4,
+        "6 Win32 WM_MOUSEWHEEL messages must coalesce cleanly to exact final scale"
+    );
+    assert_eq!(mgr.pin_zoom_preview_count(p1), 1);
+    assert!(mgr.has_pending_zoom_sharpen(p1));
+    assert_eq!(mgr.surface_render_count(), renders_after_create);
+
+    // Fire deferred sharpen timer -> crisp separable bilinear pass, still 0 base recomposites!
+    mgr.process_native_input(NativeWindowInput::TimerTick {
+        pin_id: p1,
+        timer_id: TIMER_ID_ZOOM_SHARPEN,
+        dt_ms: 100,
+    });
+    assert!(!mgr.has_pending_zoom_sharpen(p1));
+    assert_eq!(mgr.pin_zoom_sharpen_count(p1), 1);
+    assert_eq!(mgr.surface_render_count(), renders_after_create);
+
+    // 3. Direct NativePinWindow DIB headroom reuse across incremental zoom + fast overlays!
+    let mut win = NativePinWindow::create(
+        8888,
+        PhysicalRect::new(60, 60, 200, 160),
+        true,
+        false,
+        false,
+        TransparencyHitMode::AcceptMouse,
+        false,
+        PinRuntimeMode::NativeWin32,
+        std::sync::Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new())),
+    )
+    .unwrap();
+    let content = BgraFrame::new_solid(200, 160, RgbaColor::rgb(40, 120, 220));
+    let r0 = PhysicalRect::new(60, 60, 200, 160);
+    win.present_surface_with_border(&content, r0, 1.0, true, Some((RgbaColor::BRAND_BLUE, 2)), &[], None, true);
+    assert_eq!(win.dib_alloc_count(), 1);
+
+    // Fast border-only repaint & OCR overlay & ROI overlay allocate ZERO new DIBs!
+    assert!(win.repaint_border_only_fast(&content, None, r0, 1.0, false, None, None));
+    assert!(win.repaint_border_only_fast(&content, None, r0, 1.0, false, None, Some((RgbaColor::rgb(255, 140, 0), 2))));
+    assert!(win.present_ocr_overlay_fast(r0, 1.0, &[RectF::new(10.0, 10.0, 60.0, 20.0)], None, Some((RgbaColor::BRAND_BLUE, 2))));
+    assert!(win.present_ocr_overlay_fast(r0, 1.0, &[], None, Some((RgbaColor::BRAND_BLUE, 2))));
+    assert!(win.present_roi_drag_overlay_fast(r0, 1.0, Some(RectF::new(20.0, 20.0, 100.0, 80.0)), Some((RgbaColor::BRAND_BLUE, 2))));
+    assert!(win.present_roi_drag_overlay_fast(r0, 1.0, None, Some((RgbaColor::BRAND_BLUE, 2))));
+    assert_eq!(
+        win.dib_alloc_count(),
+        1,
+        "border-only, OCR overlay, and ROI drag overlay fast paths must allocate ZERO new DIBs!"
+    );
+
+    // Zoom-in headroom reuses the DIB across consecutive small growth/shrink steps!
+    win.present_surface_zoom_with_border(&content, None, PhysicalRect::new(60, 60, 220, 176), 1.0, false, false, None, None, &[], None, true);
+    let allocs_after_grow = win.dib_alloc_count();
+    assert_eq!(allocs_after_grow, 2);
+    // +10% more fits inside the 25% headroom -> ZERO new CreateDIBSection!
+    win.present_surface_zoom_with_border(&content, None, PhysicalRect::new(60, 60, 240, 192), 1.0, false, false, None, None, &[], None, true);
+    // Zooming back down also fits inside headroom -> ZERO new CreateDIBSection!
+    win.present_surface_zoom_with_border(&content, None, PhysicalRect::new(60, 60, 210, 168), 1.0, true, false, None, None, &[], None, true);
+    assert_eq!(
+        win.dib_alloc_count(),
+        allocs_after_grow,
+        "headroom CachedDib must reuse HBITMAP across consecutive zoom-in and zoom-out steps!"
+    );
+    win.destroy();
+    mgr.destroy_all();
+}

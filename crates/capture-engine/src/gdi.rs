@@ -176,12 +176,70 @@ impl Drop for IconInfoGuard {
     }
 }
 
-/// Force alpha byte to `255` on captured opaque desktop/window BGRA pixels.
+/// Force alpha byte to `255` on captured opaque desktop/window BGRA pixels using
+/// 64-bit word masking (2 pixels per step, vectorizes cleanly to SSE2/AVX2).
 #[inline]
 pub(crate) fn force_opaque_alpha(bgra: &mut [u8]) {
-    for px in bgra.chunks_exact_mut(4) {
+    const ALPHA_MASK_U64: u64 = u64::from_le_bytes([0, 0, 0, 0xFF, 0, 0, 0, 0xFF]);
+    let mut chunks = bgra.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let v = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) | ALPHA_MASK_U64;
+        chunk.copy_from_slice(&v.to_ne_bytes());
+    }
+    for px in chunks.into_remainder().chunks_exact_mut(4) {
         px[3] = 255;
     }
+}
+
+/// Fused single-pass copy of BGRA pixels from `src` into uninitialized `dst` with alpha forced
+/// to `255` — avoids zero-fill page faults and eliminates a second pass over frame memory.
+#[inline]
+pub(crate) fn copy_bgra_opaque_into(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
+    const ALPHA_MASK_U64: u64 = u64::from_le_bytes([0, 0, 0, 0xFF, 0, 0, 0, 0xFF]);
+    let len = src.len().min(dst.len());
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let mut off = 0usize;
+    while off + 8 <= len {
+        // SAFETY: `off + 8 <= len <= src.len()` and `<= dst.len()`.
+        unsafe {
+            let v = std::ptr::read_unaligned(src_ptr.add(off).cast::<u64>()) | ALPHA_MASK_U64;
+            std::ptr::write_unaligned(dst_ptr.add(off).cast::<u64>(), v);
+        }
+        off += 8;
+    }
+    while off + 4 <= len {
+        // SAFETY: `off + 4 <= len`.
+        unsafe {
+            *dst_ptr.add(off) = *src_ptr.add(off);
+            *dst_ptr.add(off + 1) = *src_ptr.add(off + 1);
+            *dst_ptr.add(off + 2) = *src_ptr.add(off + 2);
+            *dst_ptr.add(off + 3) = 255;
+        }
+        off += 4;
+    }
+    while off < len {
+        // SAFETY: `off < len`.
+        unsafe {
+            *dst_ptr.add(off) = *src_ptr.add(off);
+        }
+        off += 1;
+    }
+}
+
+/// Single-pass copy of BGRA bytes into a fresh `Vec<u8>` with alpha forced to `255`.
+#[inline]
+pub(crate) fn copy_bgra_opaque_vec(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(src.len());
+    let spare = &mut out.spare_capacity_mut()[..src.len()];
+    copy_bgra_opaque_into(src, spare);
+    // SAFETY: `copy_bgra_opaque_into` initialized all `src.len()` bytes.
+    unsafe {
+        out.set_len(src.len());
+    }
+    out
 }
 
 /// Query DWM extended frame bounds (excluding invisible Windows 10/11 resize shadow border),
@@ -258,10 +316,9 @@ pub fn capture_rect_gdi(
     .map_err(|e| CaptureError::Gdi(format!("BitBlt failed: {e}")))?;
 
     let stride = rect.width * 4;
-    let mut bytes = dib.as_slice().to_vec();
-    force_opaque_alpha(&mut bytes);
+    let mut bytes = copy_bgra_opaque_vec(dib.as_slice());
 
-    if include_cursor {
+    if include_cursor && win32_cursor_intersects_frame(rect.width, rect.height, rect.origin()) {
         composite_win32_cursor_onto_bgra(
             &mut bytes,
             rect.width,
@@ -275,6 +332,100 @@ pub fn capture_rect_gdi(
         .ok_or_else(|| CaptureError::Gdi("failed to assemble BgraFrame".into()))?;
     frame.origin = rect.origin();
     Ok(frame)
+}
+
+/// Reusable top-down 32bpp BGRA GDI `BitBlt` surface (`MemDC` + `CreateDIBSection`) for
+/// zero-allocation, zero-page-fault warm multi-monitor SDR capture!
+///
+/// Freed immediately by `Drop` / `CaptureSession::release_resources()`.
+pub(crate) struct CachedGdiSurface {
+    mem_dc: MemDcGuard,
+    dib: DibSectionGuard,
+    width: u32,
+    height: u32,
+}
+
+// SAFETY: Win32 memory DCs (`CreateCompatibleDC`) and DIB sections (`CreateDIBSection`) are
+// process-wide GDI objects with no thread affinity; Rust ownership (`&mut CachedGdiSurface`)
+// guarantees strictly exclusive single-thread access during each `BitBlt`.
+unsafe impl Send for CachedGdiSurface {}
+
+impl CachedGdiSurface {
+    pub(crate) fn new(width: u32, height: u32) -> Result<Self, CaptureError> {
+        let screen_dc = ScreenDcGuard::acquire()?;
+        let mem_dc = MemDcGuard::create(screen_dc.0)?;
+        let dib = DibSectionGuard::create_top_down_bgra(mem_dc.0, width, height)?;
+        Ok(Self {
+            mem_dc,
+            dib,
+            width,
+            height,
+        })
+    }
+
+    /// Capture `monitor` into this warm surface (recreating the DIB only if monitor dimensions changed).
+    pub(crate) fn capture_monitor(
+        &mut self,
+        monitor: &MonitorInfo,
+        include_cursor: bool,
+    ) -> Result<CapturedMonitor, CaptureError> {
+        let rect = monitor.bounds;
+        if rect.is_empty() {
+            return Err(CaptureError::Gdi("capture rectangle is empty".into()));
+        }
+        let _dpi = DpiAwarenessGuard::per_monitor_v2();
+
+        let screen_dc = ScreenDcGuard::acquire()?;
+        if self.width != rect.width || self.height != rect.height {
+            // Re-create DIB only on resolution change (must drop old DIB before replacing so
+            // `SelectObject` restores the original stock bitmap cleanly).
+            let new_mem_dc = MemDcGuard::create(screen_dc.0)?;
+            let new_dib =
+                DibSectionGuard::create_top_down_bgra(new_mem_dc.0, rect.width, rect.height)?;
+            self.dib = new_dib;
+            self.mem_dc = new_mem_dc;
+            self.width = rect.width;
+            self.height = rect.height;
+        }
+
+        let rop = windows::Win32::Graphics::Gdi::ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
+        unsafe {
+            BitBlt(
+                self.mem_dc.0,
+                0,
+                0,
+                rect.width as i32,
+                rect.height as i32,
+                Some(screen_dc.0),
+                rect.x,
+                rect.y,
+                rop,
+            )
+        }
+        .map_err(|e| CaptureError::Gdi(format!("BitBlt failed: {e}")))?;
+
+        let stride = rect.width * 4;
+        let mut bytes = copy_bgra_opaque_vec(self.dib.as_slice());
+
+        if include_cursor && win32_cursor_intersects_frame(rect.width, rect.height, rect.origin()) {
+            composite_win32_cursor_onto_bgra(
+                &mut bytes,
+                rect.width,
+                rect.height,
+                stride,
+                rect.origin(),
+            );
+        }
+
+        let mut frame = BgraFrame::from_vec(rect.width, rect.height, stride, bytes)
+            .ok_or_else(|| CaptureError::Gdi("failed to assemble BgraFrame".into()))?;
+        frame.origin = rect.origin();
+        frame.dpi_scale = monitor.scale_factor();
+        Ok(CapturedMonitor {
+            monitor: monitor.clone(),
+            frame,
+        })
+    }
 }
 
 /// Capture a single monitor via GDI `BitBlt`.
@@ -338,8 +489,7 @@ pub fn capture_window_print_window(
     }
 
     let raw_stride = raw_rect.width * 4;
-    let mut raw_bytes = dib.as_slice().to_vec();
-    force_opaque_alpha(&mut raw_bytes);
+    let raw_bytes = copy_bgra_opaque_vec(dib.as_slice());
 
     let mut frame = BgraFrame::from_vec(raw_rect.width, raw_rect.height, raw_stride, raw_bytes)
         .ok_or_else(|| CaptureError::Gdi("failed to construct window BgraFrame".into()))?;
