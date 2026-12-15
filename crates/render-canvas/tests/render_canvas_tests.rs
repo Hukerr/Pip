@@ -1595,6 +1595,29 @@ fn make_single_hd_desktop() -> (MonitorInfo, VirtualDesktop, Vec<(MonitorInfo, B
 }
 
 #[test]
+fn requested_capture_action_applies_only_to_confirmation() {
+    struct Confirm(ShotAction);
+    impl OverlayHost for Confirm {
+        fn confirmation_action(&self) -> Option<ShotAction> {
+            Some(self.0)
+        }
+    }
+    let (_, desktop, mut frames) = make_single_hd_desktop();
+    let region = CaptureRegion::from_rect(PhysicalRect::new(100, 100, 400, 300));
+    for action in [ShotAction::Pin, ShotAction::CopyOcrText, ShotAction::LongShot, ShotAction::GifShot] {
+        let mut host = Confirm(action);
+        let mut state = OverlayState::new(AppConfig::default(), desktop.clone(), Some(region.clone()), None);
+        state.handle_key_down_with_host(0x0D, KeyMods::default(), false, &mut frames, false, &mut host);
+        assert_eq!(state.outcome.take().unwrap().action, action);
+        state.handle_mouse_dblclick_with_host(PhysicalPoint::new(200, 200), &mut host, &frames);
+        assert_eq!(state.outcome.take().unwrap().action, action);
+        let ctrl = KeyMods { ctrl: true, ..Default::default() };
+        state.handle_key_down_with_host(b'C' as u16, ctrl, false, &mut frames, false, &mut host);
+        assert_eq!(state.outcome.take().unwrap().action, ShotAction::Copy);
+    }
+}
+
+#[test]
 fn overlay_host_uia_f5_automosaic_qr_and_history_work_end_to_end() {
     let (_, desktop, mut frames) = make_single_hd_desktop();
     let mut host = MockOverlayHost::new();
@@ -2028,6 +2051,35 @@ fn standalone_shift_guard_builtin_shortcuts_stitch_and_outcome_effects() {
     let (_, c100, v100) = compute_magnifier_metrics(100, 1.0);
     assert!(c1 < c11 && c11 < c100, "Magnifier zoom must span full 1..=100x range");
     assert!(v1 > v11 && v11 > v100);
+}
+
+#[test]
+fn corner_drag_is_undoable_and_privacy_detection_respects_the_setting() {
+    let (_, desktop, frames) = make_single_hd_desktop();
+    let mut cfg = AppConfig::default();
+    cfg.annotation.auto_mosaic_privacy_enabled = false;
+    let region = CaptureRegion::from_rect(PhysicalRect::new(100, 100, 600, 400));
+    let mut state = OverlayState::new(cfg, desktop, Some(region), None);
+    assert!(!state.run_auto_mosaic_with_host(&mut MockOverlayHost::new(), &frames));
+    assert!(state.scene.items.is_empty());
+    state.select_tool(AnnotationToolKind::Geometry);
+    let mods = KeyMods::default();
+    state.handle_mouse_down(PhysicalPoint::new(150, 150), mods);
+    state.handle_mouse_move(PhysicalPoint::new(300, 260), mods);
+    state.handle_mouse_up(PhysicalPoint::new(300, 260), mods);
+    let radius = |s: &OverlayState| match &s.scene.items[0].kind {
+        AnnotationKind::Geometry(GeometryAnnotation {
+            shape: GeometryShape::Rectangle { corner_radius }, ..
+        }) => *corner_radius,
+        _ => panic!("expected a rectangle"),
+    };
+    let old = radius(&state);
+    state.handle_mouse_down(PhysicalPoint::new(164 + old as i32, 164), mods);
+    state.handle_mouse_move(PhysicalPoint::new(192, 164), mods);
+    state.handle_mouse_up(PhysicalPoint::new(192, 164), mods);
+    assert_eq!(radius(&state), 28.0);
+    state.scene.undo();
+    assert_eq!(radius(&state), old);
 }
 
 #[test]

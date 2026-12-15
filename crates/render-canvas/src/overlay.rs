@@ -1,7 +1,7 @@
 //! Native Win32 + Direct2D 1.1 + DirectComposition per-monitor interactive screenshot overlay
 //! (`CaptureOverlay`), supporting negative virtual-desktop coordinates, mixed DPI, live
 //! [`OverlayHost`] callbacks (UIA Smart Element Detection, live `F5`/cursor monitor refresh,
-//! offline `[PRO]` Auto-Mosaic privacy boxes, live QR/barcode banner, Screenshot & Region
+//! offline Auto-Mosaic privacy boxes, live QR/barcode banner, Screenshot & Region
 //! History), all 4 PixPin capture modes with boolean Add/Subtract, full secondary annotation
 //! editing, live 1–100x GPU Magnifier Loupe, interactive Dimension/Effects Info Bar, Floating
 //! Fluent GPU Toolbar, and user-customizable `BuiltInShortcutsConfig`.
@@ -34,7 +34,8 @@ use core_types::annotation::{
 use core_types::color::{format_color_template, ColorFormatEntry};
 use core_types::command::{CaptureFrameEffect, ShotAction};
 use core_types::config::{
-    AppConfig, CaptureWheelAction, GuideDisplayTrigger, HighlighterAngleMode, QrDetectMode,
+    AppConfig, CaptureWheelAction, GuideDisplayTrigger, HandleDisplayPolicy, HighlighterAngleMode,
+    PencilCursorStyle, QrDetectMode,
     SecondaryEditMode, ToolbarModulesConfig, UiDetectionMode,
 };
 use core_types::geometry::{
@@ -91,7 +92,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_IME_COMPOSITION,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -196,6 +197,12 @@ impl DirtyMonitorTracker {
 /// while giving the interactive overlay real live UIA detection, `F5`/cursor monitor re-capture,
 /// offline Auto-Mosaic privacy detection, zero-freeze async QR/barcode scanning, and History recall.
 pub trait OverlayHost {
+    /// A capture launched for a specific action uses it on Enter or double-click.
+    /// Explicit toolbar commands and Ctrl+C always keep their own meaning.
+    fn confirmation_action(&self) -> Option<ShotAction> {
+        None
+    }
+
     /// Detect UI element/window hierarchy at `pt` under `mode`.
     /// Returns bounding rects ordered from deepest UI element (`[0]`) to top-level window (`last`).
     fn detect_ui_element(
@@ -335,6 +342,7 @@ enum ArrowHandleKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecondaryChromeHit {
     Resize(ResizeHandle),
+    CornerRadius,
     Rotate,
     ArrowHandle(ArrowHandleKind),
     SerialDelete,
@@ -388,6 +396,10 @@ enum DragMode {
         orig_scale: f32,
         orig_snapshot: core_types::AnnotationItem,
     },
+    AdjustingCorner {
+        id: u64,
+        orig_snapshot: core_types::AnnotationItem,
+    },
     RotatingAnnotation {
         id: u64,
         center: PointF,
@@ -424,6 +436,7 @@ pub struct OverlayState {
     pub region: CaptureRegion,
     pub scene: AnnotationScene,
     pub tool_style: ActiveToolStyle,
+    pending_tool: Option<AnnotationToolKind>,
     pub display_unit: DisplayUnit,
     pub corner_radius: u8,
     pub frame_effect: Option<CaptureFrameEffect>,
@@ -575,6 +588,7 @@ impl OverlayState {
             region,
             scene,
             tool_style,
+            pending_tool: None,
             display_unit: DisplayUnit::Px,
             corner_radius,
             frame_effect: None,
@@ -1299,7 +1313,7 @@ impl OverlayState {
         monitor_frames: &[(MonitorInfo, BgraFrame)],
     ) -> bool {
         let sel = self.selection_rect();
-        if sel.is_empty() {
+        if sel.is_empty() || !self.config.annotation.auto_mosaic_privacy_enabled {
             return false;
         }
         let Some(crop) = self.current_selection_crop(monitor_frames) else {
@@ -1431,11 +1445,14 @@ impl OverlayState {
         true
     }
 
-    fn maybe_auto_scan_qr_with_host(
+    fn on_selection_ready(
         &mut self,
         host: &mut dyn OverlayHost,
         monitor_frames: &[(MonitorInfo, BgraFrame)],
     ) {
+        if !self.selection_rect().is_empty() && let Some(tool) = self.pending_tool.take() {
+            self.select_tool_with_host(tool, host, monitor_frames);
+        }
         if !matches!(
             self.config.screenshot.qr_detect_mode,
             QrDetectMode::Auto | QrDetectMode::DirectShowPayload
@@ -2530,11 +2547,14 @@ impl OverlayState {
         // Helper closure for reading current frames slice
         let frames_slice: &[(MonitorInfo, BgraFrame)] = if use_rw { rw_frames } else { ro_frames };
 
-        // Enter / `screenshot.copy_enter` / `shared.copy` -> Copy (or close polyline)
-        if self.matches_shot("copy_enter", vk, mods, is_numpad)
-            || self.matches_shared("copy", vk, mods, is_numpad)
-        {
-            self.finalize_action_with_frames(ShotAction::Copy, None, None, frames_slice);
+        let confirm = self.matches_shot("copy_enter", vk, mods, is_numpad);
+        if confirm || self.matches_shared("copy", vk, mods, is_numpad) {
+            let action = if confirm {
+                host.confirmation_action().unwrap_or(ShotAction::Copy)
+            } else {
+                ShotAction::Copy
+            };
+            self.finalize_action_with_frames(action, None, None, frames_slice);
             return true;
         }
 
@@ -2592,6 +2612,7 @@ impl OverlayState {
             } else {
                 self.set_rect_selection(mon_rect);
             }
+            self.on_selection_ready(host, frames_slice);
             return true;
         }
 
@@ -3023,6 +3044,7 @@ impl OverlayState {
         host: &mut dyn OverlayHost,
         monitor_frames: &[(MonitorInfo, BgraFrame)],
     ) {
+        self.pending_tool = None;
         self.commit_all_inline_edits();
         self.active_ann_polyline_verts.clear();
         if self.tool_style.active_tool == Some(tool) {
@@ -4154,6 +4176,17 @@ impl OverlayState {
                 }
                 true
             }
+            DragMode::AdjustingCorner { id, .. } => {
+                if let Some(item) = self.scene.items.iter_mut().find(|item| item.id == *id)
+                    && let AnnotationKind::Geometry(g) = &mut item.kind
+                    && let GeometryShape::Rectangle { corner_radius } = &mut g.shape
+                {
+                    let max = g.bounds.width.min(g.bounds.height) * 0.5;
+                    *corner_radius = ((pt.x - sel.x) as f32 - g.bounds.x - 14.0).clamp(0.0, max);
+                    self.scene_rev = self.scene_rev.wrapping_add(1);
+                }
+                true
+            }
             DragMode::ResizingAnnotation {
                 id,
                 handle,
@@ -4326,11 +4359,22 @@ impl OverlayState {
         self.cursor_pos = pt;
         let prev_drag = std::mem::replace(&mut self.drag, DragMode::None);
         match prev_drag {
+            DragMode::AdjustingCorner { id, orig_snapshot } => {
+                if let Some(item) = self.scene.items.iter_mut().find(|item| item.id == id)
+                    && *item != orig_snapshot
+                {
+                    let edited = std::mem::replace(item, orig_snapshot);
+                    self.scene.update_item(id, |item| *item = edited);
+                    self.sync_tool_style_from_item(id);
+                }
+                self.recompute_toolbar();
+                true
+            }
             DragMode::PendingHoverOrCreate { hover_rect, .. } => {
                 self.set_rect_selection(hover_rect);
                 self.selected_from_hover = true;
                 self.hover_suppress_origin = None;
-                self.maybe_auto_scan_qr_with_host(host, monitor_frames);
+                self.on_selection_ready(host, monitor_frames);
                 true
             }
             DragMode::DrawingAnnotation {
@@ -4419,7 +4463,7 @@ impl OverlayState {
                     }
                 }
                 self.recompute_toolbar();
-                self.maybe_auto_scan_qr_with_host(host, monitor_frames);
+                self.on_selection_ready(host, monitor_frames);
                 true
             }
             DragMode::CreatingRect { anchor } => {
@@ -4443,7 +4487,7 @@ impl OverlayState {
                 }
                 self.hover_suppress_origin = None;
                 self.recompute_toolbar();
-                self.maybe_auto_scan_qr_with_host(host, monitor_frames);
+                self.on_selection_ready(host, monitor_frames);
                 true
             }
             DragMode::MovingAnnotation { id, .. }
@@ -4465,7 +4509,7 @@ impl OverlayState {
             DragMode::None => false,
             _ => {
                 self.recompute_toolbar();
-                self.maybe_auto_scan_qr_with_host(host, monitor_frames);
+                self.on_selection_ready(host, monitor_frames);
                 true
             }
         }
@@ -4479,7 +4523,7 @@ impl OverlayState {
     pub fn handle_mouse_dblclick_with_host(
         &mut self,
         pt: PhysicalPoint,
-        _host: &mut dyn OverlayHost,
+        host: &mut dyn OverlayHost,
         monitor_frames: &[(MonitorInfo, BgraFrame)],
     ) -> bool {
         if self.toolbar_layout.contains_point(pt)
@@ -4521,26 +4565,17 @@ impl OverlayState {
             }
         }
 
-        // 4. Double-click on selection OR on hovered UI element immediately copies (`P0-01`)
+        // 4. Confirm the selection or the hovered UI element.
         if self.tool_style.active_tool.is_none() {
+            let action = host.confirmation_action().unwrap_or(self.config.screenshot.double_click_action);
             if !sel.is_empty() && sel.contains(pt) {
-                self.finalize_action_with_frames(
-                    self.config.screenshot.double_click_action,
-                    None,
-                    None,
-                    monitor_frames,
-                );
+                self.finalize_action_with_frames(action, None, None, monitor_frames);
                 return true;
             }
             if sel.is_empty() {
                 if let Some(hr) = self.hover_rect.filter(|r| r.contains(pt)) {
                     self.set_rect_selection(hr);
-                    self.finalize_action_with_frames(
-                        self.config.screenshot.double_click_action,
-                        None,
-                        None,
-                        monitor_frames,
-                    );
+                    self.finalize_action_with_frames(action, None, None, monitor_frames);
                     return true;
                 }
             }
@@ -4646,6 +4681,7 @@ impl OverlayState {
             DragMode::MovingAnnotation {
                 id, orig_snapshot, ..
             }
+            | DragMode::AdjustingCorner { id, orig_snapshot }
             | DragMode::ResizingAnnotation {
                 id, orig_snapshot, ..
             }
@@ -5343,6 +5379,29 @@ impl OverlayState {
         }
     }
 
+    fn corner_handle(&self, geometry: &GeometryAnnotation) -> Option<PointF> {
+        let GeometryShape::Rectangle { corner_radius } = geometry.shape else {
+            return None;
+        };
+        let bounds = geometry.bounds;
+        let policy = self.config.annotation.geometry_corner_handle;
+        if policy == HandleDisplayPolicy::Hidden || bounds.width < 56.0 || bounds.height < 36.0 {
+            return None;
+        }
+        let selection = self.selection_rect();
+        let cursor = PointF::new(
+            (self.cursor_pos.x - selection.x) as f32,
+            (self.cursor_pos.y - selection.y) as f32,
+        );
+        if policy == HandleDisplayPolicy::OnHover && !bounds.contains(cursor)
+            && !matches!(self.drag, DragMode::AdjustingCorner { .. })
+        {
+            return None;
+        }
+        let radius = corner_radius.clamp(0.0, bounds.width.min(bounds.height) * 0.5);
+        Some(PointF::new(bounds.x + 14.0 + radius, bounds.y + 14.0))
+    }
+
     fn hit_test_selected_annotation_chrome(
         &self,
         local: PointF,
@@ -5410,6 +5469,9 @@ impl OverlayState {
                 None
             }
             AnnotationKind::Geometry(g) => {
+                if self.corner_handle(g).is_some_and(|point| near(point, 7.0)) {
+                    return Some((sel_id, SecondaryChromeHit::CornerRadius));
+                }
                 let rot_pt = rotate_handle_pos(g.bounds, g.rotation_deg);
                 if near(rot_pt, 10.0) {
                     return Some((sel_id, SecondaryChromeHit::Rotate));
@@ -5462,6 +5524,13 @@ impl OverlayState {
         local: PointF,
     ) -> bool {
         match hit {
+            SecondaryChromeHit::CornerRadius => {
+                if let Some(item) = self.scene.items.iter().find(|item| item.id == sel_id) {
+                    self.drag = DragMode::AdjustingCorner { id: sel_id, orig_snapshot: item.clone() };
+                    return true;
+                }
+                false
+            }
             SecondaryChromeHit::SerialDelete => {
                 self.scene.remove(sel_id);
                 self.scene_rev = self.scene_rev.wrapping_add(1);
@@ -6214,6 +6283,8 @@ fn resize_rectf_with_handle(
 /// Interactive per-monitor borderless DirectComposition/Direct2D 1.1 screenshot overlay controller.
 pub struct CaptureOverlay {
     config: AppConfig,
+    pub previous_tool: Option<AnnotationToolKind>,
+    pub next_serial: Option<u32>,
 }
 
 /// RAII guard for a Win32 overlay `HWND`. Declared LAST in [`MonitorOverlayWindow`] so all
@@ -6336,6 +6407,8 @@ impl CaptureOverlay {
     pub fn new(config: &AppConfig) -> Self {
         Self {
             config: config.clone(),
+            previous_tool: None,
+            next_serial: None,
         }
     }
 
@@ -6423,6 +6496,14 @@ impl CaptureOverlay {
             initial_region,
             initial_scene,
         );
+        if !state.fixed_editor_mode {
+            if self.config.annotation.remember_last_tool {
+                state.pending_tool = self.previous_tool;
+            }
+            if self.config.annotation.serial_global_counter && let Some(next) = self.next_serial {
+                state.scene.next_serial = next;
+            }
+        }
         unsafe {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
@@ -6567,7 +6648,7 @@ impl CaptureOverlay {
         if !session.state.selection_rect().is_empty() {
             session
                 .state
-                .maybe_auto_scan_qr_with_host(session.host, &session.monitor_frames);
+                .on_selection_ready(session.host, &session.monitor_frames);
         }
         snapshot_session_prev_state(&mut session);
 
@@ -6646,6 +6727,8 @@ impl CaptureOverlay {
         let outcome = if session.state.cancelled {
             None
         } else {
+            self.previous_tool = session.state.tool_style.active_tool;
+            self.next_serial = Some(session.state.scene.next_serial);
             session.state.outcome.take()
         };
         Ok(outcome)
@@ -6807,6 +6890,11 @@ fn update_overlay_cursor(session: &mut ActiveModalSession<'_>) {
         || state.tool_style.active_tool == Some(AnnotationToolKind::Text)
     {
         2 // IDC_IBEAM
+    } else if state.tool_style.active_tool == Some(AnnotationToolKind::Pencil)
+        && state.config.annotation.pencil_cursor == PencilCursorStyle::DotOnly
+        && state.selection_rect().contains(state.cursor_pos)
+    {
+        8 // The brush preview supplies the cursor inside the selection.
     } else if state.tool_style.active_tool.is_some() {
         0 // IDC_CROSS
     } else {
@@ -6827,7 +6915,9 @@ fn update_overlay_cursor(session: &mut ActiveModalSession<'_>) {
     };
     if kind != session.last_cursor_kind {
         session.last_cursor_kind = kind;
-        if let Some(cur) = session.cursors.get(kind) {
+        if kind == 8 {
+            unsafe { SetCursor(None); }
+        } else if let Some(cur) = session.cursors.get(kind) {
             unsafe {
                 SetCursor(Some(cur));
             }
@@ -7388,6 +7478,12 @@ unsafe extern "system" fn overlay_wnd_proc(
     let prev_refresh_cnt = unsafe { (*ptr).state.refresh_requested };
 
     match msg {
+        WM_SETCURSOR => {
+            let session = unsafe { &mut *ptr };
+            session.last_cursor_kind = u8::MAX;
+            update_overlay_cursor(session);
+            return LRESULT(1);
+        }
         WM_PAINT => {
             // Validate here. Rendering inside the window proc would bypass
             // frame pacing and could re-enter D2D while already presenting.
@@ -8457,7 +8553,10 @@ fn render_single_monitor(
         );
         let mut ring_radius = 0.0f32;
         if cursor_on_mon && !over_toolbar && !sel.is_empty() && sel.contains(state.cursor_pos) {
-            if let Some(active_tool) = state.tool_style.active_tool {
+            if let Some(active_tool) = state.tool_style.active_tool
+                && !(active_tool == AnnotationToolKind::Pencil
+                    && state.config.annotation.pencil_cursor == PencilCursorStyle::CrossOnly)
+            {
                 ring_radius = match active_tool {
                     AnnotationToolKind::Pencil => state.tool_style.stroke_width * 0.5,
                     AnnotationToolKind::Highlighter => state.tool_style.highlighter_width * 0.5,
@@ -8842,6 +8941,11 @@ fn render_selected_annotation_chrome_d2d(
                     accent,
                     dash_style.as_deref(),
                 );
+                if let Some(point) = state.corner_handle(g) {
+                    let handle = D2D1_ELLIPSE { point: to_mon(point), radiusX: 5.0, radiusY: 5.0 };
+                    d2d.FillEllipse(&handle, cache.brush(accent, 1.0));
+                    d2d.DrawEllipse(&handle, &cache.white_brush, 1.5, None);
+                }
             }
             AnnotationKind::Mosaic(m) => {
                 if let MosaicRegion::Rect {

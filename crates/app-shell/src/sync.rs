@@ -1,5 +1,5 @@
 //! Portable `.swiftconf` / `.pixconf` Diff-Only Export & Incremental Merge Import,
-//! plus `[PRO/PAID]` Bidirectional Multi-Device Cloud Config Sync supporting:
+//! plus bidirectional multi-device cloud config sync supporting:
 //! - `SyncFolder` (OneDrive / Dropbox / iCloud / LAN shared directory with atomic write)
 //! - `WebDav` (native Windows WinHTTP `GET` + `PUT` with Basic Authentication)
 //! - `CustomHttp` (native Windows WinHTTP `GET` + `PUT` with Bearer Authentication)
@@ -38,6 +38,7 @@ const SYNC_SCHEMA_VERSION: u32 = 1;
 
 /// Extra internal sync metadata keys that must never leak into portable exports or remote sync.
 const EXTRA_NON_PORTABLE_PATHS: &[&str] = &[
+    "save.manual_save.last_format",
     "sync.key_updated_at_ms",
     "sync.last_sync_ms",
     "sync.backend",
@@ -207,7 +208,7 @@ pub fn import_portable_conf(
 }
 
 // ============================================================================
-// `[PRO/PAID]` Bidirectional Multi-Device Cloud Config Sync
+// Bidirectional Multi-Device Cloud Config Sync
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

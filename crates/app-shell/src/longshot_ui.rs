@@ -3,7 +3,7 @@
 //! - Floating live Side Preview Window showing stitched panorama + green viewport match box + dimensions
 //! - Floating Chinese control toolbar with configurable shortcuts for capture, auto-scroll, trim and edit.
 //! - Non-blocking 60ms Win32 timer loop supporting manual scroll, auto-scroll (only while cursor
-//!   is inside capture rect), `[PRO]` reverse-scroll auto-trim, manual trim, and super-long mode.
+//!   is inside capture rect), reverse-scroll auto-trim, manual trim, and super-long mode.
 
 use capture_engine::LongShotStitcher;
 use core_types::{
@@ -360,7 +360,7 @@ const LONGSHOT_CONTROLS: [(u16, &str, i32); 12] = [
     (ID_BTN_COPY, "复制", 56),
     (ID_BTN_SAVE, "保存", 56),
     (ID_BTN_CANCEL, "取消", 56),
-    (ID_CHK_REV_TRIM, "反向自动裁剪 [Pro]", 184),
+    (ID_CHK_REV_TRIM, "反向自动裁剪", 184),
 ];
 
 fn shows_binding(id: u16) -> bool {
@@ -737,7 +737,7 @@ impl<'a> SessionState<'a> {
             Ok((new_len, conf, was_trimmed)) => {
                 if was_trimmed {
                     self.visual_state = MatchVisualState::AutoTrimmed;
-                    self.status_note = "[Pro] 反向滚动已自动裁剪".into();
+                    self.status_note = "反向滚动已自动裁剪".into();
                 } else if conf < 0.72 {
                     self.visual_state = MatchVisualState::LowConfidence;
                     self.status_note = "匹配偏低，请缓慢回滚对齐".into();
@@ -972,7 +972,7 @@ impl<'a> SessionState<'a> {
                 self.config.auto_trim_on_reverse = next;
                 self.stitcher.set_auto_trim_on_reverse(next);
                 self.status_note = if next {
-                    "已开启 [Pro] 反向滚动自动裁剪".into()
+                    "已开启反向滚动自动裁剪".into()
                 } else {
                     "已关闭反向滚动自动裁剪".into()
                 };

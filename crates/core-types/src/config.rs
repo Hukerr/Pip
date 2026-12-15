@@ -1,5 +1,5 @@
 //! Complete `AppConfig` covering all 13 PixPin configuration pages, Performance/Memory Residency
-//! profiles, `.swiftconf`/`.pixconf` incremental diff-only export & merge, and `[PRO/PAID]`
+//! profiles, `.swiftconf`/`.pixconf` incremental diff-only export & merge, and
 //! multi-device Cloud Sync configuration (WebDAV / SyncFolder / S3 / Custom HTTP) with per-key timestamps.
 
 use crate::annotation::{
@@ -1525,6 +1525,13 @@ pub struct ManualSaveSettings {
     pub filename_template: String,
     pub default_format: ExportFormat,
     pub remember_last_extension: bool,
+    pub last_format: Option<ExportFormat>,
+}
+
+impl ManualSaveSettings {
+    pub fn initial_format(&self) -> ExportFormat {
+        self.last_format.filter(|_| self.remember_last_extension).unwrap_or(self.default_format)
+    }
 }
 
 impl Default for ManualSaveSettings {
@@ -1533,6 +1540,7 @@ impl Default for ManualSaveSettings {
             filename_template: "SwiftPin_$yyyy-MM-dd_HH-mm-ss$.png".into(),
             default_format: ExportFormat::Png,
             remember_last_extension: true,
+            last_format: None,
         }
     }
 }
@@ -1635,11 +1643,7 @@ impl Default for SaveSettings {
             post_save_copy_file: false,
             post_save_copy_path: false,
             write_exif: false,
-            manual_save: ManualSaveSettings {
-                filename_template: "SwiftPin_$yyyy-MM-dd_HH-mm-ss$.png".into(),
-                default_format: ExportFormat::Png,
-                remember_last_extension: true,
-            },
+            manual_save: ManualSaveSettings::default(),
             quick_save: QuickSaveSettings {
                 path_template: r"%MYDESKTOP%\SwiftPin_$yyyy-MM-dd_HH-mm-ss$.png".into(),
                 conflict_policy: NameConflictPolicy::AppendNumber,
@@ -2048,7 +2052,7 @@ impl Default for PinMouseBindings {
     }
 }
 
-/// `[PRO/PAID]` All 10 Global Mouse drag-to-capture gestures (`settings/global-mouse`).
+/// All 10 Global Mouse drag-to-capture gestures (`settings/global-mouse`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlobalMouseSettings {
@@ -2835,7 +2839,7 @@ impl Default for PerformanceSettings {
 }
 
 // ============================================================================
-// 12 & 13. Export/Import (.swiftconf/.pixconf) & Cloud Sync [PRO/PAID]
+// 12 & 13. Export/Import (.swiftconf/.pixconf) & Cloud Sync
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

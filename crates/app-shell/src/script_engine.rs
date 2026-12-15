@@ -4733,7 +4733,7 @@ fn parse_special_rect(val: &JsVal) -> Result<SpecialRect, ScriptError> {
 }
 
 fn parse_shot_action(val: &JsVal) -> Result<ShotAction, ScriptError> {
-    match val {
+    let action = match val {
         JsVal::Number(n) => match n.round() as i32 {
             0 => Ok(ShotAction::Edit),
             1 => Ok(ShotAction::Copy),
@@ -4781,7 +4781,11 @@ fn parse_shot_action(val: &JsVal) -> Result<ShotAction, ScriptError> {
         _ => Err(ScriptError::TypeError(
             "expected ShotAction.* constant".into(),
         )),
+    }?;
+    if action == ShotAction::AirDrop {
+        return Err(ScriptError::Host("此 Windows 版本的点影不支持 AirDrop 传输".into()));
     }
+    Ok(action)
 }
 
 fn percent_encode(input: &str) -> String {
@@ -5019,6 +5023,50 @@ mod tests {
         // Persistent environment across eval() invocations!
         let persisted = engine.eval("add(4)", &mut host).unwrap();
         assert_eq!(persisted, ScriptValue::Number(20.0));
+    }
+
+    #[test]
+    fn every_default_shortcut_dispatches_its_configured_operation() {
+        let mut engine = ScriptEngine::new();
+        let mut host = MockHost::default();
+        for entry in core_types::config::ShortcutsAndActionsSettings::default().actions {
+            let expected = match entry.id.as_str() {
+                "screenshot" | "capture_prtsc" => "screenShot:Edit",
+                "custom_delay_shot" => "openCustom",
+                "shot_and_copy" => "screenShot:Copy",
+                "pin_clipboard" => "pinClipboard",
+                "restore_pin" => "restorePin",
+                "switch_pin_group" => "switchPinGroup",
+                "close_all_pins" => "closeAllPin",
+                "toggle_hide_all_pins" => "hideOrShowAllPin",
+                "toggle_hide_other_pins" => "hideExceptSelected",
+                "pin_selected_file" => "pinSelectedFile",
+                "toggle_click_through" => "trigPenetration",
+                "disable_hotkeys" => "disableShortcuts:true",
+                "toggle_record" => "gif:None:false",
+                "pause_record" => "gifPause",
+                other => panic!("missing dispatch expectation for {other}"),
+            };
+            engine.eval(&entry.script_code, &mut host).unwrap();
+            assert_eq!(host.calls, [expected], "{}", entry.id);
+            host.calls.clear();
+        }
+        assert!(engine.eval("swiftpin.screenShot(ShotAction.AirDrop)", &mut host).is_err());
+        assert!(host.calls.is_empty());
+    }
+
+    #[test]
+    fn settings_examples_execute_the_described_actions() {
+        let mut engine = ScriptEngine::new();
+        let mut host = MockHost::default();
+        for (_, _, code) in crate::settings_ui::SCRIPT_EXAMPLES {
+            engine.eval(code, &mut host).unwrap();
+        }
+        assert_eq!(host.calls, [
+            "directSp:ActiveWindow:Copy",
+            "delay:3:None:None:None:true",
+            "screenShot:Pin",
+        ]);
     }
 
     #[test]

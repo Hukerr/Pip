@@ -1,4 +1,4 @@
-//! 懒加载原生 Win32 功能与 `[Pro 免费解锁]` 工具窗口（`SwiftPin 瞬贴`）。
+//! Pip 点影按需加载的原生 Win32 工具窗口。
 //!
 //! 全部 9 个工具窗口均按需懒创建，并在返回前彻底释放所有 Win32 HWND 与 GDI 资源（严格零空闲内存占用）：
 //! 1. **文字识别 (OCR)**（`open_ocr_window`）：原图预览 + 可编辑文本 + `Ctrl+L` 智能分段/合并换行/保留换行 +
@@ -2381,7 +2381,7 @@ impl ModernSaveState {
             config.screenshot.custom_presets.clone()
         };
         let options = ExportOptions {
-            format: config.save.manual_save.default_format,
+            format: config.save.manual_save.initial_format(),
             quality: config.save.image_quality,
             write_exif: config.save.write_exif,
             ..Default::default()
@@ -4556,6 +4556,18 @@ impl PlaybackWindowState {
         }
     }
 
+    fn apply_preferences(&mut self, config: &AppConfig, preferred_format: Option<RecordingFormat>) {
+        let recorder = &config.screenshot.recorder;
+        self.mouse_overlay.smooth_trajectory = recorder.smooth_mouse_trajectory;
+        self.mouse_overlay.simplify_rapid_clicks = recorder.simplify_mouse_animation;
+        self.key_overlay.max_history_items = recorder.key_history_count.clamp(1, 10);
+        self.key_overlay.display_duration_secs = recorder.key_display_secs.clamp(1, 10);
+        self.key_overlay.max_merged_chars = recorder.key_merge_max_chars.clamp(1, 50);
+        if let Some(format) = preferred_format {
+            self.format = format;
+        }
+    }
+
     pub fn step_frame(&mut self, delta: isize) {
         if self.total_frames == 0 {
             return;
@@ -4635,13 +4647,22 @@ impl PlaybackWindowState {
 const TIMER_PLAYBACK_ID: usize = 9001;
 
 /// Lazily opens the Recording Playback & Non-Destructive Export Window (`录屏回放与导出`, `P1-07`)
-/// with interactive Win32 Trackbar Timeline Scrubber, `[PRO]` Start/End Trim sliders,
+/// with interactive Win32 Trackbar Timeline Scrubber, Start/End Trim sliders,
 /// O(1) live composited frame rendering (`read_frame_composited`), and real Webcam overlay toggle.
 pub fn open_recording_playback_window(
     clip: &RecordedClip,
     config: &AppConfig,
 ) -> Result<Option<PlaybackExportOutcome>, FeatureWindowError> {
+    open_recording_playback_with_format(clip, config, None)
+}
+
+pub fn open_recording_playback_with_format(
+    clip: &RecordedClip,
+    config: &AppConfig,
+    preferred_format: Option<RecordingFormat>,
+) -> Result<Option<PlaybackExportOutcome>, FeatureWindowError> {
     let mut state = PlaybackWindowState::from_clip(clip);
+    state.apply_preferences(config, preferred_format);
     let dark = dialog_style::is_dark(config.appearance.theme_mode);
     let mut outcome: Option<PlaybackExportOutcome> = None;
 
@@ -4782,7 +4803,13 @@ pub fn open_recording_playback_window(
 
             h.spd_cb = ui.combo(hwnd, 904, &["0.2x", "0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x"], 3);
 
-            h.fmt_cb = ui.combo(hwnd, 907, &["MP4", "GIF", "WebP", "APNG"], 0);
+            let format_index = match h.state.format {
+                RecordingFormat::Mp4 => 0,
+                RecordingFormat::Gif => 1,
+                RecordingFormat::Webp => 2,
+                RecordingFormat::Apng => 3,
+            };
+            h.fmt_cb = ui.combo(hwnd, 907, &["MP4", "GIF", "WebP", "APNG"], format_index);
 
             h.prog_cb = ui.combo(hwnd, 915, &["隐藏", "文字倒计时", "底部进度条"], 0);
 
@@ -5014,6 +5041,7 @@ pub fn open_recording_playback_window(
                         h.state.mouse_overlay.show_left_click = v;
                         h.state.mouse_overlay.show_right_click = v;
                         h.state.mouse_overlay.show_middle_click = v;
+                        h.state.mouse_overlay.show_wheel = v;
                         refresh_pb_frame(hwnd, dpi, h);
                     }
                     (913, BN_CLICKED) => {
@@ -16760,10 +16788,16 @@ mod tests {
     #[test]
     fn live_compression_size_preview_and_modern_save_presets() {
         let frame = gradient_test_frame(240, 160);
-        let cfg = AppConfig::default();
+        let mut cfg = AppConfig::default();
         let tpl = TemplateContext::default();
 
+        cfg.save.manual_save.last_format = Some(ExportFormat::Pdf);
+        let remembered = ModernSaveState::new(&frame, &cfg, &tpl);
+        assert_eq!(remembered.options.format, ExportFormat::Pdf);
+        assert!(remembered.filename.ends_with(".pdf"));
+        cfg.save.manual_save.remember_last_extension = false;
         let mut save_state = ModernSaveState::new(&frame, &cfg, &tpl);
+        assert_eq!(save_state.options.format, ExportFormat::Png);
         let png_size = save_state.refresh_size_preview(&frame, None).unwrap();
         assert!(png_size > 100);
         let label = format_modern_save_size_label(Some(png_size), 240 * 160 * 4, 100, ExportFormat::Png);
@@ -17004,6 +17038,20 @@ mod tests {
         let clip = session.stop_to_playback().unwrap();
 
         let mut pb = PlaybackWindowState::from_clip(&clip);
+        let mut config = AppConfig::default();
+        let recorder = &mut config.screenshot.recorder;
+        recorder.smooth_mouse_trajectory = false;
+        recorder.simplify_mouse_animation = false;
+        recorder.key_history_count = 8;
+        recorder.key_display_secs = 4;
+        recorder.key_merge_max_chars = 12;
+        pb.apply_preferences(&config, Some(RecordingFormat::Gif));
+        assert_eq!(pb.format, RecordingFormat::Gif);
+        assert!(!pb.mouse_overlay.smooth_trajectory);
+        assert!(!pb.mouse_overlay.simplify_rapid_clicks);
+        assert_eq!(pb.key_overlay.max_history_items, 8);
+        assert_eq!(pb.key_overlay.display_duration_secs, 4);
+        assert_eq!(pb.key_overlay.max_merged_chars, 12);
         pb.step_frame(1);
         assert_eq!(pb.current_frame, 1);
         pb.speed = PlaybackSpeed::new(1.5);

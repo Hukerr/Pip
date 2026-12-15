@@ -1102,10 +1102,10 @@ fn draw_endpoint_marker(
             draw_filled_polygon(buf, w, h, &poly, color, opacity);
         }
         EndpointMarker::Slash => {
-            let r = size * 0.55;
             // 45° diagonal slash relative to line tangent
-            let sx = (ux + nx) * 0.7071 * r;
-            let sy = (uy + ny) * 0.7071 * r;
+            let diagonal = size * 0.55 * std::f32::consts::FRAC_1_SQRT_2;
+            let sx = (ux + nx) * diagonal;
+            let sy = (uy + ny) * diagonal;
             let pts = [
                 PointF::new(tip.x - sx, tip.y - sy),
                 PointF::new(tip.x + sx, tip.y + sy),
@@ -1124,14 +1124,14 @@ fn draw_endpoint_marker(
             );
         }
         EndpointMarker::Cross => {
-            let r = size * 0.48;
+            let diagonal = size * 0.48 * std::f32::consts::FRAC_1_SQRT_2;
             let p1 = [
-                PointF::new(tip.x + (ux + nx) * 0.7071 * r, tip.y + (uy + ny) * 0.7071 * r),
-                PointF::new(tip.x - (ux + nx) * 0.7071 * r, tip.y - (uy + ny) * 0.7071 * r),
+                PointF::new(tip.x + (ux + nx) * diagonal, tip.y + (uy + ny) * diagonal),
+                PointF::new(tip.x - (ux + nx) * diagonal, tip.y - (uy + ny) * diagonal),
             ];
             let p2 = [
-                PointF::new(tip.x + (ux - nx) * 0.7071 * r, tip.y + (uy - ny) * 0.7071 * r),
-                PointF::new(tip.x - (ux - nx) * 0.7071 * r, tip.y - (uy - ny) * 0.7071 * r),
+                PointF::new(tip.x + (ux - nx) * diagonal, tip.y + (uy - ny) * diagonal),
+                PointF::new(tip.x - (ux - nx) * diagonal, tip.y - (uy - ny) * diagonal),
             ];
             for seg in [p1, p2] {
                 draw_polyline_stroke(

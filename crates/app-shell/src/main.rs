@@ -6,7 +6,7 @@
 //! - Delay-loaded heavy DLLs (`d3d11`, `dxgi`, `d2d1`, `dwrite`, `dcomp`, `mfplat`, `UIAutomationCore`, `winhttp`)
 //! - Zero-timer State-0 Dormant Tray loop (`< 5 MB` Working Set, `< 20 ms` cold start)
 //! - Strictly non-reentrant `ShellWindowBridge` queue: `shell_wnd_proc` NEVER holds `&mut AppController`
-//!   across modal loops (`CaptureOverlay`, `Settings`, `TrackPopupMenuEx`, `FeatureWindows`, `LongShot`, `RecordingHUD`)
+//!   across modal loops (`CaptureOverlay`, `TrackPopupMenuEx`, `FeatureWindows`, `LongShot`, `RecordingHUD`)
 //! - Full live integration of `OverlayHost`, `LongShot` HUD, `Recording` HUD, `PinManager`, `GlobalMouse`,
 //!   `FloatingBall`, `PrtSc` + `WH_KEYBOARD_LL` fallback, `Explorer` file pinning, and `auto_sync`.
 
@@ -23,14 +23,16 @@ use app_shell::clipboard::{
 use app_shell::floating_ball::{
     should_auto_hide_floating_bar, FloatingBallEvent, FloatingBallWindow, WM_FLOATING_BALL_ACTION,
 };
-use app_shell::global_mouse::{GlobalMouseHook, WM_GLOBAL_MOUSE_GESTURE};
+use app_shell::global_mouse::{
+    GlobalMouseHook, GlobalMouseStatus, WM_GLOBAL_MOUSE_GESTURE, has_any_enabled_gesture,
+};
 use app_shell::history::{
     apply_auto_start, apply_explorer_context_menu, format_from_path,
     maybe_auto_save_with_png_bytes, register_url_scheme, resolve_save_path, AppPaths,
     RegionHistory, ScreenshotHistory,
 };
 use app_shell::hotkeys::{
-    describe_prtsc_status, format_hotkey_conflicts, is_fullscreen_game_active,
+    format_hotkey_conflicts, is_fullscreen_game_active,
     query_window_process, set_win11_prtsc_snipping_enabled, toggle_window_topmost_under_mouse,
     CopyMacroGuard, HotkeyManager, WM_APP_LL_HOTKEY,
 };
@@ -43,17 +45,18 @@ use app_shell::recording_ui::{
     is_recording_hud_active, request_stop_active_recording, request_toggle_pause_active_recording,
     run_interactive_recording_hud, RecordingHudOutcome,
 };
+use app_shell::settings_ui::SettingsWindow;
 use app_shell::tray::{
     enable_win11_dark_menus, tray_click_to_command, TrayIcon, TrayMenuAction, TrayMenuState,
     DEFAULT_TRAY_TOOLTIP, NIN_BALLOONUSERCLICK, TOAST_TITLE_DEFAULT, WM_TRAY_CALLBACK,
 };
 use app_shell::ui_contract::{
-    OcrAsyncSource, PortableExportReport, PortableImportReport, ReleaseInfo, ScriptHost,
+    FeatureWindowError, OcrAsyncSource, PortableExportReport, PortableImportReport, ReleaseInfo, ScriptHost,
     SettingsHost, SettingsTabId, SyncError, SyncReport, TranslateAsyncSource, UpdateCheckOutcome,
     UpdateDialogLaunch, UpdateDialogOutcome,
 };
 use capture_engine::{enumerate_virtual_desktop, CaptureSession, UiElementDetector};
-use core_types::annotation::PrivacyDetection;
+use core_types::annotation::{AnnotationToolKind, PrivacyDetection};
 use core_types::command::CaptureFrameEffect;
 use core_types::config::{
     DialogStyle, FloatingBarMode, SaveNotifyClickAction, ThemeMode, TranslationSystemSettings,
@@ -76,7 +79,7 @@ use pin_manager::{PinContextAction, PinEvent, PinManager, PinRuntimeMode};
 use render_canvas::{
     composite_annotations, export_image_to_file, render_mosaic_preview_png,
     render_toolbar_preview_png, CaptureOverlay,
-    GpuContext, OverlayHost, WM_APP_AUTOMOSAIC_READY, WM_APP_QR_READY, WM_APP_UIA_READY,
+    GpuContext, OverlayHost, OverlayOutcome, WM_APP_AUTOMOSAIC_READY, WM_APP_QR_READY, WM_APP_UIA_READY,
 };
 use screen_recorder::{probe_hardware_h264_encoders, RecordedClip, RecordingSession};
 use std::collections::{HashMap, VecDeque};
@@ -99,6 +102,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
@@ -154,6 +158,7 @@ const PERIODIC_UPDATE_INTERVAL_MS: u32 = 6 * 3600 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellEvent {
+    OpenSettings(Option<SettingsTabId>),
     Tray(u32),
     Hotkey(i32),
     IpcReady,
@@ -170,7 +175,8 @@ enum ShellEvent {
 
 struct ShellWindowBridge {
     queue: Mutex<VecDeque<ShellEvent>>,
-    in_modal: AtomicBool,
+    translated_pins: Mutex<VecDeque<(PhysicalPoint, RgbaFrame)>>,
+    in_modal: Arc<AtomicBool>,
     stop_record_hotkey_id: AtomicI32,
     pause_record_hotkey_id: AtomicI32,
 }
@@ -179,7 +185,8 @@ impl ShellWindowBridge {
     fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::with_capacity(32)),
-            in_modal: AtomicBool::new(false),
+            translated_pins: Mutex::new(VecDeque::new()),
+            in_modal: Arc::new(AtomicBool::new(false)),
             stop_record_hotkey_id: AtomicI32::new(-1),
             pause_record_hotkey_id: AtomicI32::new(-1),
         }
@@ -236,6 +243,44 @@ impl Drop for ModalGuard {
         if !self.was_modal {
             self.flag.in_modal.store(false, Ordering::Release);
         }
+    }
+}
+
+// Result windows own their UI threads. Only the main thread may create pins or
+// mutate application state, so callbacks publish owned images to the shell.
+struct RecognitionWindow {
+    config: AppConfig,
+    bridge: Arc<ShellWindowBridge>,
+    toasts: Arc<Mutex<VecDeque<(String, String)>>>,
+    shell: isize,
+    pin_pos: PhysicalPoint,
+}
+
+impl RecognitionWindow {
+    fn report_error(&self, title: &str, err: FeatureWindowError) {
+        self.toasts.lock().push_back((title.into(), err.to_string()));
+        self.bridge.push(HWND(self.shell as *mut _), ShellEvent::ToastReady);
+    }
+
+    fn translate(
+        &self,
+        frame: RgbaFrame,
+        ocr: Option<core_types::OcrResult>,
+        text: Option<String>,
+        mode: Option<core_types::TranslationMode>,
+    ) -> Result<(), FeatureWindowError> {
+        let source = TranslateAsyncSource::new(frame, self.config.system.proxy.clone())
+            .with_cached_ocr(ocr)
+            .with_initial_source_text(text)
+            .with_initial_mode(mode)
+            .with_pin_callback(|image| {
+                self.bridge.translated_pins.lock().push_back((self.pin_pos, image));
+                self.bridge.push(HWND(self.shell as *mut _), ShellEvent::PinEventReady);
+            });
+        // Copy buttons write immediately. Closing a result window must not
+        // overwrite a newer screenshot or text copied in another application.
+        app_shell::feature_windows::open_translation_window_async(source, &self.config)?;
+        Ok(())
     }
 }
 
@@ -967,6 +1012,7 @@ fn create_shell_window() -> Result<HWND, String> {
 // ============================================================================
 
 struct ShellOverlayHost<'a> {
+    confirmation_action: Option<ShotAction>,
     capture_session: &'a mut CaptureSession,
     ui_detector: &'a mut Option<UiElementDetector>,
     shot_history: &'a ScreenshotHistory,
@@ -989,6 +1035,7 @@ impl<'a> ShellOverlayHost<'a> {
         element_padding: i16,
     ) -> Self {
         Self {
+            confirmation_action: None,
             capture_session,
             ui_detector,
             shot_history,
@@ -1005,6 +1052,10 @@ impl<'a> ShellOverlayHost<'a> {
 }
 
 impl<'a> OverlayHost for ShellOverlayHost<'a> {
+    fn confirmation_action(&self) -> Option<ShotAction> {
+        self.confirmation_action
+    }
+
     fn on_overlay_windows_created(&mut self, overlay_hwnds: &[isize], notify_hwnd: isize) {
         self.excluded_hwnds = overlay_hwnds.to_vec();
         self.uia_notify_hwnd = notify_hwnd;
@@ -1275,9 +1326,11 @@ struct AppController {
     bridge: Arc<ShellWindowBridge>,
     paths: AppPaths,
     config: AppConfig,
+    settings: Option<SettingsWindow>,
     tray: Option<TrayIcon>,
     hotkeys: HotkeyManager,
     global_mouse: Option<GlobalMouseHook>,
+    global_mouse_error: Option<String>,
     floating_ball: Option<FloatingBallWindow>,
     ipc: Option<IpcPipeServer>,
     reaper: MemoryReaper,
@@ -1297,7 +1350,10 @@ struct AppController {
 
     // Script & session state
     pending_script_capture: PendingScriptCaptureState,
+    previous_tool: Option<AnnotationToolKind>,
+    next_serial: Option<u32>,
     last_quick_saved_path: Option<PathBuf>,
+    last_clipboard_pin: Option<(u32, core_types::PinId)>,
     last_auto_sync_at: Instant,
     config_revision: u64,
     auto_sync_in_flight: Arc<AtomicBool>,
@@ -1312,7 +1368,6 @@ struct AppController {
     startup_update_timer_armed: bool,
     startup_update_check_done: bool,
     periodic_update_timer_armed: bool,
-    pending_update_restart: bool,
 
     reaper_deadline: Option<Instant>,
     pin_timer_armed: bool,
@@ -1342,10 +1397,6 @@ impl AppController {
         let mut hotkeys = HotkeyManager::new(hwnd);
         let hk_report = hotkeys.reload(&config.shortcuts);
         sync_bridge_record_hotkey_ids(&bridge, &hotkeys);
-
-        let global_mouse = GlobalMouseHook::start_if_needed(config.global_mouse.clone(), hwnd)
-            .ok()
-            .flatten();
 
         let ball_pos = config
             .system
@@ -1403,9 +1454,11 @@ impl AppController {
             bridge,
             paths,
             config,
+            settings: None,
             tray,
             hotkeys,
-            global_mouse,
+            global_mouse: None,
+            global_mouse_error: None,
             floating_ball,
             ipc,
             reaper,
@@ -1421,7 +1474,10 @@ impl AppController {
             pending_toasts: Arc::new(Mutex::new(VecDeque::new())),
             pin_ocr_cache: HashMap::new(),
             pending_script_capture: PendingScriptCaptureState::default(),
+            previous_tool: None,
+            next_serial: None,
             last_quick_saved_path: None,
+            last_clipboard_pin: None,
             last_auto_sync_at: Instant::now(),
             config_revision: 0,
             auto_sync_in_flight: Arc::new(AtomicBool::new(false)),
@@ -1434,7 +1490,6 @@ impl AppController {
             startup_update_timer_armed: false,
             startup_update_check_done: false,
             periodic_update_timer_armed: false,
-            pending_update_restart: false,
             reaper_deadline: None,
             pin_timer_armed: false,
             housekeeping_timer_armed: false,
@@ -1443,6 +1498,8 @@ impl AppController {
             all_pins_hidden_cache: false,
             script_engine: None,
         };
+
+        ctrl.refresh_global_mouse();
 
         // Surface any genuine startup hotkey conflict immediately (`P0-2`)!
         if !hk_report.conflicts.is_empty() {
@@ -1514,8 +1571,11 @@ impl AppController {
     }
 
     fn drain_shell_events(&mut self) {
+        self.process_settings_actions();
         while let Some(ev) = self.bridge.pop_next() {
             self.handle_shell_event(ev);
+            // Nested dialogs can deliver activation changes and close requests.
+            self.process_settings_actions();
         }
         if self.pin_manager.missed_input_wakeup() {
             self.handle_shell_event(ShellEvent::PinEventReady);
@@ -1524,11 +1584,28 @@ impl AppController {
 
     fn handle_shell_event(&mut self, ev: ShellEvent) {
         match ev {
+            ShellEvent::OpenSettings(tab) => {
+                if let Some(settings) = &self.settings {
+                    settings.activate(tab);
+                } else {
+                    let config = self.config.clone();
+                    match SettingsWindow::create(&config, self.config_revision, tab, self) {
+                        Ok(window) => {
+                            window.activate(None);
+                            self.settings = Some(window);
+                        }
+                        Err(err) => self.notify_toast("打开设置失败", &err.to_string()),
+                    }
+                }
+            }
             ShellEvent::Tray(mouse_ev) => self.on_tray_message(mouse_ev),
             ShellEvent::Hotkey(id) => {
                 if let Some(script) = self
                     .hotkeys
                     .resolve_triggered(id, &self.config.shortcuts)
+                    .filter(|a| !self.copy_macro_guard.should_ignore_hotkey(
+                        a.hotkey.as_deref(), self.config.system.ignore_copy_macro, Instant::now(),
+                    ))
                     .map(|a| a.script_code.clone())
                 {
                     if let Err(err) = self.eval_script_code(&script) {
@@ -1625,6 +1702,18 @@ impl AppController {
                 }
             }
             ShellEvent::PinEventReady => {
+                let images = std::mem::take(&mut *self.bridge.translated_pins.lock());
+                for (pos, image) in images {
+                    let rect = PhysicalRect::new(pos.x, pos.y, image.width, image.height);
+                    let bgra = image.to_bgra();
+                    match self.pin_manager.create_image_pin(bgra.clone(), AnnotationScene::default(), rect) {
+                        Ok(id) => {
+                            self.attach_local_ocr_to_pin(id, bgra);
+                            self.sync_pin_residency();
+                        }
+                        Err(err) => self.notify_toast("译图贴图失败", &err.to_string()),
+                    }
+                }
                 self.pin_manager.pump_native_messages();
                 self.process_pin_events();
                 if self.pin_manager.active_count() == 0 {
@@ -1665,14 +1754,18 @@ impl AppController {
                 if let Some((base_rev, synced_cfg, report)) = sync_res {
                     if self.config_revision == base_rev {
                         if report.pulled_keys > 0 {
-                            self.apply_updated_config(synced_cfg);
+                            if let Err(err) = self.apply_updated_config(synced_cfg) {
+                                self.notify_toast("保存同步配置失败", &err);
+                            }
                         } else {
                             self.config = synced_cfg;
+                            self.config_revision = self.config_revision.wrapping_add(1);
                             let _ = self.paths.save_config(&self.config);
                         }
                     } else {
                         // Preserve newer local edits made while background sync was in flight.
                         self.config.sync.last_sync_ms = synced_cfg.sync.last_sync_ms;
+                        self.config_revision = self.config_revision.wrapping_add(1);
                         for (k, ts) in synced_cfg.sync.key_updated_at_ms {
                             self.config
                                 .sync
@@ -2110,19 +2203,12 @@ impl AppController {
             AppCommand::ToggleDisableHotkeys(explicit) => {
                 let next = explicit.unwrap_or(!self.hotkeys.disabled);
                 self.hotkeys.set_disabled(next);
+                self.reload_hotkeys();
+                self.refresh_global_mouse();
                 if next {
-                    self.global_mouse = None;
-                    self.notify_toast(TOAST_TITLE_DEFAULT, "已禁用全局快捷键");
-                } else {
-                    if self.global_mouse.is_none() {
-                        self.global_mouse = GlobalMouseHook::start_if_needed(
-                            self.config.global_mouse.clone(),
-                            self.hwnd,
-                        )
-                        .ok()
-                        .flatten();
-                    }
-                    self.notify_toast(TOAST_TITLE_DEFAULT, "已恢复全局快捷键");
+                    self.notify_toast(TOAST_TITLE_DEFAULT, "已暂停全局快捷键和鼠标手势");
+                } else if self.global_mouse_error.is_none() {
+                    self.notify_toast(TOAST_TITLE_DEFAULT, "已恢复全局快捷键和鼠标手势");
                 }
             }
             AppCommand::ToggleWindowTopmostUnderMouse => {
@@ -2163,67 +2249,91 @@ impl AppController {
     // Live Interactive Screenshot (`OverlayHost` + No Double-Compositing!)
     // ------------------------------------------------------------------------
 
-    fn capture_single_interactive_rgba(&mut self) -> Option<RgbaFrame> {
-        let _modal = ModalGuard::enter(&self.bridge);
+    // Return only the selected pixels. All monitor frames and overlay windows must
+    // be released before the caller opens an editor, a recorder or another dialog.
+    fn select_desktop_region(
+        &mut self,
+        default_action: ShotAction,
+        initial_region: Option<CaptureRegion>,
+    ) -> Result<Option<(OverlayOutcome, Option<BgraFrame>)>, String> {
+        self.prime_ui_detector();
+        let desktop = self.ensure_desktop_cached().map_err(|err| err.to_string())?;
+        let show_cursor = self.config.screenshot.show_cursor_by_default;
+        let captured = self.ensure_capture_session()
+            .capture_all_monitors_with_desktop(&desktop, show_cursor)
+            .map_err(|err| err.to_string())?;
+        let frames: Vec<_> = captured.into_iter().map(|cm| (cm.monitor, cm.frame)).collect();
+        let mut overlay = CaptureOverlay::new(&self.config);
+        overlay.previous_tool = self.previous_tool;
+        overlay.next_serial = self.next_serial;
+        let session = self.capture_session.as_mut().ok_or("截图会话已结束")?;
+        let mut host = ShellOverlayHost::new(
+            session,
+            &mut self.ui_detector,
+            &self.shot_history,
+            &self.region_history,
+            self.config.screenshot.element_margin,
+        );
+        host.confirmation_action = (default_action != ShotAction::Edit).then_some(default_action);
+        let outcome = overlay.run_modal_with_host(
+            &mut self.gpu_ctx,
+            &desktop,
+            &frames,
+            initial_region,
+            None,
+            &mut host,
+        ).map_err(|err| err.to_string())?;
+        let Some(outcome) = outcome else {
+            return Ok(None);
+        };
+        if !matches!(outcome.action, ShotAction::OpenToolbarSettings | ShotAction::Close) {
+            if self.config.annotation.remember_last_tool {
+                self.previous_tool = overlay.previous_tool;
+            }
+            if self.config.annotation.serial_global_counter {
+                self.next_serial = overlay.next_serial;
+            }
+        }
+        let bbox = outcome.region.bounding_box();
+        let cropped = if outcome.picked_color.is_some()
+            || outcome.qr_text.is_some()
+            || matches!(outcome.action, ShotAction::OpenToolbarSettings | ShotAction::Close)
+            || outcome.base_override.is_some()
+        {
+            None
+        } else {
+            Some(crop_from_monitor_frames(&frames, bbox).ok_or("无法读取所选区域的图像")?)
+        };
+        Ok(Some((outcome, cropped)))
+    }
+
+    fn capture_overlay(
+        &mut self,
+        default_action: ShotAction,
+        initial_region: Option<CaptureRegion>,
+    ) -> Option<(OverlayOutcome, Option<BgraFrame>)> {
         self.reaper.on_session_start();
         self.update_floating_ball_visibility(true);
-
-        let show_cursor = self.config.screenshot.show_cursor_by_default;
-        let cropped_outcome = {
-            let desktop = self.ensure_desktop_cached().ok();
-            let captured = desktop.as_ref().and_then(|d| {
-                self.ensure_capture_session()
-                    .capture_all_monitors_with_desktop(d, show_cursor)
-                    .ok()
-            });
-            if let (Some(desktop), Some(captured)) = (desktop, captured) {
-                let monitor_frames: Vec<_> = captured
-                    .into_iter()
-                    .map(|cm| (cm.monitor, cm.frame))
-                    .collect();
-                self.prime_ui_detector();
-
-                let mut overlay = CaptureOverlay::new(&self.config);
-                let element_padding = self.config.screenshot.element_margin;
-                let cap_mode = self.config.screenshot.capture_engine;
-                let hdr = self.config.screenshot.hdr_filter;
-                let cap_session = self
-                    .capture_session
-                    .get_or_insert_with(|| CaptureSession::new(cap_mode, hdr));
-                let mut host = ShellOverlayHost::new(
-                    cap_session,
-                    &mut self.ui_detector,
-                    &self.shot_history,
-                    &self.region_history,
-                    element_padding,
-                );
-                overlay
-                    .run_modal_with_host(
-                        &mut self.gpu_ctx,
-                        &desktop,
-                        &monitor_frames,
-                        None,
-                        None,
-                        &mut host,
-                    )
-                    .ok()
-                    .flatten()
-                    .map(|outcome| {
-                        let base = if outcome.action == ShotAction::OpenToolbarSettings {
-                            None
-                        } else {
-                            let bbox = outcome.region.bounding_box();
-                            outcome.base_override.clone().or_else(|| {
-                                crop_from_monitor_frames(&monitor_frames, bbox).map(|b| b.to_rgba())
-                            })
-                        };
-                        (outcome, base)
-                    })
-            } else {
+        let result = self.select_desktop_region(default_action, initial_region);
+        if let Some(cap) = &mut self.capture_session {
+            cap.park_warm();
+        }
+        if let Some(det) = &mut self.ui_detector {
+            det.clear_notify_hwnd();
+            det.set_excluded_hwnds(Vec::new());
+        }
+        match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.notify_toast("截图失败", &err);
                 None
             }
-        }; // <-- drop ALL monitor_frames & overlay swapchains BEFORE compositing!
+        }
+    }
 
+    fn capture_single_interactive_rgba(&mut self) -> Option<RgbaFrame> {
+        let _modal = ModalGuard::enter(&self.bridge);
+        let cropped_outcome = self.capture_overlay(ShotAction::Edit, None);
         let mut open_toolbar_settings = false;
         let out_rgba = cropped_outcome.and_then(|(outcome, base_opt)| {
             self.persist_toolbar_icon_size_if_changed(outcome.updated_toolbar_icon_size);
@@ -2231,7 +2341,7 @@ impl AppController {
                 open_toolbar_settings = true;
                 return None;
             }
-            let base = base_opt?;
+            let base = outcome.base_override.or_else(|| base_opt.map(|frame| frame.to_rgba()))?;
             let eff_radius = outcome.corner_radius.max(outcome.region.corner_radius);
             let is_plain = matches!(outcome.region.mode, CaptureShapeMode::Rectangle)
                 && outcome.region.ops.len() <= 1
@@ -2283,89 +2393,7 @@ impl AppController {
         initial_region: Option<CaptureRegion>,
     ) {
         let _modal = ModalGuard::enter(&self.bridge);
-        self.reaper.on_session_start();
-        self.update_floating_ball_visibility(true);
-
-        // Snapshot window Z-order BEFORE CaptureOverlay creates its fullscreen windows (`P0-01`)!
-        self.prime_ui_detector();
-
-        let show_cursor = self.config.screenshot.show_cursor_by_default;
-        // Strict inner scope: drop ALL 5 monitor_frames (100+ MiB) & overlay swapchains
-        // STRICTLY BEFORE launching OCR / Translation / Save / Pin / LongShot / Recording!
-        let commit_payload = {
-            let desktop_res = self.ensure_desktop_cached();
-            let monitors_res = match desktop_res {
-                Ok(ref d) => self
-                    .ensure_capture_session()
-                    .capture_all_monitors_with_desktop(d, show_cursor),
-                Err(_) => self
-                    .ensure_capture_session()
-                    .capture_all_monitors(show_cursor),
-            };
-
-            if let (Ok(desktop), Ok(captured)) = (desktop_res, monitors_res) {
-                let monitor_frames: Vec<_> = captured
-                    .into_iter()
-                    .map(|cm| (cm.monitor, cm.frame))
-                    .collect();
-
-                let mut overlay = CaptureOverlay::new(&self.config);
-                let element_padding = self.config.screenshot.element_margin;
-                let cap_mode = self.config.screenshot.capture_engine;
-                let hdr = self.config.screenshot.hdr_filter;
-                let cap_session = self
-                    .capture_session
-                    .get_or_insert_with(|| CaptureSession::new(cap_mode, hdr));
-                let mut host = ShellOverlayHost::new(
-                    cap_session,
-                    &mut self.ui_detector,
-                    &self.shot_history,
-                    &self.region_history,
-                    element_padding,
-                );
-
-                overlay
-                    .run_modal_with_host(
-                        &mut self.gpu_ctx,
-                        &desktop,
-                        &monitor_frames,
-                        initial_region,
-                        None,
-                        &mut host,
-                    )
-                    .ok()
-                    .flatten()
-                    .map(|outcome| {
-                        let bbox = outcome.region.bounding_box();
-                        let cropped = if outcome.picked_color.is_some()
-                            || outcome.qr_text.is_some()
-                            || outcome.action == ShotAction::OpenToolbarSettings
-                            || bbox.is_empty()
-                        {
-                            None
-                        } else {
-                            outcome
-                                .base_override
-                                .clone()
-                                .map(|r| r.to_bgra())
-                                .or_else(|| crop_from_monitor_frames(&monitor_frames, bbox))
-                        };
-                        (outcome, cropped)
-                    })
-            } else {
-                None
-            }
-        }; // <-- ALL 5 monitor_frames + overlay swapchains + GPU frozen bitmaps DROPPED HERE!
-
-        // Park DXGI duplications warm & clear overlay UIA exclusions BEFORE opening OCR/Translate/Save!
-        if let Some(ref mut cap) = self.capture_session {
-            cap.park_warm();
-        }
-        if let Some(ref mut det) = self.ui_detector {
-            det.clear_notify_hwnd();
-            det.set_excluded_hwnds(Vec::new());
-        }
-
+        let commit_payload = self.capture_overlay(default_action, initial_region);
         let mut open_toolbar_settings = false;
         if let Some((outcome, cropped_opt)) = commit_payload {
             self.persist_toolbar_icon_size_if_changed(outcome.updated_toolbar_icon_size);
@@ -2381,21 +2409,14 @@ impl AppController {
             } else if outcome.action == ShotAction::Close {
                 // Explicit pure red `×` close/cancel: zero toast, zero copy, zero history side effects.
             } else if !bbox.is_empty() {
-                if let Some(cropped) = cropped_opt {
-                    let effective_action = if outcome.action == ShotAction::Edit
-                        && default_action != ShotAction::Edit
-                    {
-                        default_action
-                    } else {
-                        outcome.action
-                    };
+                if let Some(cropped) = outcome.base_override.map(|img| img.to_bgra()).or(cropped_opt) {
                     self.handle_captured_result(
                         cropped,
                         outcome.region,
                         outcome.scene,
                         outcome.corner_radius,
                         outcome.frame_effect,
-                        effective_action,
+                        outcome.action,
                         None,
                     );
                 }
@@ -2421,17 +2442,35 @@ impl AppController {
     ) {
         self.reaper.on_session_start();
         let show_cursor = self.config.screenshot.show_cursor_by_default;
-        if let Ok(frame) = self.ensure_capture_session().capture_region(rect, show_cursor) {
-            let region = CaptureRegion::from_rect(rect);
-            self.handle_captured_result(
-                frame,
-                region,
-                AnnotationScene::default(),
-                0,
-                None,
-                action,
-                save_path,
-            );
+        match self.ensure_capture_session().capture_region(rect, show_cursor) {
+            Ok(frame) if action == ShotAction::CopyOcrText && save_path.is_none() => {
+                // Direct text-copy commands (including Win + right drag) have no review step.
+                self.region_history.push(rect);
+                self.copy_ocr_text_async(frame.clone());
+                self.bg_io.submit(BgPersistJob {
+                    pixels: BgShotPixels::PlainBgra(frame),
+                    region: CaptureRegion::from_rect(rect),
+                    scene: AnnotationScene::default(),
+                    action,
+                    save_history: self.config.performance.disk_backed_history,
+                    shot_history: self.shot_history.clone(),
+                    save_settings: self.config.save.clone(),
+                    template_ctx: self.current_template_context(rect.width, rect.height),
+                    clipboard_enrich: None,
+                });
+            }
+            Ok(frame) => {
+                self.handle_captured_result(
+                    frame,
+                    CaptureRegion::from_rect(rect),
+                    AnnotationScene::default(),
+                    0,
+                    None,
+                    action,
+                    save_path,
+                );
+            }
+            Err(err) => self.notify_toast("截图失败", &err.to_string()),
         }
         let act = self
             .reaper
@@ -2477,36 +2516,32 @@ impl AppController {
             && !needs_hdpi_downscale
             && matches!(action, ShotAction::Copy | ShotAction::Edit)
         {
-            if action == ShotAction::Copy
-                && self
-                    .copy_macro_guard
-                    .should_ignore_synthetic_copy(self.config.system.ignore_copy_macro, Instant::now())
-            {
-                return;
-            }
-            if let Ok(seq) = write_bgra_dibv5_to_clipboard_fast(&bgra, Some(self.hwnd)) {
-                if self.config.screenshot.auto_paste_after_copy {
-                    send_ctrl_v_paste();
-                } else {
-                    self.notify_toast(TOAST_TITLE_DEFAULT, "已复制到剪贴板");
+            match write_bgra_dibv5_to_clipboard_fast(&bgra, Some(self.hwnd)) {
+                Err(err) => self.notify_toast("复制截图失败", &err),
+                Ok(seq) => {
+                    if self.config.screenshot.auto_paste_after_copy {
+                        send_ctrl_v_paste();
+                    } else {
+                        self.notify_toast(TOAST_TITLE_DEFAULT, "已复制到剪贴板");
+                    }
+                    self.bg_io.submit(BgPersistJob {
+                        pixels: BgShotPixels::PlainBgra(bgra),
+                        region,
+                        scene,
+                        action,
+                        save_history,
+                        shot_history: self.shot_history.clone(),
+                        save_settings: self.config.save.clone(),
+                        template_ctx: ctx,
+                        clipboard_enrich: Some(ClipboardEnrichSpec {
+                            expected_seq: seq,
+                            owner_hwnd_raw: self.hwnd.0 as isize,
+                            file_mode: self.config.system.clipboard_copy_file_mode,
+                            hdpi_downscale_percent: hdpi_pct,
+                            temp_dir: self.paths.temp_dir.clone(),
+                        }),
+                    });
                 }
-                self.bg_io.submit(BgPersistJob {
-                    pixels: BgShotPixels::PlainBgra(bgra),
-                    region,
-                    scene,
-                    action,
-                    save_history,
-                    shot_history: self.shot_history.clone(),
-                    save_settings: self.config.save.clone(),
-                    template_ctx: ctx,
-                    clipboard_enrich: Some(ClipboardEnrichSpec {
-                        expected_seq: seq,
-                        owner_hwnd_raw: self.hwnd.0 as isize,
-                        file_mode: self.config.system.clipboard_copy_file_mode,
-                        hdpi_downscale_percent: hdpi_pct,
-                        temp_dir: self.paths.temp_dir.clone(),
-                    }),
-                });
             }
             return;
         }
@@ -2514,12 +2549,12 @@ impl AppController {
         // FAST PATH 2 (Killer #3 + Killer #4): Plain unannotated rect `Pin`!
         // Zero RGBA swap on UI thread, `< 5 ms` Pin creation + async background WinRT OCR + async history!
         if explicit_save_path.is_none() && is_zero_edit_plain_rect && action == ShotAction::Pin {
-            if let Ok(pin_id) =
-                self.pin_manager
-                    .create_image_pin(bgra.clone(), scene.clone(), bbox)
-            {
-                self.attach_local_ocr_to_pin(pin_id, bgra.clone());
-                self.sync_pin_residency();
+            match self.pin_manager.create_image_pin(bgra.clone(), scene.clone(), bbox) {
+                Ok(pin_id) => {
+                    self.attach_local_ocr_to_pin(pin_id, bgra.clone());
+                    self.sync_pin_residency();
+                }
+                Err(err) => self.notify_toast("贴图失败", &err.to_string()),
             }
             let clipboard_enrich = if self.config.screenshot.pin_and_copy_to_clipboard {
                 if !needs_hdpi_downscale {
@@ -2608,7 +2643,9 @@ impl AppController {
                 },
                 ..ExportOptions::default()
             };
-            let _ = export_clean_no_double_composite(&path, &base_rgba, &composited, &scene, &opts);
+            if let Err(err) = export_clean_no_double_composite(&path, &base_rgba, &composited, &scene, &opts) {
+                self.notify_toast("保存截图失败", &err.to_string());
+            }
             return;
         }
 
@@ -2645,38 +2682,32 @@ impl AppController {
 
         match action {
             ShotAction::Copy | ShotAction::Edit => {
-                if action == ShotAction::Copy
-                    && self
-                        .copy_macro_guard
-                        .should_ignore_synthetic_copy(self.config.system.ignore_copy_macro, Instant::now())
-                {
-                    return;
-                }
-                if let Ok((_, seq)) =
-                    write_dibv5_to_clipboard_fast(&composited, hdpi_pct, Some(self.hwnd))
-                {
-                    if self.config.screenshot.auto_paste_after_copy {
-                        send_ctrl_v_paste();
-                    } else {
-                        self.notify_toast(TOAST_TITLE_DEFAULT, "已复制到剪贴板");
+                match write_dibv5_to_clipboard_fast(&composited, hdpi_pct, Some(self.hwnd)) {
+                    Err(err) => self.notify_toast("复制截图失败", &err),
+                    Ok((_, seq)) => {
+                        if self.config.screenshot.auto_paste_after_copy {
+                            send_ctrl_v_paste();
+                        } else {
+                            self.notify_toast(TOAST_TITLE_DEFAULT, "已复制到剪贴板");
+                        }
+                        queue_bg_persist(
+                            &mut self.bg_io,
+                            &self.shot_history,
+                            &self.config.save,
+                            &base_rgba,
+                            &composited,
+                            &region,
+                            &scene,
+                            &ctx,
+                            Some(ClipboardEnrichSpec {
+                                expected_seq: seq,
+                                owner_hwnd_raw: self.hwnd.0 as isize,
+                                file_mode: self.config.system.clipboard_copy_file_mode,
+                                hdpi_downscale_percent: hdpi_pct,
+                                temp_dir: self.paths.temp_dir.clone(),
+                            }),
+                        );
                     }
-                    queue_bg_persist(
-                        &mut self.bg_io,
-                        &self.shot_history,
-                        &self.config.save,
-                        &base_rgba,
-                        &composited,
-                        &region,
-                        &scene,
-                        &ctx,
-                        Some(ClipboardEnrichSpec {
-                            expected_seq: seq,
-                            owner_hwnd_raw: self.hwnd.0 as isize,
-                            file_mode: self.config.system.clipboard_copy_file_mode,
-                            hdpi_downscale_percent: hdpi_pct,
-                            temp_dir: self.paths.temp_dir.clone(),
-                        }),
-                    );
                 }
             }
             ShotAction::ImageEdit => {
@@ -2729,9 +2760,12 @@ impl AppController {
                     bgra
                 };
                 let ocr_bgra = composited.to_bgra();
-                if let Ok(pin_id) = self.pin_manager.create_image_pin(pin_base_bgra, scene.clone(), bbox) {
-                    self.attach_local_ocr_to_pin(pin_id, ocr_bgra);
-                    self.sync_pin_residency();
+                match self.pin_manager.create_image_pin(pin_base_bgra, scene.clone(), bbox) {
+                    Ok(pin_id) => {
+                        self.attach_local_ocr_to_pin(pin_id, ocr_bgra);
+                        self.sync_pin_residency();
+                    }
+                    Err(err) => self.notify_toast("贴图失败", &err.to_string()),
                 }
                 let clipboard_enrich = if self.config.screenshot.pin_and_copy_to_clipboard {
                     write_dibv5_to_clipboard_fast(&composited, hdpi_pct, Some(self.hwnd))
@@ -2820,9 +2854,9 @@ impl AppController {
                     },
                     ..ExportOptions::default()
                 };
-                if export_clean_no_double_composite(&path, &base_rgba, &composited, &scene, &opts)
-                    .is_ok()
-                {
+                if let Err(err) = export_clean_no_double_composite(&path, &base_rgba, &composited, &scene, &opts) {
+                    self.notify_toast("快速保存失败", &err.to_string());
+                } else {
                     self.last_quick_saved_path = Some(path.clone());
                     self.post_save_actions(&path);
                     if self.config.save.quick_save.show_notification {
@@ -3117,6 +3151,17 @@ impl AppController {
         }
     }
 
+    fn remember_manual_format(&mut self, format: ExportFormat) {
+        let manual = &mut self.config.save.manual_save;
+        if manual.remember_last_extension && manual.last_format != Some(format) {
+            manual.last_format = Some(format);
+            self.config_revision = self.config_revision.wrapping_add(1);
+            if let Err(err) = self.paths.save_config(&self.config) {
+                self.notify_toast("保存格式偏好失败", &err);
+            }
+        }
+    }
+
     fn run_save_flow(
         &mut self,
         raw_base: &RgbaFrame,
@@ -3128,12 +3173,9 @@ impl AppController {
     ) {
         let _modal = ModalGuard::enter(&self.bridge);
         if self.config.appearance.save_dialog_style == DialogStyle::Classic {
-            let default_name = format!(
-                "SwiftPin_{}.png",
-                chrono::Local::now().format("%Y%m%d_%H%M%S")
-            );
-            if let Some(path) = browse_classic_save_dialog(self.hwnd, &default_name) {
-                let fmt = format_from_path(&path).unwrap_or(ExportFormat::Png);
+            let initial = app_shell::feature_windows::ModernSaveState::new(composited, &self.config, ctx);
+            if let Some(path) = browse_classic_save_dialog(self.hwnd, &initial.filename, initial.options.format) {
+                let fmt = format_from_path(&path).unwrap_or(initial.options.format);
                 let opts = ExportOptions {
                     format: fmt,
                     quality: self.config.save.image_quality,
@@ -3158,7 +3200,10 @@ impl AppController {
                     scene.unwrap_or(&empty_scene),
                     &opts,
                 );
-                if res.is_ok() {
+                if let Err(err) = res {
+                    self.notify_toast("保存图片失败", &err.to_string());
+                } else {
+                    self.remember_manual_format(fmt);
                     self.post_save_actions(&path);
                     self.notify_toast("已保存图片", &path.to_string_lossy());
                 }
@@ -3167,12 +3212,13 @@ impl AppController {
         }
 
         // Modern Save Dialog: pass `(&composited, None)` so preview & size estimate never double-composite!
-        if let Ok(Some(mut choice)) = app_shell::feature_windows::open_modern_save_dialog(
+        let dialog = app_shell::feature_windows::open_modern_save_dialog(
             composited,
             None,
             &self.config,
             ctx,
-        ) {
+        );
+        if let Ok(Some(mut choice)) = dialog {
             if let Some(parent) = choice.path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -3188,7 +3234,10 @@ impl AppController {
                 scene.unwrap_or(&empty_scene),
                 &choice.options,
             );
-            if write_res.is_ok() {
+            if let Err(err) = write_res {
+                self.notify_toast("保存图片失败", &err.to_string());
+            } else {
+                self.remember_manual_format(choice.options.format);
                 if choice.copy_file {
                     let _ = write_files_to_clipboard(&[choice.path.clone()]);
                 } else if choice.copy_path {
@@ -3196,11 +3245,40 @@ impl AppController {
                 }
                 self.notify_toast("已保存图片", &choice.path.to_string_lossy());
             }
+        } else if let Err(err) = dialog {
+            self.notify_toast("打开保存窗口失败", &err.to_string());
         }
     }
 
     fn run_ocr_flow(&mut self, frame: &RgbaFrame) {
         self.run_ocr_flow_with_cache(frame, None);
+    }
+
+    fn copy_ocr_text_async(&self, bgra: BgraFrame) {
+        let lang = self.ocr_default_lang().map(str::to_string);
+        let settings = self.config.system.ocr.clone();
+        let toasts = Arc::clone(&self.pending_toasts);
+        let hwnd_raw = self.hwnd.0 as isize;
+        let worker = thread::Builder::new()
+            .name("swiftpin-silent-ocr".into())
+            .spawn(move || {
+                let toast = match WinRtOcrEngine::new().recognize_bgra(&bgra, lang.as_deref()) {
+                    Ok(result) => copy_recognized_text(&result, &settings),
+                    Err(err) => ("文字识别失败".to_string(), err.to_string()),
+                };
+                toasts.lock().push_back(toast);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_BG_TOAST,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        if let Err(err) = worker {
+            self.notify_toast("无法启动文字识别", &err.to_string());
+        }
     }
 
     fn run_ocr_flow_with_cache(
@@ -3211,210 +3289,103 @@ impl AppController {
         let lang = self.ocr_default_lang().map(str::to_string);
         if !self.config.system.ocr.show_dialog_on_capture {
             // TextSniper silent mode: reuse cached OCR immediately or run off the UI thread!
-            let layout = self.config.system.ocr.default_layout;
-            let remove_spaces = self.config.system.ocr.remove_spaces;
-            let punctuation = self.config.system.ocr.punctuation;
             if let Some(res) = cached_ocr {
-                let (text, _) = ocr_barcode::format_ocr_with_spans(
-                    &res,
-                    layout,
-                    remove_spaces,
-                    punctuation,
-                    core_types::VerticalOrder::RightToLeft,
-                );
-                let _ = write_text_to_clipboard(&text, None);
-                self.notify_toast(
-                    "文字识别已复制",
-                    &text.chars().take(80).collect::<String>(),
-                );
-                return;
+                let (title, body) = copy_recognized_text(&res, &self.config.system.ocr);
+                self.notify_toast(&title, &body);
+            } else {
+                self.copy_ocr_text_async(frame.to_bgra());
             }
-            let bgra = frame.to_bgra();
-            let toasts = Arc::clone(&self.pending_toasts);
-            let hwnd_raw = self.hwnd.0 as isize;
-            let _ = thread::Builder::new()
-                .name("swiftpin-silent-ocr".into())
-                .spawn(move || {
-                    let toast = match WinRtOcrEngine::new().recognize_bgra(&bgra, lang.as_deref()) {
-                        Ok(res) => {
-                            let (text, _) = ocr_barcode::format_ocr_with_spans(
-                                &res,
-                                layout,
-                                remove_spaces,
-                                punctuation,
-                                core_types::VerticalOrder::RightToLeft,
-                            );
-                            let _ = write_text_to_clipboard(&text, None);
-                            (
-                                "文字识别已复制".to_string(),
-                                text.chars().take(80).collect::<String>(),
-                            )
-                        }
-                        Err(e) => ("文字识别失败".to_string(), e.to_string()),
-                    };
-                    toasts.lock().push_back(toast);
-                    if hwnd_raw != 0 {
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_raw as *mut _)),
-                                WM_APP_BG_TOAST,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    }
-                });
             return;
         }
 
-        // `< 12 ms` Liquid Glass Async OCR Window — ZERO blocking OCR before window opens!
-        let bridge = Arc::clone(&self.bridge);
-        let _modal = ModalGuard::enter(&bridge);
-        let cfg_clone = self.config.clone();
-        let proxy_clone = self.config.system.proxy.clone();
-        let frame_for_tr = frame.clone();
-        let pin_pos = self.cursor_pos();
-        let pending_pin_ocr = Arc::clone(&self.pending_pin_ocr);
-        let shell_hwnd_raw = self.hwnd.0 as isize;
-        let default_text_sel = self.config.pin.default_text_selectable;
-        let lang_for_pin = lang.clone();
-        let mut pin_created = false;
-        let pin_mgr = &mut self.pin_manager;
-
-        let source = OcrAsyncSource::new(frame.clone())
-            .with_cached_ocr(cached_ocr)
-            .with_initial_lang(lang)
-            .with_translate_callback(|selected_text, ocr_opt| {
-                let trimmed = selected_text.trim();
-                let tr_source =
-                    TranslateAsyncSource::new(frame_for_tr.clone(), proxy_clone.clone())
-                        .with_cached_ocr(ocr_opt)
-                        .with_initial_source_text((!trimmed.is_empty()).then_some(selected_text))
-                        .with_pin_callback(|img| {
-                            if pin_translated_rgba_live(
-                                pin_mgr,
-                                img,
-                                pin_pos,
-                                default_text_sel,
-                                lang_for_pin.clone(),
-                                &pending_pin_ocr,
-                                shell_hwnd_raw,
-                            ) {
-                                pin_created = true;
-                            }
-                        });
-                if let Ok(tr_out) =
-                    app_shell::feature_windows::open_translation_window_async(tr_source, &cfg_clone)
-                {
-                    if let Some(t) = tr_out.translated_text {
-                        let _ = write_text_to_clipboard(&t, None);
+        let frame = frame.clone();
+        self.spawn_recognition_window("文字识别失败", move |window| {
+            let source = OcrAsyncSource::new(frame.clone())
+                .with_cached_ocr(cached_ocr)
+                .with_initial_lang(lang)
+                .with_translate_callback(|selected, ocr| {
+                    let text = (!selected.trim().is_empty()).then_some(selected);
+                    if let Err(err) = window.translate(frame.clone(), ocr, text, None) {
+                        window.report_error("翻译失败", err);
                     }
+                });
+            app_shell::feature_windows::open_ocr_window_async(source, &window.config)?;
+            Ok(())
+        });
+    }
+
+    fn spawn_recognition_window(
+        &self,
+        error_title: &'static str,
+        show: impl FnOnce(&RecognitionWindow) -> Result<(), FeatureWindowError> + Send + 'static,
+    ) {
+        let window = RecognitionWindow {
+            config: self.config.clone(),
+            bridge: Arc::clone(&self.bridge),
+            toasts: Arc::clone(&self.pending_toasts),
+            shell: self.hwnd.0 as isize,
+            pin_pos: self.cursor_pos(),
+        };
+        let result = thread::Builder::new()
+            .name("swiftpin-recognition".into())
+            .spawn(move || {
+                if let Err(err) = show(&window) {
+                    window.report_error(error_title, err);
                 }
             });
-
-        if let Ok(out) = app_shell::feature_windows::open_ocr_window_async(source, &cfg_clone) {
-            if let Some(txt) = out.copied_text {
-                let _ = write_text_to_clipboard(&txt, None);
-            }
-        }
-        drop(_modal);
-        if pin_created {
-            self.sync_pin_residency();
+        if let Err(err) = result {
+            self.notify_toast(error_title, &err.to_string());
         }
     }
 
-    fn run_translate_flow(&mut self, frame: &RgbaFrame) {
+    fn run_translate_flow(&self, frame: &RgbaFrame) {
         self.run_translate_flow_with_options(frame, None, None, None);
     }
 
     fn run_translate_flow_with_options(
-        &mut self,
+        &self,
         frame: &RgbaFrame,
         cached_ocr: Option<core_types::OcrResult>,
         initial_source_text: Option<String>,
         initial_mode: Option<core_types::TranslationMode>,
     ) {
-        // `< 12 ms` Liquid Glass Async AI Translation Window — ZERO blocking OCR/HTTP before open!
-        let bridge = Arc::clone(&self.bridge);
-        let _modal = ModalGuard::enter(&bridge);
-        let cfg_clone = self.config.clone();
-        let proxy_clone = self.config.system.proxy.clone();
-        let pin_pos = self.cursor_pos();
-        let pending_pin_ocr = Arc::clone(&self.pending_pin_ocr);
-        let shell_hwnd_raw = self.hwnd.0 as isize;
-        let default_text_sel = self.config.pin.default_text_selectable;
-        let lang_for_pin = self.ocr_default_lang().map(str::to_string);
-        let mut pin_created = false;
-        let pin_mgr = &mut self.pin_manager;
-
-        let source = TranslateAsyncSource::new(frame.clone(), proxy_clone)
-            .with_cached_ocr(cached_ocr)
-            .with_initial_source_text(initial_source_text)
-            .with_initial_mode(initial_mode)
-            .with_pin_callback(|img| {
-                if pin_translated_rgba_live(
-                    pin_mgr,
-                    img,
-                    pin_pos,
-                    default_text_sel,
-                    lang_for_pin.clone(),
-                    &pending_pin_ocr,
-                    shell_hwnd_raw,
-                ) {
-                    pin_created = true;
-                }
-            });
-
-        if let Ok(out) =
-            app_shell::feature_windows::open_translation_window_async(source, &cfg_clone)
-        {
-            if let Some(t) = out.translated_text {
-                let _ = write_text_to_clipboard(&t, None);
-            }
-        }
-        drop(_modal);
-        if pin_created {
-            self.sync_pin_residency();
-        }
+        let frame = frame.clone();
+        self.spawn_recognition_window("翻译失败", move |window| {
+            window.translate(frame, cached_ocr, initial_source_text, initial_mode)
+        });
     }
 
-    fn run_table_ocr_flow(&mut self, frame: &RgbaFrame) {
-        let _modal = ModalGuard::enter(&self.bridge);
-        let engine = WinRtOcrEngine::new();
+    fn run_table_ocr_flow(&self, frame: &RgbaFrame) {
+        let frame = frame.clone();
         let lang = self.ocr_default_lang().map(str::to_string);
-        match engine.recognize(frame, lang.as_deref()) {
-            Ok(ocr) => {
-                let table = extract_table_from_ocr(&ocr);
-                let _ = app_shell::feature_windows::open_table_window_with_config(frame, table, &self.config);
-            }
-            Err(e) => self.notify_toast("表格识别失败", &e.to_string()),
-        }
+        self.spawn_recognition_window("表格识别失败", move |window| {
+            let ocr = WinRtOcrEngine::new().recognize(&frame, lang.as_deref())?;
+            let table = extract_table_from_ocr(&ocr);
+            app_shell::feature_windows::open_table_window_with_config(&frame, table, &window.config)?;
+            Ok(())
+        });
     }
 
-    fn run_formula_ocr_flow(&mut self, frame: &RgbaFrame) {
-        let _modal = ModalGuard::enter(&self.bridge);
-        let engine = WinRtOcrEngine::new();
+    fn run_formula_ocr_flow(&self, frame: &RgbaFrame) {
+        let frame = frame.clone();
         let lang = self.ocr_default_lang().map(str::to_string);
-        match engine.recognize(frame, lang.as_deref()) {
-            Ok(ocr) => {
-                let formulas = detect_formulas_from_ocr(&ocr);
-                let _ = app_shell::feature_windows::open_formula_window_with_config(frame, formulas, &self.config);
-            }
-            Err(e) => self.notify_toast("公式识别失败", &e.to_string()),
-        }
+        self.spawn_recognition_window("公式识别失败", move |window| {
+            let ocr = WinRtOcrEngine::new().recognize(&frame, lang.as_deref())?;
+            let formulas = detect_formulas_from_ocr(&ocr);
+            app_shell::feature_windows::open_formula_window_with_config(&frame, formulas, &window.config)?;
+            Ok(())
+        });
     }
 
-    fn run_document_ocr_flow(&mut self, frame: &RgbaFrame) {
-        let _modal = ModalGuard::enter(&self.bridge);
-        let engine = WinRtOcrEngine::new();
+    fn run_document_ocr_flow(&self, frame: &RgbaFrame) {
+        let frame = frame.clone();
         let lang = self.ocr_default_lang().map(str::to_string);
-        match engine.recognize(frame, lang.as_deref()) {
-            Ok(ocr) => {
-                let doc = extract_document_from_ocr(&ocr);
-                let _ = app_shell::feature_windows::open_document_window_with_config(frame, doc, &self.config);
-            }
-            Err(e) => self.notify_toast("文档识别失败", &e.to_string()),
-        }
+        self.spawn_recognition_window("文档识别失败", move |window| {
+            let ocr = WinRtOcrEngine::new().recognize(&frame, lang.as_deref())?;
+            let doc = extract_document_from_ocr(&ocr);
+            app_shell::feature_windows::open_document_window_with_config(&frame, doc, &window.config)?;
+            Ok(())
+        });
     }
 
     fn run_custom_capture_dialog(&mut self) {
@@ -3427,6 +3398,7 @@ impl AppController {
             // `P0-22`: Persist updated presets back to config.toml even if user only edited presets!
             if self.config.screenshot.custom_presets != result.updated_presets {
                 self.config.screenshot.custom_presets = result.updated_presets;
+                self.config_revision = self.config_revision.wrapping_add(1);
                 let _ = self.paths.save_config(&self.config);
             }
             if let Some(spec) = result.spec {
@@ -3533,7 +3505,7 @@ impl AppController {
         &mut self,
         rect_opt: Option<PhysicalRect>,
         mode: RecordingMode,
-        _preferred_format: Option<RecordingFormat>,
+        preferred_format: Option<RecordingFormat>,
     ) {
         if is_recording_hud_active() {
             let _ = request_stop_active_recording();
@@ -3587,7 +3559,7 @@ impl AppController {
                     self.post_save_actions(&mp4_path);
                     self.notify_toast("录屏已保存", &mp4_path.to_string_lossy());
                 } else if let Ok(Some(out)) =
-                    app_shell::feature_windows::open_recording_playback_window(&clip, &self.config)
+                    app_shell::feature_windows::open_recording_playback_with_format(&clip, &self.config, preferred_format)
                 {
                     if let Some(p) = out.exported_path {
                         self.notify_toast("录屏已保存", &p.to_string_lossy());
@@ -3610,42 +3582,34 @@ impl AppController {
     // Clipboard, Explorer Selection -> Pin & Settings Window
     // ------------------------------------------------------------------------
 
-    fn handle_pin_from_clipboard(&mut self) {
+    fn handle_pin_from_clipboard(&mut self) -> Option<core_types::PinId> {
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        if let Some((previous, id)) = self.last_clipboard_pin
+            && sequence != 0 && sequence == previous
+            && self.pin_manager.reuse_clipboard_pin(id)
+        {
+            self.sync_pin_residency();
+            return Some(id);
+        }
         let pos = self.cursor_pos();
         let Some(payload) = read_clipboard_pin_payload(&self.config.pin) else {
             self.notify_toast(TOAST_TITLE_DEFAULT, "未检测到可贴图内容");
-            return;
+            return None;
         };
         let created = match payload {
             ClipboardPinPayload::Image(frame) => {
                 let rect = PhysicalRect::new(pos.x, pos.y, frame.width, frame.height);
                 let ocr_bgra = frame.clone();
-                match self
-                    .pin_manager
-                    .create_image_pin(frame, AnnotationScene::default(), rect)
-                {
-                    Ok(pin_id) => {
-                        // Async non-blocking BGRA OCR (`< 5 ms` pin creation, zero UI freeze!)
-                        self.attach_local_ocr_to_pin(pin_id, ocr_bgra);
-                        true
-                    }
-                    Err(_) => false,
+                let result = self.pin_manager.create_image_pin(frame, AnnotationScene::default(), rect);
+                if let Ok(pin_id) = result {
+                    self.attach_local_ocr_to_pin(pin_id, ocr_bgra);
                 }
+                result
             }
-            ClipboardPinPayload::Dynamic { path, format } => self
-                .pin_manager
-                .create_dynamic_pin(path, format, pos)
-                .is_ok(),
-            ClipboardPinPayload::Color { raw_text, color } => self
-                .pin_manager
-                .create_color_pin(raw_text, color, pos)
-                .is_ok(),
-            ClipboardPinPayload::Formula { latex } => {
-                self.pin_manager.create_formula_pin(latex, pos).is_ok()
-            }
-            ClipboardPinPayload::Files(paths) => {
-                self.pin_manager.create_file_pin(paths, pos).is_ok()
-            }
+            ClipboardPinPayload::Dynamic { path, format } => self.pin_manager.create_dynamic_pin(path, format, pos),
+            ClipboardPinPayload::Color { raw_text, color } => self.pin_manager.create_color_pin(raw_text, color, pos),
+            ClipboardPinPayload::Formula { latex } => self.pin_manager.create_formula_pin(latex, pos),
+            ClipboardPinPayload::Files(paths) => self.pin_manager.create_file_pin(paths, pos),
             ClipboardPinPayload::Text { plain, html } => {
                 if self.pin_manager.needs_long_text_confirmation(&plain) {
                     let _modal = ModalGuard::enter(&self.bridge);
@@ -3662,14 +3626,22 @@ impl AppController {
                         )
                     };
                     if ans != IDYES {
-                        return;
+                        return None;
                     }
                 }
-                self.pin_manager.create_text_pin(plain, html, pos).is_ok()
+                self.pin_manager.create_text_pin(plain, html, pos)
             }
         };
-        if created {
-            self.sync_pin_residency();
+        match created {
+            Ok(id) => {
+                self.last_clipboard_pin = Some((sequence, id));
+                self.sync_pin_residency();
+                Some(id)
+            }
+            Err(err) => {
+                self.notify_toast("贴图失败", &err.to_string());
+                None
+            }
         }
     }
 
@@ -3737,7 +3709,6 @@ impl AppController {
     }
 
     fn run_settings_window(&mut self, initial_tab_name: Option<&str>) {
-        let _modal = ModalGuard::enter(&self.bridge);
         let tab = initial_tab_name.and_then(|s| match s.to_ascii_lowercase().as_str() {
             "system" => Some(SettingsTabId::System),
             "appearance" => Some(SettingsTabId::Appearance),
@@ -3754,28 +3725,19 @@ impl AppController {
             "performance" => Some(SettingsTabId::Performance),
             _ => None,
         });
-        let cfg_clone = self.config.clone();
-        let res = app_shell::settings_ui::open_settings_window_modal(cfg_clone, tab, self);
-        let mut applied = false;
-        if let Ok(Some(updated)) = res {
-            // Avoid double-apply if `on_apply_config` already committed the exact same config!
-            if updated != self.config {
-                self.apply_updated_config(updated);
-                applied = true;
-            }
-        }
-        // Restore global hotkeys if the user closed Settings while Key Recorder had suspended them!
-        if self.hotkeys_suspended_for_recorder {
-            self.hotkeys_suspended_for_recorder = false;
-            if !applied {
-                let _ = self.hotkeys.reload(&self.config.shortcuts);
-                sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
-            }
-        }
-        if self.pending_update_restart {
-            unsafe {
-                PostQuitMessage(0);
-            }
+        // Toolbar and script requests may arrive inside a dialog or a Settings callback.
+        self.bridge.push(self.hwnd, ShellEvent::OpenSettings(tab));
+    }
+
+    fn process_settings_actions(&mut self) {
+        let Some(mut settings) = self.settings.take() else {
+            return;
+        };
+        settings.sync_config(&self.config, self.config_revision);
+        settings.process_actions(self);
+        settings.sync_config(&self.config, self.config_revision);
+        if !settings.is_closed() {
+            self.settings = Some(settings);
         }
     }
 
@@ -3808,7 +3770,6 @@ impl AppController {
                 }
                 match app_shell::updater::apply_staged_update_and_restart(&staged_path, &release) {
                     Ok(()) => {
-                        self.pending_update_restart = true;
                         unsafe {
                             PostQuitMessage(0);
                         }
@@ -3963,11 +3924,50 @@ impl AppController {
         let _ = self.open_update_dialog_flow(launch);
     }
 
-    fn apply_updated_config(&mut self, updated: AppConfig) {
-        let prev = self.config.clone();
-        self.config = updated;
+    fn reload_hotkeys(&mut self) {
+        if self.hotkeys_suspended_for_recorder {
+            return;
+        }
+        let report = self.hotkeys.reload(&self.config.shortcuts);
+        sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
+        if !report.conflicts.is_empty() {
+            let summary = format_hotkey_conflicts(&report, &self.config.shortcuts);
+            self.notify_toast("快捷键冲突提示", &format!("以下快捷键未能注册：{summary}"));
+        }
+    }
+
+    fn refresh_global_mouse(&mut self) {
+        self.global_mouse_error = None;
+        let settings = &self.config.global_mouse;
+        if self.hotkeys.disabled || !has_any_enabled_gesture(settings) {
+            self.global_mouse = None;
+            return;
+        }
+        let pause_in_games = self.config.shortcuts.disable_in_fullscreen_games;
+        if self.global_mouse.as_ref().is_some_and(|hook| {
+            hook.update_for_shell(settings.clone(), pause_in_games)
+        }) {
+            return;
+        }
+        self.global_mouse = None;
+        match GlobalMouseHook::start_for_shell(
+            settings.clone(),
+            self.hwnd,
+            pause_in_games,
+            Arc::clone(&self.bridge.in_modal),
+        ) {
+            Ok(hook) => self.global_mouse = hook,
+            Err(err) => {
+                self.notify_toast("全局鼠标监听失败", &err);
+                self.global_mouse_error = Some(err);
+            }
+        }
+    }
+
+    fn apply_updated_config(&mut self, updated: AppConfig) -> Result<(), String> {
+        self.paths.save_config(&updated)?;
+        let prev = std::mem::replace(&mut self.config, updated);
         self.config_revision = self.config_revision.wrapping_add(1);
-        let _ = self.paths.save_config(&self.config);
 
         enable_win11_dark_menus(!matches!(
             self.config.appearance.theme_mode,
@@ -3977,29 +3977,19 @@ impl AppController {
             tray.update_style(self.config.appearance.tray_icon_style, DEFAULT_TRAY_TOOLTIP);
         }
 
-        let hk_report = self.hotkeys.reload(&self.config.shortcuts);
-        sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
-        if !hk_report.conflicts.is_empty() {
-            let summary = format_hotkey_conflicts(&hk_report, &self.config.shortcuts);
-            self.notify_toast("快捷键冲突提示", &format!("以下快捷键未能注册：{summary}"));
+        self.reload_hotkeys();
+        self.refresh_global_mouse();
+        if !self.config.annotation.remember_last_tool {
+            self.previous_tool = None;
         }
-
-        // Update Global Mouse Hook cleanly (0 idle hooks if all disabled)
-        if !self.hotkeys.disabled {
-            if let Some(ref hook) = self.global_mouse {
-                if app_shell::global_mouse::has_any_enabled_gesture(&self.config.global_mouse) {
-                    hook.update_settings(self.config.global_mouse.clone());
-                } else {
-                    self.global_mouse = None;
-                }
-            } else {
-                self.global_mouse = GlobalMouseHook::start_if_needed(
-                    self.config.global_mouse.clone(),
-                    self.hwnd,
-                )
-                .ok()
-                .flatten();
-            }
+        if !self.config.annotation.serial_global_counter
+            || prev.annotation.serial_start_from_zero != self.config.annotation.serial_start_from_zero
+        {
+            self.next_serial = None;
+        }
+        if let Some(session) = &mut self.capture_session {
+            session.set_engine_mode(self.config.screenshot.capture_engine);
+            session.set_hdr_filter(self.config.screenshot.hdr_filter);
         }
 
         // Update Floating Ball mode & saved position
@@ -4044,6 +4034,8 @@ impl AppController {
         );
         self.shot_history
             .set_limit(self.config.screenshot.history_limit);
+        self.region_history
+            .set_limit(self.config.screenshot.region_history_limit);
         self.reaper.set_profile(
             self.config.performance.residency,
             self.config.performance.trim_working_set_on_idle,
@@ -4068,6 +4060,7 @@ impl AppController {
             let _ = register_url_scheme(&exe);
         }
         self.sync_timers();
+        Ok(())
     }
 
     fn update_floating_ball_visibility(&mut self, capture_active: bool) {
@@ -4255,6 +4248,7 @@ impl AppController {
                                     FloatingBarMode::Disabled
                                 };
                             self.config.system.floating_bar_mode = next;
+                            self.config_revision = self.config_revision.wrapping_add(1);
                             if next == FloatingBarMode::Disabled {
                                 self.floating_ball = None;
                             } else if let Some(ref mut fb) = self.floating_ball {
@@ -4473,6 +4467,11 @@ impl AppController {
                         }
                     }
                     PinEvent::RequestDragOut(id) => {
+                        if self.config.pin.lock_restrictions.disable_drag_drop
+                            && self.pin_manager.pin_state(id).is_some_and(|pin| pin.locked)
+                        {
+                            continue;
+                        }
                         if let Some(bgra) = self
                             .pin_manager
                             .export_image_frame(id)
@@ -4500,6 +4499,9 @@ impl AppController {
                         }
                     }
                     PinEvent::RequestPasteReplace(id) => {
+                        if self.handle_pin_from_clipboard().is_none_or(|new_id| new_id == id) {
+                            continue;
+                        }
                         match self.config.pin.replace_policy {
                             core_types::config::ReplacePinPolicy::CloseOriginal => {
                                 let _ = self.pin_manager.close_pin(id);
@@ -4509,7 +4511,7 @@ impl AppController {
                             }
                             core_types::config::ReplacePinPolicy::KeepOriginal => {}
                         }
-                        self.handle_pin_from_clipboard();
+                        self.sync_pin_residency();
                     }
                     PinEvent::RequestMoveToNewGroup(id) => {
                         let n = self.pin_manager.groups().len() + 1;
@@ -4988,8 +4990,25 @@ impl AppController {
 }
 
 impl SettingsHost for AppController {
-    fn on_apply_config(&mut self, config: AppConfig) {
-        self.apply_updated_config(config);
+    fn global_mouse_status(&self) -> GlobalMouseStatus {
+        if self.hotkeys.disabled {
+            GlobalMouseStatus::Paused
+        } else if !has_any_enabled_gesture(&self.config.global_mouse) {
+            GlobalMouseStatus::Unbound
+        } else if self.global_mouse.as_ref().is_some_and(GlobalMouseHook::is_running) {
+            GlobalMouseStatus::Listening
+        } else {
+            GlobalMouseStatus::Failed(self.global_mouse_error.clone().unwrap_or_else(|| "监听线程已停止".into()))
+        }
+    }
+
+    fn restart_global_mouse(&mut self) {
+        self.global_mouse = None;
+        self.refresh_global_mouse();
+    }
+
+    fn on_apply_config(&mut self, config: AppConfig) -> Result<(), String> {
+        self.apply_updated_config(config)
     }
 
     fn on_test_script(&mut self, code: &str) -> Result<String, String> {
@@ -5001,14 +5020,16 @@ impl SettingsHost for AppController {
     }
 
     fn on_import_conf(&mut self, path: &Path) -> Result<PortableImportReport, SyncError> {
-        let rep = app_shell::sync::import_portable_conf(&mut self.config, path)?;
-        let _ = self.paths.save_config(&self.config);
+        let mut next = self.config.clone();
+        let rep = app_shell::sync::import_portable_conf(&mut next, path)?;
+        self.apply_updated_config(next).map_err(SyncError::InvalidConfig)?;
         Ok(rep)
     }
 
     fn on_sync_now(&mut self) -> Result<SyncReport, SyncError> {
-        let rep = app_shell::sync::run_cloud_sync(&mut self.config, &self.paths.sync_state_file)?;
-        let _ = self.paths.save_config(&self.config);
+        let mut next = self.config.clone();
+        let rep = app_shell::sync::run_cloud_sync(&mut next, &self.paths.sync_state_file)?;
+        self.apply_updated_config(next).map_err(SyncError::InvalidConfig)?;
         self.last_auto_sync_at = Instant::now();
         Ok(rep)
     }
@@ -5026,10 +5047,7 @@ impl SettingsHost for AppController {
     }
 
     fn on_check_prtsc_status(&mut self) -> (bool, String) {
-        describe_prtsc_status(
-            self.config.shortcuts.intercept_print_screen,
-            self.hotkeys.is_ll_fallback_active(),
-        )
+        self.hotkeys.print_screen_status(&self.config.shortcuts)
     }
 
     fn on_toggle_prtsc_snipping(
@@ -5037,12 +5055,8 @@ impl SettingsHost for AppController {
         enable_windows_snipping: bool,
     ) -> Result<String, String> {
         set_win11_prtsc_snipping_enabled(enable_windows_snipping)?;
-        let _ = self.hotkeys.reload(&self.config.shortcuts);
-        sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
-        let (_, desc) = describe_prtsc_status(
-            self.config.shortcuts.intercept_print_screen,
-            self.hotkeys.is_ll_fallback_active(),
-        );
+        self.reload_hotkeys();
+        let (_, desc) = self.on_check_prtsc_status();
         Ok(desc)
     }
 
@@ -5112,8 +5126,7 @@ impl SettingsHost for AppController {
             sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
         } else if self.hotkeys_suspended_for_recorder {
             self.hotkeys_suspended_for_recorder = false;
-            let _ = self.hotkeys.reload(&self.config.shortcuts);
-            sync_bridge_record_hotkey_ids(&self.bridge, &self.hotkeys);
+            self.reload_hotkeys();
         }
     }
 
@@ -5271,14 +5284,7 @@ impl ScriptHost for AppController {
         self.dispatch(AppCommand::OpenSettingsWindow { initial_tab: None });
     }
     fn open_documentation(&mut self) {
-        let _ = Command::new("cmd")
-            .args([
-                "/C",
-                "start",
-                "",
-                "https://pixpin.cn/docs/getting-started/about-pixpin",
-            ])
-            .spawn();
+        self.run_settings_window(Some("script"));
     }
     fn run_system_async(&mut self, cmd: &str) -> Result<(), String> {
         Command::new("cmd")
@@ -5345,9 +5351,9 @@ unsafe extern "system" fn shell_wnd_proc(
             LRESULT(0)
         }
         WM_GLOBAL_MOUSE_GESTURE => {
-            if !bridge.in_modal.load(Ordering::Acquire) {
-                bridge.push(hwnd, ShellEvent::GlobalMouseReady);
-            }
+            // The hook checks modal state before swallowing a press. Always drain
+            // completed drags, even if a dialog opened while delivery was pending.
+            bridge.push(hwnd, ShellEvent::GlobalMouseReady);
             LRESULT(0)
         }
         WM_FLOATING_BALL_ACTION => {
@@ -5390,6 +5396,26 @@ unsafe extern "system" fn shell_wnd_proc(
     }
 }
 
+fn copy_recognized_text(
+    result: &core_types::OcrResult,
+    settings: &core_types::config::OcrSystemSettings,
+) -> (String, String) {
+    let (text, _) = ocr_barcode::format_ocr_with_spans(
+        result,
+        settings.default_layout,
+        settings.remove_spaces,
+        settings.punctuation,
+        core_types::VerticalOrder::RightToLeft,
+    );
+    if text.trim().is_empty() {
+        return ("未识别到文字".into(), "请框选有清晰文字的区域".into());
+    }
+    match write_text_to_clipboard(&text, None) {
+        Ok(()) => ("已复制识别文字".into(), text.chars().take(80).collect()),
+        Err(err) => ("复制识别文字失败".into(), err),
+    }
+}
+
 fn sync_bridge_record_hotkey_ids(bridge: &ShellWindowBridge, hotkeys: &HotkeyManager) {
     bridge.stop_record_hotkey_id.store(
         hotkeys.hotkey_id_for_action("toggle_record").unwrap_or(-1),
@@ -5399,45 +5425,6 @@ fn sync_bridge_record_hotkey_ids(bridge: &ShellWindowBridge, hotkeys: &HotkeyMan
         hotkeys.hotkey_id_for_action("pause_record").unwrap_or(-1),
         Ordering::Release,
     );
-}
-
-fn pin_translated_rgba_live(
-    pin_manager: &mut PinManager,
-    img: RgbaFrame,
-    pos: PhysicalPoint,
-    enable_async_ocr: bool,
-    ocr_lang: Option<String>,
-    pending_pin_ocr: &Arc<Mutex<VecDeque<(core_types::PinId, core_types::OcrResult)>>>,
-    shell_hwnd_raw: isize,
-) -> bool {
-    let rect = PhysicalRect::new(pos.x, pos.y, img.width, img.height);
-    let bgra = img.to_bgra();
-    let ocr_bgra = bgra.clone();
-    if let Ok(pin_id) = pin_manager.create_image_pin(bgra, AnnotationScene::default(), rect) {
-        if enable_async_ocr {
-            let queue = Arc::clone(pending_pin_ocr);
-            let _ = thread::Builder::new()
-                .name("swiftpin-pin-ocr".into())
-                .spawn(move || {
-                    if let Ok(ocr) = WinRtOcrEngine::new().recognize_bgra(&ocr_bgra, ocr_lang.as_deref()) {
-                        queue.lock().push_back((pin_id, ocr));
-                        if shell_hwnd_raw != 0 {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(shell_hwnd_raw as *mut _)),
-                                    WM_APP_PIN_OCR_READY,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        }
-                    }
-                });
-        }
-        true
-    } else {
-        false
-    }
 }
 
 /// Export helper enforcing `P0-06`: NEVER double-composites annotations!
@@ -5560,11 +5547,20 @@ fn run_system_sync_with_timeout(
     ))
 }
 
-fn browse_classic_save_dialog(owner: HWND, default_name: &str) -> Option<PathBuf> {
-    let filter = "PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0WebP 图像 (*.webp)\0*.webp\0BMP 图像 (*.bmp)\0*.bmp\0SVG 矢量图 (*.svg)\0*.svg\0PDF 文档 (*.pdf)\0*.pdf\0所有文件 (*.*)\0*.*\0\0";
+fn browse_classic_save_dialog(owner: HWND, default_name: &str, format: ExportFormat) -> Option<PathBuf> {
+    let formats = [
+        ExportFormat::Png, ExportFormat::Jpg, ExportFormat::Webp, ExportFormat::Bmp,
+        ExportFormat::Avif, ExportFormat::Tiff, ExportFormat::Svg, ExportFormat::Pdf,
+    ];
+    let mut filter = String::new();
+    for fmt in formats {
+        let ext = fmt.extension();
+        filter.push_str(&format!("{} (*.{ext})\0*.{ext}\0", ext.to_uppercase()));
+    }
+    filter.push_str("所有文件 (*.*)\0*.*\0\0");
     let filter_w: Vec<u16> = filter.encode_utf16().collect();
     let title_w: Vec<u16> = "另存为\0".encode_utf16().collect();
-    let ext_w: Vec<u16> = "png\0".encode_utf16().collect();
+    let ext_w = to_wide(format.extension());
     let mut buf = vec![0u16; 1024];
     for (slot, unit) in buf.iter_mut().take(1023).zip(default_name.encode_utf16()) {
         *slot = unit;
@@ -5573,6 +5569,7 @@ fn browse_classic_save_dialog(owner: HWND, default_name: &str) -> Option<PathBuf
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
         lpstrFilter: PCWSTR(filter_w.as_ptr()),
+        nFilterIndex: formats.iter().position(|fmt| *fmt == format).unwrap_or(0) as u32 + 1,
         lpstrTitle: PCWSTR(title_w.as_ptr()),
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
@@ -6284,8 +6281,10 @@ fn main() {
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !ctrl.settings.as_ref().is_some_and(|win| win.pre_translate(&mut msg)) {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
             ctrl.drain_shell_events();
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -6393,6 +6392,59 @@ mod tests {
         assert!(svg_text.contains("<svg") && svg_text.contains("<rect"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hidden_settings_allows_shell_input_and_capture_modals_still_suppress_reentry() {
+        use core_types::config::{MouseChord, TrayIconStyle};
+        let hwnd = create_shell_window().unwrap();
+        let bridge = Arc::new(ShellWindowBridge::new());
+        let mut config = AppConfig::default();
+        config.appearance.tray_icon_style = TrayIconStyle::Hidden;
+        config.system.floating_bar_mode = FloatingBarMode::Disabled;
+        config.system.update_policy = UpdatePolicy::Disabled;
+        config.global_mouse.capture_and_pin = MouseChord::NONE;
+        config.global_mouse.capture_and_copy = MouseChord::NONE;
+        config.global_mouse.capture_and_copy_text = MouseChord::NONE;
+        config.shortcuts.disable_in_fullscreen_games = false;
+        config.shortcuts.actions.truncate(1);
+        config.shortcuts.actions[0].hotkey = Some("Ctrl+Shift+Alt+F23".into());
+        config.shortcuts.actions[0].script_code = "swiftpin.setScreenShotRect(5,6,80,90)".into();
+        let paths = AppPaths::from_root(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let mut ctrl = AppController::boot(hwnd, bridge.clone(), paths, config.clone(), false).unwrap();
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&bridge) as isize) };
+        ctrl.run_settings_window(Some("global-mouse"));
+        assert_eq!(bridge.pop_next(), Some(ShellEvent::OpenSettings(Some(SettingsTabId::GlobalMouse))));
+        ctrl.settings = Some(SettingsWindow::create(&config, 0, Some(SettingsTabId::GlobalMouse), &mut ctrl).unwrap());
+        let id = ctrl.hotkeys.hotkey_id_for_action("screenshot").unwrap();
+        for message in [WM_HOTKEY, WM_APP_LL_HOTKEY] {
+            unsafe { shell_wnd_proc(hwnd, message, WPARAM(id as usize), LPARAM(0)) };
+            ctrl.drain_shell_events();
+            assert_eq!(ctrl.take_pending_script_region().unwrap().bounding_box(), PhysicalRect::new(5, 6, 80, 90));
+            assert!(ctrl.settings.is_some());
+        }
+        ctrl.dispatch(AppCommand::ToggleDisableHotkeys(Some(true)));
+        assert!(ctrl.hotkeys.hotkey_id_for_action("screenshot").is_none());
+        ctrl.dispatch(AppCommand::ToggleDisableHotkeys(Some(false)));
+        assert!(ctrl.hotkeys.hotkey_id_for_action("screenshot").is_some());
+        unsafe {
+            shell_wnd_proc(hwnd, WM_GLOBAL_MOUSE_GESTURE, WPARAM(0), LPARAM(0));
+            shell_wnd_proc(hwnd, WM_FLOATING_BALL_ACTION, WPARAM(0), LPARAM(0));
+            shell_wnd_proc(hwnd, WM_TRAY_CALLBACK, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+        }
+        assert_eq!(bridge.pop_next(), Some(ShellEvent::GlobalMouseReady));
+        assert_eq!(bridge.pop_next(), Some(ShellEvent::FloatingBallReady));
+        assert_eq!(bridge.pop_next(), Some(ShellEvent::Tray(WM_LBUTTONUP)));
+        {
+            let _capture = ModalGuard::enter(&bridge);
+            unsafe { shell_wnd_proc(hwnd, WM_HOTKEY, WPARAM(id as usize), LPARAM(0)) };
+            assert_eq!(bridge.pop_next(), None);
+        }
+        drop(ctrl);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd).unwrap();
+        }
     }
 
     #[test]

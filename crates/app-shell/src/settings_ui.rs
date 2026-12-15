@@ -10,11 +10,12 @@
 //!   色块取色器、`<kbd>` 键帽快捷键录制器、KPI 遥测卡片与原生 Toast 提示。
 //! - 完整覆盖全部 13 个 PixPin / SwiftPin 设置页，零传统 Win32 灰色经典控件。
 //! - 严格零空闲内存占用原则：所有 Direct3D11 / DXGI / Direct2D / DirectWrite / DComp / WIC COM 对象
-//!   仅在 `open_settings_window_modal` 或 `render_settings_preview_png` 期间按需创建，并在退出前彻底释放。
+//!   仅在 `SettingsWindow` 或 `render_settings_preview_png` 期间按需创建，并在退出前彻底释放。
 
 mod shortcut_editor;
 pub use shortcut_editor::{ShortcutChange, ShortcutSave};
 
+use crate::global_mouse::{GlobalMouseStatus, is_drag_trigger};
 use crate::ui_contract::{SettingsHost, SettingsTabId, SettingsTabInfo, SettingsUiError};
 use core_types::annotation::{LineCapStyle, LineJoinStyle, PencilSnapAngle, SizeTier, TextWrapMode};
 use core_types::command::{ExportFormat, ShotAction};
@@ -145,11 +146,11 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
     IsZoomed, KillTimer, LoadCursorW,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA,
+    PeekMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, CS_DBLCLKS, GWLP_USERDATA,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE,
     SPI_GETCLIENTAREAANIMATION, SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -554,6 +555,9 @@ pub fn parse_mouse_chord(text: &str) -> MouseChord {
         } else if part.eq_ignore_ascii_case("win") {
             mods.win = true;
         } else {
+            if trigger != MouseTrigger::None {
+                return MouseChord::NONE;
+            }
             trigger = match part.to_ascii_lowercase().as_str() {
                 "wheel" | "滚轮" => MouseTrigger::Wheel,
                 "leftclick" | "左键单击" => MouseTrigger::LeftClick,
@@ -571,7 +575,7 @@ pub fn parse_mouse_chord(text: &str) -> MouseChord {
                 "x1drag" | "侧键1拖动" => MouseTrigger::X1Drag,
                 "x2click" | "侧键2单击" => MouseTrigger::X2Click,
                 "x2drag" | "侧键2拖动" => MouseTrigger::X2Drag,
-                _ => MouseTrigger::None,
+                _ => return MouseChord::NONE,
             };
         }
     }
@@ -622,7 +626,7 @@ pub fn detect_pin_mouse_conflicts(b: &PinMouseBindings) -> Vec<(String, String)>
     conflicts
 }
 
-/// All 10 `[Pro 免费解锁]` Global Mouse Drag Gestures for Settings Tab 8 (`settings/global-mouse`).
+/// All 10 global mouse drag gestures for Settings Tab 8.
 pub fn global_mouse_gesture_rows(
     g: &GlobalMouseSettings,
 ) -> Vec<(&'static str, &'static str, MouseChord)> {
@@ -656,10 +660,30 @@ pub fn builtin_shortcut_pages(
     ]
 }
 
-/// Complete Script API Reference displayed in Tab 11 (`docs/PIXPIN_FEATURE_SPEC.md` §7.5).
+pub(crate) const SCRIPT_EXAMPLES: [(&str, &str, &str); 3] = [
+    (
+        "复制当前窗口",
+        "截取当前前台窗口的画面并复制，适合直接粘贴到聊天或文档。",
+        "swiftpin.directScreenShotSpRect(PixConst.SpRectActiveWindow, ShotAction.Copy);",
+    ),
+    (
+        "延时 3 秒截图",
+        "先打开菜单或移到想截的位置。倒计时结束后，拖动鼠标框选。",
+        "swiftpin.delayScreenShotWithTips(3);",
+    ),
+    (
+        "框选并贴图",
+        "框选后按 Enter 或双击选区，截图就会悬浮在桌面上。",
+        "swiftpin.screenShotAndPin();",
+    ),
+];
+
+const SCRIPT_HINT: &str = "「运行一次」会立即执行当前代码。点击「应用」保存更改。";
+
+/// Reference for the built-in scripting engine.
 pub fn script_api_reference_text() -> &'static str {
     concat!(
-        "Pip 点影 / PixPin 内置 JavaScript 自动化脚本 API 速查\n",
+        "Pip 点影 · JavaScript 脚本速查\n",
         "命令行入口：swiftpin.exe -r \"<JS 代码>\"  或  swiftpin.exe -f \"<脚本路径.js>\"\n",
         "========================================================================\n",
         "全局对象：`pixpin.*` 与 `swiftpin.*`（接口完全一致）、`PixConst.*`、`ShotAction.*`\n",
@@ -672,12 +696,12 @@ pub fn script_api_reference_text() -> &'static str {
         "  PixConst.SpRectWindowUnderMouse  鼠标指针下方窗口区域\n",
         "  PixConst.SpRectActiveWindow      当前前台活动窗口区域\n",
         "  PixConst.SpRectLastShotRect      上次截图选区\n\n",
-        "【截图后动作常量 ShotAction（共 18 项）】\n",
+        "【截图后动作常量 ShotAction】\n",
         "  Edit（编辑）, Copy（复制）, Pin（贴图）, Save（保存）, QuickSave（快速保存）,\n",
         "  CopyOcrText（复制识别文字）, Translate（翻译）, OcrTable（表格识别）,\n",
         "  OcrDocument（文档识别）, LatexRecognition（公式识别）, LongShot（长截图）,\n",
         "  GifShot（录屏）, WinRoi（窗口贴图）, Print（打印）, CopyQRCodeText（二维码）,\n",
-        "  AirDrop, ImageEdit（图像编辑）, Close（关闭）\n\n",
+        "  ImageEdit（图像编辑）, Close（关闭）\n\n",
         "【区域构造与截图接口】\n",
         "  pixpin.genRect(x, y, w, h)              构造物理像素矩形\n",
         "  pixpin.genRectUnderCursor(w, h)         以鼠标为中心构造矩形\n",
@@ -711,8 +735,8 @@ pub fn script_api_reference_text() -> &'static str {
         "【常用示例】\n",
         "  // 示例 1：一键截取当前活动窗口并自动快速保存\n",
         "  pixpin.directScreenShotSpRect(PixConst.SpRectActiveWindow, ShotAction.QuickSave);\n\n",
-        "  // 示例 2：延时 3 秒截取上次选区并贴图\n",
-        "  pixpin.delayScreenShotWithTips(3, pixpin.getSpRect(PixConst.SpRectLastShotRect));\n\n",
+        "  // 示例 2：倒计时 3 秒后框选截图\n",
+        "  swiftpin.delayScreenShotWithTips(3);\n\n",
         "  // 示例 3：将鼠标下方任意第三方窗口切换置顶\n",
         "  pixpin.toggleWindowTopmostUnderMouse();\n"
     )
@@ -917,39 +941,32 @@ pub fn validate_pin_mouse_status(b: &PinMouseBindings) -> String {
     }
 }
 
-/// Builds live status text for Tab 8 (10 Global Mouse drag gestures), validating modifier keys & conflicts.
-pub fn validate_global_mouse_status(g: &GlobalMouseSettings) -> String {
+fn validate_global_gestures(g: &GlobalMouseSettings) -> Result<usize, String> {
     let rows = global_mouse_gesture_rows(g);
-    let mut missing_mod = Vec::new();
-    let mut conflicts = Vec::new();
-    for i in 0..rows.len() {
-        let ch = rows[i].2;
+    let mut count = 0;
+    for (i, &(_, label, ch)) in rows.iter().enumerate() {
         if ch.trigger == MouseTrigger::None {
             continue;
         }
-        if !ch.modifiers.ctrl && !ch.modifiers.shift && !ch.modifiers.alt && !ch.modifiers.win {
-            missing_mod.push(rows[i].1);
+        if !is_drag_trigger(ch.trigger) {
+            return Err(format!("「{label}」请选择鼠标拖动，支持左键、中键、右键或侧键。"));
         }
-        for j in (i + 1)..rows.len() {
-            if rows[j].2 == ch {
-                conflicts.push(format!("{} 与 {}", rows[i].1, rows[j].1));
-            }
+        if ch.modifiers == ModifierKeys::default() {
+            return Err(format!("全局手势必须包含修饰键，请为「{label}」选择 Win、Ctrl、Alt 或 Shift。"));
         }
+        if let Some((_, other, _)) = rows[..i].iter().find(|row| row.2 == ch) {
+            return Err(format!("「{label}」与「{other}」的手势重复，请更换其中一个。"));
+        }
+        count += 1;
     }
-    let mut parts = Vec::new();
-    if !conflicts.is_empty() {
-        parts.push(format!("检测到重复手势：{}", conflicts.join("，")));
-    }
-    if !missing_mod.is_empty() {
-        parts.push(format!(
-            "全局手势必须包含修饰键 (Win/Ctrl/Alt/Shift)，否则不生效：{}",
-            missing_mod.join("、")
-        ));
-    }
-    if parts.is_empty() {
-        "全局鼠标手势配置正常 ✓（默认 Win+左/中/右键拖动：贴图 / 复制 / 识别文字）".into()
-    } else {
-        parts.join("  |  ")
+    Ok(count)
+}
+
+pub fn validate_global_mouse_status(g: &GlobalMouseSettings) -> String {
+    match validate_global_gestures(g) {
+        Err(problem) => problem,
+        Ok(0) => "尚未绑定手势。".into(),
+        Ok(count) => format!("已配置 {count} 项手势。"),
     }
 }
 
@@ -1762,7 +1779,7 @@ fn tab_visual_meta(id: SettingsTabId) -> TabVisualMeta {
             icon: TabIconKind::GlobalMouse,
             grad_top: GlassColor::rgb(0xFF, 0x6B, 0x8A),
             grad_bot: GlassColor::rgb(0xE1, 0x1D, 0x48),
-            subtitle: "[Pro 免费解锁] 任意桌面按住修饰键拖动鼠标，一键触发 10 项截图工作流",
+            subtitle: "先按住修饰键，再按住鼠标键拖出选区。松开鼠标执行动作，拖动时按 Esc 可取消。",
         },
         SettingsTabId::ShortcutsActions => TabVisualMeta {
             icon: TabIconKind::ShortcutsActions,
@@ -1780,7 +1797,7 @@ fn tab_visual_meta(id: SettingsTabId) -> TabVisualMeta {
             icon: TabIconKind::ScriptReference,
             grad_top: GlassColor::rgb(0xFB, 0x92, 0x3C),
             grad_bot: GlassColor::rgb(0xEA, 0x58, 0x0C),
-            subtitle: "内置 pixpin.* / swiftpin.* JavaScript 脚本接口速查表与命令行自动化示例",
+            subtitle: "脚本可以把常用操作做成快捷键或托盘菜单。日常截图、贴图和文字识别直接用内置功能即可。",
         },
         SettingsTabId::ExportImportSync => TabVisualMeta {
             icon: TabIconKind::ExportImportSync,
@@ -1938,8 +1955,11 @@ enum FolderTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpecialAction {
     ClearAllGlobalMouse,
+    RestartGlobalMouse,
+    SetGesture(usize, MouseChord),
     TestSelectedScript,
     AddCustomScript,
+    AddScriptExample(usize),
     DeleteCustomScript,
     ClearAllActionHotkeys,
     ToggleWinPrtScSnipping,
@@ -2310,6 +2330,9 @@ struct PageLayout {
 /// Complete UI interaction & session state (pure data, shared by live modal & offline PNG preview).
 struct SettingsUiState {
     config: AppConfig,
+    applied_config: AppConfig,
+    mouse_status: Option<GlobalMouseStatus>,
+    selected_gesture: Option<usize>,
     /// Cached JSON tree of `AppConfig::default()` computed ONCE on window open (dropped on close).
     default_config_json: Option<JsonValue>,
     /// Cached set of non-default config keys (recomputed ONLY when `mark_config_dirty()` is triggered!).
@@ -2385,6 +2408,9 @@ impl SettingsUiState {
             collect_dirty_paths_into("", &cur, def, &mut modified_keys);
         }
         Self {
+            applied_config: config.clone(),
+            mouse_status: None,
+            selected_gesture: None,
             config,
             default_config_json,
             modified_keys,
@@ -2419,7 +2445,7 @@ impl SettingsUiState {
             prtsc_status_msg,
             translation_status_msg: "支持内置免费翻译、OpenAI / DeepSeek / 本地 Ollama、有道智云及百度翻译。".into(),
             translation_status_tone: StatusTone::Neutral,
-            script_status_msg: "可编辑选中功能的脚本和托盘入口，点击应用后生效。".into(),
+            script_status_msg: SCRIPT_HINT.into(),
             script_status_tone: StatusTone::Neutral,
             sync_status_msg,
             sync_status_tone: StatusTone::Neutral,
@@ -2508,6 +2534,9 @@ impl SettingsUiState {
     }
 
     fn focus_input(&mut self, id: InputId) {
+        if let InputId::GlobalMouse(index) = id {
+            self.selected_gesture = Some(index);
+        }
         if self.focused_input == Some(id) && self.draft_override(id).is_some() {
             self.caret_visible = true;
             return;
@@ -2642,8 +2671,20 @@ impl SettingsUiState {
     }
 
     fn update_active_draft(&mut self, id: InputId, draft: String) {
-        self.apply_input_value(id, &draft, false);
+        // An intermediate key name (e.g. "Win+左") must not clear a working binding.
+        if !matches!(id, InputId::GlobalMouse(_) | InputId::PinMouse(_)) {
+            self.apply_input_value(id, &draft, false);
+        }
         self.active_input_draft = Some((id, draft));
+    }
+
+    fn invalid_mouse_input(&self) -> bool {
+        let Some((InputId::GlobalMouse(_) | InputId::PinMouse(_), text)) = &self.active_input_draft else {
+            return false;
+        };
+        let text = text.trim();
+        !text.is_empty() && text != "无" && !text.eq_ignore_ascii_case("none")
+            && parse_mouse_chord(text).trigger == MouseTrigger::None
     }
 
     fn get_input_value(&self, id: InputId) -> String {
@@ -3988,7 +4029,6 @@ fn layout_with_fonts(state: &SettingsUiState, win_w: f32, win_h: f32, fonts: &Fo
             "匹配结果（支持跨全部 13 个分组即时定位）".to_string()
         },
         badge: match state.active_tab {
-            SettingsTabId::GlobalMouse => Some("Pro 免费解锁"),
             SettingsTabId::Performance => Some(APP_VERSION_TAG),
             _ => None,
         },
@@ -4207,31 +4247,7 @@ fn build_tab_system(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
 
     add_software_update_card(state, b);
 
-    b.begin_card("常规与系统集成", "语言偏好、开机启动与资源管理器右键快捷入口", None);
-    let lang_idx = if c.ui_language.eq_ignore_ascii_case("en-US")
-        || c.ui_language.eq_ignore_ascii_case("en")
-    {
-        1
-    } else if c.ui_language.eq_ignore_ascii_case("system") {
-        2
-    } else {
-        0
-    };
-    b.add_segmented(
-        "界面语言",
-        "切换设置界面与托盘菜单显示语言",
-        "system.ui_language",
-        &["简体中文", "English", "跟随系统"],
-        lang_idx,
-        false,
-        |cfg, i| {
-            cfg.system.ui_language = match i {
-                1 => "en-US".into(),
-                2 => "system".into(),
-                _ => "zh-CN".into(),
-            };
-        },
-    );
+    b.begin_card("常规与系统集成", "开机启动与资源管理器右键快捷入口", None);
     b.add_segmented(
         "资源管理器右键菜单",
         "在 Windows 右键菜单中直接将文件贴图到桌面",
@@ -4455,7 +4471,7 @@ fn build_tab_system(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     );
     b.end_card();
 
-    b.begin_card("AI 翻译服务", "内置免费免密线路，或接入 OpenAI / DeepSeek / Ollama / 有道 / 百度", Some("Pro 免费解锁"));
+    b.begin_card("AI 翻译服务", "使用内置翻译，或接入 OpenAI / DeepSeek / Ollama / 有道 / 百度", None);
     let prov_kind = c.translation.provider_kind();
     let prov_idx = match prov_kind {
         TranslationProviderKind::BuiltInDefault => 0,
@@ -4678,7 +4694,7 @@ fn build_tab_system(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     );
     b.end_card();
 
-    b.begin_card("任务栏托盘与网络代理", "托盘点击手势、HTTP/SOCKS5 网络代理与诊断遥测", None);
+    b.begin_card("任务栏托盘与网络代理", "托盘点击手势与 HTTP / SOCKS5 网络代理", None);
     let tray_opts = [
         "截图",
         "贴图",
@@ -4767,14 +4783,6 @@ fn build_tab_system(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
             120.0,
         );
     }
-    b.add_toggle(
-        "共享匿名诊断与性能遥测",
-        "仅记录崩溃堆栈与内存指标，绝不上传截图或剪贴板内容",
-        "system.share_analytics",
-        c.share_analytics,
-        false,
-        |cfg, v| cfg.system.share_analytics = v,
-    );
     b.end_card();
 }
 
@@ -4935,10 +4943,10 @@ fn build_tab_appearance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
         },
     );
     b.add_segmented(
-        "颜色选择框样式",
-        "",
+        "颜色选择框",
+        "打开系统取色器时显示的内容",
         "appearance.color_picker_style",
-        &["现代样式", "经典样式"],
+        &["展开自定义颜色", "基础色板"],
         usize::from(a.color_picker_style == DialogStyle::Classic),
         false,
         |cfg, i| {
@@ -5536,21 +5544,19 @@ fn build_tab_screenshot(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
             false,
         ),
     );
-    b.add_toggle_ex(
+    b.add_toggle(
         "长截图反向滚动自动回退裁剪",
         "回滚页面时自动撤销尾部多余画面，防止拼接重影",
         "screenshot.long_shot.auto_trim_on_reverse",
         s.long_shot.auto_trim_on_reverse,
         true,
-        Some("Pro 免费"),
-        false,
         |cfg, v| cfg.screenshot.long_shot.auto_trim_on_reverse = v,
     );
     b.add_segmented(
-        "录屏工具栏防入镜策略",
-        "",
+        "录屏时的工具栏",
+        "隐藏后，将鼠标移回工具栏原位置即可临时显示",
         "screenshot.recorder.toolbar_visibility",
-        &["重叠询问", "始终显示", "始终隐藏"],
+        &["重叠时询问", "始终显示", "自动隐藏"],
         match s.recorder.toolbar_visibility {
             RecToolbarVisibility::AskWhenOverlapping => 0,
             RecToolbarVisibility::AlwaysShow => 1,
@@ -5696,10 +5702,10 @@ fn build_tab_pin(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
         120.0,
     );
     b.add_dropdown(
-        "重复内容贴图策略",
-        "",
+        "重复粘贴时",
+        "连续贴出同一份剪贴板内容时执行的操作",
         "pin.duplicate_policy",
-        &["抖动提示已有贴图", "无动作", "从历史恢复", "重复新建贴图"],
+        &["定位已有贴图", "无动作", "从历史恢复", "重复新建贴图"],
         match p.duplicate_policy {
             DuplicatePinPolicy::ShakeExisting => 0,
             DuplicatePinPolicy::None => 1,
@@ -5779,7 +5785,7 @@ fn build_tab_pin(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
             ToggleChipSpec { label: "禁止移动", checked: p.lock_restrictions.disable_move, config_key: "pin.lock_restrictions.disable_move", setter: |c, v| c.pin.lock_restrictions.disable_move = v },
             ToggleChipSpec { label: "禁止点击关闭", checked: p.lock_restrictions.disable_click_close, config_key: "pin.lock_restrictions.disable_click_close", setter: |c, v| c.pin.lock_restrictions.disable_click_close = v },
             ToggleChipSpec { label: "禁止按键关闭", checked: p.lock_restrictions.disable_key_close, config_key: "pin.lock_restrictions.disable_key_close", setter: |c, v| c.pin.lock_restrictions.disable_key_close = v },
-            ToggleChipSpec { label: "禁止接受拖拽", checked: p.lock_restrictions.disable_drag_drop, config_key: "pin.lock_restrictions.disable_drag_drop", setter: |c, v| c.pin.lock_restrictions.disable_drag_drop = v },
+            ToggleChipSpec { label: "禁止拖出内容", checked: p.lock_restrictions.disable_drag_drop, config_key: "pin.lock_restrictions.disable_drag_drop", setter: |c, v| c.pin.lock_restrictions.disable_drag_drop = v },
         ],
     );
     b.end_card();
@@ -5835,7 +5841,7 @@ fn build_tab_pin(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
         },
     );
     b.add_toggle("图片贴图默认允许划选识别文字", "无需手动开启 OCR，直接在图片上拖拽选中并复制文字", "pin.default_text_selectable", p.default_text_selectable, true, |c, v| c.pin.default_text_selectable = v);
-    b.add_toggle_ex("划选文字弹出荧光高亮标记菜单", "快速为图片中的关键文本添加彩色荧光批注", "pin.show_inline_text_markup_menu", p.show_inline_text_markup_menu, false, Some("Pro 免费"), false, |c, v| c.pin.show_inline_text_markup_menu = v);
+    b.add_toggle("划选文字弹出荧光高亮标记菜单", "快速为图片中的关键文本添加彩色荧光批注", "pin.show_inline_text_markup_menu", p.show_inline_text_markup_menu, false, |c, v| c.pin.show_inline_text_markup_menu = v);
     b.add_segmented(
         "双击识别文字选中范围",
         "",
@@ -6063,7 +6069,7 @@ fn build_tab_annotation(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
             };
         },
     );
-    b.add_toggle_ex("自动马赛克智能识别手机号 / 邮箱 / 二维码", "本地离线隐私检测，一键自动打码", "annotation.auto_mosaic_privacy_enabled", an.auto_mosaic_privacy_enabled, true, Some("Pro 免费"), false, |c, v| c.annotation.auto_mosaic_privacy_enabled = v);
+    b.add_toggle("自动马赛克智能识别手机号 / 邮箱 / 二维码", "本地离线隐私检测，一键自动打码", "annotation.auto_mosaic_privacy_enabled", an.auto_mosaic_privacy_enabled, true, |c, v| c.annotation.auto_mosaic_privacy_enabled = v);
     b.add_toggle("每次截图自动附加默认水印", "", "annotation.auto_add_watermark", an.auto_add_watermark, false, |c, v| c.annotation.auto_add_watermark = v);
     b.end_card();
 }
@@ -6078,15 +6084,28 @@ fn build_tab_save(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
         "手动保存默认格式",
         "",
         "save.manual_save.default_format",
-        &["PNG", "JPEG", "BMP", "WebP", "AVIF", "TIFF", "SVG", "PDF [Pro]"],
+        &["PNG", "JPEG", "BMP", "WebP", "AVIF", "TIFF", "SVG", "PDF"],
         export_fmt_to_idx(sv.manual_save.default_format),
         164.0,
-        DropdownSetter::Config(|c, i| c.save.manual_save.default_format = idx_to_export_fmt(i), false),
+        DropdownSetter::Config(|c, i| {
+            c.save.manual_save.default_format = idx_to_export_fmt(i);
+            c.save.manual_save.last_format = None;
+        }, false),
     );
     b.add_toggle("写入 EXIF 元数据信息", "", "save.write_exif", sv.write_exif, false, |c, v| c.save.write_exif = v);
     b.add_toggle("保存完成后自动复制文件到剪贴板", "", "save.post_save_copy_file", sv.post_save_copy_file, false, |c, v| c.save.post_save_copy_file = v);
     b.add_toggle("保存完成后自动复制文件路径", "", "save.post_save_copy_path", sv.post_save_copy_path, false, |c, v| c.save.post_save_copy_path = v);
-    b.add_toggle("记住上次手动保存的文件扩展名", "", "save.manual_save.remember_last_extension", sv.manual_save.remember_last_extension, false, |c, v| c.save.manual_save.remember_last_extension = v);
+    b.add_toggle(
+        "记住上次手动保存的文件扩展名",
+        "下次保存时优先选用上次成功保存的格式",
+        "save.manual_save.remember_last_extension",
+        sv.manual_save.remember_last_extension,
+        false,
+        |c, v| {
+            c.save.manual_save.remember_last_extension = v;
+            c.save.manual_save.last_format = None;
+        },
+    );
     b.add_text_input(
         "手动保存文件名模板",
         "支持 $yyyy-MM-dd_HH-mm-ss$、$title$、$exe$ 等占位符",
@@ -6261,22 +6280,33 @@ fn build_tab_pin_mouse(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
 // ---------- Tab 8: 全局鼠标 ----------
 fn build_tab_global_mouse(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     let gm = &state.config.global_mouse;
-    let status = validate_global_mouse_status(gm);
-    let tone = if status.contains("重复") || status.contains("必须包含") {
-        StatusTone::Warn
-    } else {
-        StatusTone::Ok
+    let (status, tone) = match validate_global_gestures(gm) {
+        Err(problem) => (problem, StatusTone::Warn),
+        Ok(_) if gm != &state.applied_config.global_mouse => (
+            "手势已修改，点击「应用」后即可在此窗口试用。".into(),
+            StatusTone::Accent,
+        ),
+        Ok(count) => match &state.mouse_status {
+            Some(GlobalMouseStatus::Paused) => (
+                "全局快捷键和鼠标手势已暂停。请在托盘菜单中恢复。".into(),
+                StatusTone::Warn,
+            ),
+            Some(GlobalMouseStatus::Failed(err)) => (format!("监听失败，{err}"), StatusTone::Danger),
+            Some(GlobalMouseStatus::Unbound) | None => (validate_global_mouse_status(gm), StatusTone::Neutral),
+            Some(GlobalMouseStatus::Listening) => (
+                format!("正在监听 {count} 项手势，可直接在设置窗口上拖动试用。"),
+                StatusTone::Ok,
+            ),
+        },
     };
 
-    b.begin_card("全局手势状态检测", "修饰键 (Win/Ctrl/Alt/Shift) + 鼠标拖动，随时随地框选触发", Some("Pro 免费解锁"));
-    b.add_status_banner(
-        status,
-        tone,
-        Some(("清除全部手势".into(), BtnVariant::DangerSoft, SpecialAction::ClearAllGlobalMouse)),
-    );
+    b.begin_card("监听状态", "", None);
+    let retry = matches!(state.mouse_status, Some(GlobalMouseStatus::Listening | GlobalMouseStatus::Failed(_)))
+        .then(|| ("重新监听".into(), BtnVariant::Secondary, SpecialAction::RestartGlobalMouse));
+    b.add_status_banner(status, tone, retry);
     b.end_card();
 
-    b.begin_card("全部 10 项全局拖拽手势", "支持左/右/中/侧键1/侧键2 拖动，例如 Win+左键拖动", None);
+    b.begin_card("拖动手势", "点击输入框选择修饰键和鼠标键，也可以输入组合。中键指按住滚轮拖动。", None);
     let rows = global_mouse_gesture_rows(gm);
     for (idx, (key, label, chord)) in rows.into_iter().enumerate() {
         b.add_text_input(
@@ -6290,7 +6320,13 @@ fn build_tab_global_mouse(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
             false,
             210.0,
         );
+        if state.selected_gesture == Some(idx) && b.matches_search(label, "") {
+            add_gesture_buttons(b, idx, chord);
+        }
     }
+    b.add_button_row(vec![
+        ("清除全部手势".into(), BtnVariant::DangerSoft, SpecialAction::ClearAllGlobalMouse, 124.0),
+    ]);
     b.end_card();
 
     b.begin_card("遮罩视觉与程序排除", "", None);
@@ -6309,15 +6345,48 @@ fn build_tab_global_mouse(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     b.end_card();
 }
 
+fn add_gesture_buttons(b: &mut CanvasBuilder<'_>, index: usize, chord: MouseChord) {
+    let variant = |active| if active { BtnVariant::PrimarySolid } else { BtnVariant::Secondary };
+    let mods = chord.modifiers;
+    let mut keys = Vec::new();
+    for (label, selected, modifiers) in [
+        ("Win", mods.win, ModifierKeys { win: !mods.win, ..mods }),
+        ("Ctrl", mods.ctrl, ModifierKeys { ctrl: !mods.ctrl, ..mods }),
+        ("Alt", mods.alt, ModifierKeys { alt: !mods.alt, ..mods }),
+        ("Shift", mods.shift, ModifierKeys { shift: !mods.shift, ..mods }),
+    ] {
+        let trigger = if is_drag_trigger(chord.trigger) { chord.trigger } else { MouseTrigger::LeftDrag };
+        let action = SpecialAction::SetGesture(index, MouseChord { modifiers, trigger });
+        keys.push((label.into(), variant(selected), action, 68.0));
+    }
+    b.add_button_row(keys);
+    let mut buttons = Vec::new();
+    for (label, trigger) in [
+        ("左键", MouseTrigger::LeftDrag),
+        ("中键", MouseTrigger::MiddleDrag),
+        ("右键", MouseTrigger::RightDrag),
+        ("侧键 1", MouseTrigger::X1Drag),
+        ("侧键 2", MouseTrigger::X2Drag),
+    ] {
+        let mut next = MouseChord { trigger, ..chord };
+        if next.modifiers == ModifierKeys::default() {
+            next.modifiers.win = true;
+        }
+        buttons.push((label.into(), variant(chord.trigger == trigger), SpecialAction::SetGesture(index, next), 74.0));
+    }
+    buttons.push(("清除".into(), BtnVariant::DangerSoft, SpecialAction::SetGesture(index, MouseChord::NONE), 64.0));
+    b.add_button_row(buttons);
+}
+
 // ---------- Tab 9: 快捷键 / 动作 ----------
 fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     shortcut_editor::build_global_list(state, b);
     let sc = &state.config.shortcuts;
 
-    b.begin_card("PrintScreen (PrtSc) 一键接管", "支持 Win11 自动释放系统截图工具占用并无缝接管 PrtSc", None);
+    b.begin_card("PrintScreen (PrtSc)", "系统截图工具占用 PrtSc 时，可在这里切换 Windows 的按键设置。", None);
     b.add_toggle_ex(
         "接管键盘 PrintScreen (PrtSc) 键快速截图",
-        "按 PrtSc 键立即唤起点影截屏；若被系统占用自动启用低级钩子兜底",
+        "使用上方绑定的按键触发快速截图，系统占用 PrtSc 时会尝试备用监听方式",
         "shortcuts.intercept_print_screen",
         sc.intercept_print_screen,
         true,
@@ -6327,6 +6396,15 @@ fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_
             cfg.shortcuts.intercept_print_screen = v;
             if v {
                 cfg.shortcuts.ensure_default_prtsc_action();
+                let prtsc = crate::hotkeys::parse_hotkey("PrtSc");
+                let bound = cfg.shortcuts.actions.iter().any(|entry| {
+                    entry.hotkey.as_deref().and_then(crate::hotkeys::parse_hotkey) == prtsc
+                });
+                if !bound && let Some(entry) = cfg.shortcuts.actions.iter_mut()
+                    .find(|a| a.id == "capture_prtsc" && a.hotkey.is_none())
+                {
+                    entry.hotkey = Some("PrtSc".into());
+                }
             }
         },
     );
@@ -6350,7 +6428,7 @@ fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_
         .min(sc.actions.len().saturating_sub(1));
     if let Some(cur) = sc.actions.get(sel_idx) {
         let title_str = format!("动作编辑器 — {}", localize_action_display_name(cur));
-        b.begin_card(title_str, "在上方点选功能，编辑托盘入口及对应脚本", None);
+        b.begin_card(title_str, "触发快捷键或点击对应托盘菜单时，点影会执行下面的代码。", None);
         b.add_text_input(
             "动作显示名称",
             "",
@@ -6383,7 +6461,7 @@ fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_
             240.0,
         );
         b.add_code_box(
-            "JavaScript 自动化脚本代码 (pixpin.* / swiftpin.*)",
+            "要执行的操作（JavaScript）",
             Some(InputId::ActionScriptCode),
             cur.script_code.clone(),
             106.0,
@@ -6392,15 +6470,15 @@ fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_
         b.add_status_banner(
             state.script_status_msg.clone(),
             state.script_status_tone,
-            Some(("测试脚本".into(), BtnVariant::PrimarySolid, SpecialAction::TestSelectedScript)),
+            Some(("运行一次".into(), BtnVariant::PrimarySolid, SpecialAction::TestSelectedScript)),
         );
         b.end_card();
     }
 
     b.begin_card("全局快捷键防冲突规则", "", None);
     b.add_toggle(
-        "全屏游戏 (D3D 独占全屏) 时自动禁用全局快捷键",
-        "游戏期间免误触截屏，退出全屏后自动恢复",
+        "独占全屏游戏时暂停全局快捷键和鼠标手势",
+        "退出全屏后自动恢复",
         "shortcuts.disable_in_fullscreen_games",
         sc.disable_in_fullscreen_games,
         true,
@@ -6427,10 +6505,21 @@ fn build_tab_builtin_shortcuts(state: &SettingsUiState, b: &mut CanvasBuilder<'_
 
 // ---------- Tab 11: 脚本 ----------
 fn build_tab_script_reference(_state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
-    b.begin_card("命令行与全局对象入口", "通过 CLI 或快捷键直接调度内置 JavaScript 引擎实现自动化", None);
+    b.begin_card("从常用动作开始", "选一个示例添加到「快捷键 / 动作」，点击新动作设置按键，再点「应用」。也可以从托盘右键菜单运行。", None);
+    for (index, (name, description, _)) in SCRIPT_EXAMPLES.iter().enumerate() {
+        b.add_status_banner(
+            format!("{name}\n{description}"),
+            StatusTone::Neutral,
+            Some(("添加为动作".into(), BtnVariant::AccentSoft, SpecialAction::AddScriptExample(index))),
+        );
+    }
+    b.end_card();
+
+    b.begin_card("自己编写脚本", "在「快捷键 / 动作」中点击「新建自定义动作」，编辑名称和代码，点击「运行一次」查看效果。", None);
+    b.add_code_box("复制当前窗口的示例代码", None, SCRIPT_EXAMPLES[0].2.into(), 46.0, true);
     b.add_info_text(
-        "命令行触发语法",
-        "swiftpin.exe -r \"pixpin.directScreenShotSpRect(PixConst.SpRectActiveWindow, ShotAction.QuickSave)\"\nswiftpin.exe -f \"C:\\Scripts\\workflow.js\"  |  协议链接：swiftpin://script?code=...",
+        "从命令行执行代码或脚本文件",
+        "swiftpin.exe -r \"swiftpin.screenShotAndPin()\"\nswiftpin.exe -f \"C:\\Scripts\\workflow.js\"",
         true,
         2,
     );
@@ -6439,7 +6528,7 @@ fn build_tab_script_reference(_state: &SettingsUiState, b: &mut CanvasBuilder<'_
     ]);
     b.end_card();
 
-    b.begin_card("完整 JavaScript API 速查与实战示例", "与 PixPin API 100% 兼容，同时支持 pixpin.* 与 swiftpin.* 命名空间", None);
+    b.begin_card("JavaScript 接口速查", "swiftpin 和 pixpin 两种写法都可以调用内置操作。", None);
     b.add_code_box("", None, script_api_reference_text().to_string(), 620.0, true);
     b.end_card();
 }
@@ -6463,7 +6552,7 @@ fn build_tab_export_import_sync(state: &SettingsUiState, b: &mut CanvasBuilder<'
     ]);
     b.end_card();
 
-    b.begin_card("多设备双向云端同步", "支持本地/网盘目录、WebDAV、自定义 HTTP 及 S3 兼容对象存储", Some("Pro 免费解锁"));
+    b.begin_card("多设备双向云端同步", "支持本地/网盘目录、WebDAV、自定义 HTTP 及 S3 兼容对象存储", None);
     b.add_toggle(
         "启用后台定时自动云同步",
         "基于每项配置的时间戳自动合并多端更改",
@@ -6677,8 +6766,8 @@ fn build_tab_performance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
         Some(APP_VERSION_TAG),
     );
     b.add_info_text(
-        "软件定位与永久免费承诺",
-        "Pip（点影）是一款面向 Windows 11 的超低内存 (< 5 MB)、毫秒级唤醒原生截图、贴图、标注、OCR 与录屏效率套件。\n永久免费、零广告、零水印，全部 16 项 Pro 级高级特性（AI 翻译、表格/公式/文档识别、智能隐私马赛克、全局鼠标手势、双向云同步与录屏剪辑）完整开放。",
+        "关于 Pip 点影",
+        "Pip 点影是一款免费开源的 Windows 截图工具，支持贴图、标注、长截图、文字识别、翻译和录屏。",
         false,
         3,
     );
@@ -10379,7 +10468,7 @@ enum DeferredAction {
     SetHotkeyRecordingHost(bool),
     SaveShortcut(ShortcutChange),
     RefreshTabHostData(SettingsTabId),
-    ApplyConfig,
+    ApplyConfig { close: bool },
     PickColor(ColorPickerTarget),
     BrowseFolder(FolderTarget),
     OpenFolder(FolderTarget),
@@ -10396,7 +10485,6 @@ struct LiveSettingsWindow {
     renderer: Option<LiveRenderer>,
     pending_actions: VecDeque<DeferredAction>,
     last_host_recording: bool,
-    accepted: bool,
     closed: bool,
     tracking_mouse: bool,
     reduced_motion: bool,
@@ -10408,6 +10496,37 @@ struct LiveSettingsWindow {
 }
 
 impl LiveSettingsWindow {
+    fn add_script_action(&mut self, example: Option<usize>) {
+        let actions = &mut self.state.config.shortcuts.actions;
+        let index = actions.len();
+        let (name, code) = match example {
+            Some(i) => (SCRIPT_EXAMPLES[i].0.to_owned(), SCRIPT_EXAMPLES[i].2),
+            None => (format!("自定义动作 {}", index + 1), SCRIPT_EXAMPLES[2].2),
+        };
+        actions.push(ActionShortcutEntry {
+            id: format!("custom_{}", uuid::Uuid::new_v4().simple()),
+            name,
+            script_code: code.into(),
+            show_in_tray_menu: true,
+            ..Default::default()
+        });
+        self.state.selected_action_idx = index;
+        self.state.script_status_msg = SCRIPT_HINT.into();
+        self.state.script_status_tone = StatusTone::Neutral;
+        self.state.search_query.clear();
+        self.state.mark_config_dirty();
+        self.select_tab(SettingsTabId::ShortcutsActions);
+        if let Some(y) = self.layout.widgets.iter().find_map(|widget| match widget.kind {
+            WidgetKind::SelectableList { list_id: ListId::ShortcutActions, row_h, .. } => {
+                Some(widget.ctrl_rect.y + index as f32 * row_h)
+            }
+            _ => None,
+        }) {
+            self.state.set_scroll_immediate(y);
+            self.sync_scroll_only();
+        }
+    }
+
     /// Single-pass layout rebuild (recomputes `modified_keys` ONLY when dirty, builds page ONCE!).
     fn rebuild_layout(&mut self) {
         self.state.refresh_modified_keys_if_dirty();
@@ -10475,6 +10594,18 @@ impl LiveSettingsWindow {
         self.pending_actions.push_back(DeferredAction::SyncDwmPolarity);
     }
 
+    fn select_tab(&mut self, tab: SettingsTabId) {
+        self.set_recording_hotkey(None);
+        self.state.selected_gesture = None;
+        self.state.open_dropdown = None;
+        self.state.active_tab = tab;
+        self.state.set_scroll_immediate(0.0);
+        if matches!(tab, SettingsTabId::Performance | SettingsTabId::ShortcutsActions) {
+            self.pending_actions.push_back(DeferredAction::RefreshTabHostData(tab));
+        }
+        self.rebuild_layout();
+    }
+
     fn sync_caret_timer(&self, hwnd: HWND) {
         unsafe {
             if self.state.focused_input.is_some() {
@@ -10516,6 +10647,13 @@ impl LiveSettingsWindow {
     fn handle_click(&mut self, hwnd: HWND, px: f32, py: f32) -> bool {
         let hit = hit_test_layout(&self.state, &self.layout, px, py);
         let mut needs_capture = false;
+        if matches!(hit, Some(HitTarget::BottomApply | HitTarget::BottomOk))
+            && self.state.invalid_mouse_input()
+        {
+            self.trigger_toast(hwnd, "鼠标组合格式有误，请重新选择或输入「无」清除", StatusTone::Warn);
+            self.invalidate(hwnd);
+            return false;
+        }
         if !matches!(hit, Some(HitTarget::ListRow(..) | HitTarget::ClearShortcut(..) | HitTarget::ResetShortcut(..))) {
             self.set_recording_hotkey(None);
             self.state.shortcut_result = None;
@@ -10553,7 +10691,6 @@ impl LiveSettingsWindow {
             }
             HitTarget::CaptionClose | HitTarget::BottomCancel => {
                 self.set_recording_hotkey(None);
-                self.accepted = false;
                 self.closed = true;
             }
             HitTarget::TopbarThemeSeg(i) => {
@@ -10592,15 +10729,7 @@ impl LiveSettingsWindow {
             }
             HitTarget::SidebarNav(idx) => {
                 if let Some(tab) = SETTINGS_TABS.get(idx) {
-                    self.set_recording_hotkey(None);
-                    self.state.open_dropdown = None;
-                    self.state.active_tab = tab.id;
-                    self.state.set_scroll_immediate(0.0);
-                    if matches!(tab.id, SettingsTabId::Performance | SettingsTabId::ShortcutsActions) {
-                        self.pending_actions
-                            .push_back(DeferredAction::RefreshTabHostData(tab.id));
-                    }
-                    self.rebuild_layout();
+                    self.select_tab(tab.id);
                 }
             }
             HitTarget::BottomRestorePage => {
@@ -10619,15 +10748,10 @@ impl LiveSettingsWindow {
                 self.rebuild_layout();
                 self.trigger_toast(hwnd, "已恢复全部 13 页默认配置", StatusTone::Warn);
             }
-            HitTarget::BottomApply => {
-                self.set_recording_hotkey(None);
-                self.pending_actions.push_back(DeferredAction::ApplyConfig);
-            }
-            HitTarget::BottomOk => {
-                self.set_recording_hotkey(None);
-                // Do NOT call `host.on_apply_config` here: caller applies the returned `Some(config)` once!
-                self.accepted = true;
-                self.closed = true;
+            HitTarget::BottomApply | HitTarget::BottomOk => {
+                self.pending_actions.push_back(DeferredAction::ApplyConfig {
+                    close: target == HitTarget::BottomOk,
+                });
             }
             HitTarget::ContentScrollThumb => {
                 self.state.dragging_scrollbar = Some((py, self.state.scroll_y));
@@ -10754,6 +10878,9 @@ impl LiveSettingsWindow {
             }
             HitTarget::TextInput(id) => {
                 self.state.focus_input(id);
+                if matches!(id, InputId::GlobalMouse(_) | InputId::PinMouse(_)) {
+                    self.state.edit_focused_select_all();
+                }
                 self.sync_caret_timer(hwnd);
                 self.rebuild_layout();
             }
@@ -10884,7 +11011,6 @@ impl LiveSettingsWindow {
                 return;
             }
             self.set_recording_hotkey(None);
-            self.accepted = false;
             self.closed = true;
             return;
         }
@@ -10927,6 +11053,8 @@ impl LiveSettingsWindow {
         } else if vk == VK_RETURN.0 {
             if input_id == InputId::ActionScriptCode {
                 mutated = self.state.edit_focused_insert_char('\n');
+            } else if self.state.invalid_mouse_input() {
+                self.trigger_toast(hwnd, "鼠标组合格式有误，请重新选择或输入「无」清除", StatusTone::Warn);
             } else {
                 self.state.blur_input();
                 self.sync_caret_timer(hwnd);
@@ -10941,6 +11069,36 @@ impl LiveSettingsWindow {
         }
         self.invalidate(hwnd);
     }
+}
+
+fn apply_settings_draft(
+    hwnd: HWND,
+    cell: &RefCell<LiveSettingsWindow>,
+    host: &mut dyn SettingsHost,
+) -> bool {
+    let config = {
+        let mut win = cell.borrow_mut();
+        win.state.commit_active_input_draft();
+        if win.state.config.global_mouse != win.state.applied_config.global_mouse
+            && let Err(problem) = validate_global_gestures(&win.state.config.global_mouse)
+        {
+            win.state.search_query.clear();
+            win.select_tab(SettingsTabId::GlobalMouse);
+            win.trigger_toast(hwnd, problem, StatusTone::Warn);
+            win.invalidate(hwnd);
+            return false;
+        }
+        win.state.config.clone()
+    };
+    if let Err(err) = host.on_apply_config(config) {
+        let mut win = cell.borrow_mut();
+        win.trigger_toast(hwnd, err, StatusTone::Danger);
+        win.invalidate(hwnd);
+        return false;
+    }
+    let mut win = cell.borrow_mut();
+    win.state.applied_config = win.state.config.clone();
+    true
 }
 
 /// Drains deferred modal dialogs, window-state transitions, and `SettingsHost` callbacks OUTSIDE
@@ -10976,6 +11134,9 @@ fn drain_deferred_actions(
                 let result = host.on_save_shortcut(&change);
                 let mut win = cell.borrow_mut();
                 win.finish_shortcut(&change, result);
+                if matches!(change, ShortcutChange::Global { .. }) && win.state.recording_hotkey.is_none() {
+                    win.pending_actions.push_back(DeferredAction::RefreshTabHostData(SettingsTabId::ShortcutsActions));
+                }
                 win.invalidate(hwnd);
             }
             DeferredAction::SetHotkeyRecordingHost(now) => {
@@ -11011,17 +11172,21 @@ fn drain_deferred_actions(
                 }
                 _ => {}
             },
-            DeferredAction::ApplyConfig => {
-                let cfg = {
-                    let mut win = cell.borrow_mut();
-                    win.state.commit_active_input_draft();
-                    win.state.config.clone()
-                };
-                host.on_apply_config(cfg);
+            DeferredAction::ApplyConfig { close } => {
+                if !apply_settings_draft(hwnd, cell, host) {
+                    continue;
+                }
                 let mut win = cell.borrow_mut();
-                win.rebuild_layout();
-                win.trigger_toast(hwnd, "配置已实时应用生效 ✓", StatusTone::Ok);
-                win.invalidate(hwnd);
+                if close {
+                    win.closed = true;
+                } else {
+                    if win.state.active_tab == SettingsTabId::ShortcutsActions {
+                        win.pending_actions.push_back(DeferredAction::RefreshTabHostData(SettingsTabId::ShortcutsActions));
+                    }
+                    win.rebuild_layout();
+                    win.trigger_toast(hwnd, "设置已保存", StatusTone::Ok);
+                    win.invalidate(hwnd);
+                }
             }
             DeferredAction::PickColor(target) => {
                 let (cur, include_alpha) = {
@@ -11047,7 +11212,8 @@ fn drain_deferred_actions(
                         ),
                     }
                 };
-                if let Some(picked) = choose_color_win32(hwnd, cur) {
+                let style = cell.borrow().state.config.appearance.color_picker_style;
+                if let Some(picked) = choose_color_win32(hwnd, cur, style) {
                     let final_c = RgbaColor::rgba(
                         picked.r,
                         picked.g,
@@ -11139,14 +11305,9 @@ fn drain_deferred_actions(
                 open_uri_or_folder_win32(hwnd, &folder.to_string_lossy());
             }
             DeferredAction::CheckForUpdates => {
-                let cfg = {
-                    let mut win = cell.borrow_mut();
-                    win.state.commit_active_input_draft();
-                    win.state.config.clone()
-                };
-                // Apply latest channel/policy/proxy before opening the modal update dialog,
-                // strictly OUTSIDE any RefCell borrow!
-                host.on_apply_config(cfg);
+                if !apply_settings_draft(hwnd, cell, host) {
+                    continue;
+                }
                 let toast_msg = host.on_open_update_check();
                 let mut win = cell.borrow_mut();
                 if !toast_msg.trim().is_empty() {
@@ -11168,8 +11329,25 @@ fn drain_deferred_actions(
                 win.invalidate(hwnd);
             }
             DeferredAction::Special(special) => match special {
+                SpecialAction::SetGesture(index, chord) => {
+                    let mut win = cell.borrow_mut();
+                    win.state.apply_input_value(InputId::GlobalMouse(index), &format_mouse_chord_zh(chord), true);
+                    win.rebuild_layout();
+                    win.invalidate(hwnd);
+                }
+                SpecialAction::RestartGlobalMouse => {
+                    host.restart_global_mouse();
+                    let mut win = cell.borrow_mut();
+                    win.state.mouse_status = Some(host.global_mouse_status());
+                    if win.state.mouse_status == Some(GlobalMouseStatus::Listening) {
+                        win.trigger_toast(hwnd, "已重新启动全局鼠标监听", StatusTone::Ok);
+                    }
+                    win.rebuild_layout();
+                    win.invalidate(hwnd);
+                }
                 SpecialAction::ClearAllGlobalMouse => {
                     let mut win = cell.borrow_mut();
+                    win.state.selected_gesture = None;
                     let g = &mut win.state.config.global_mouse;
                     g.capture_and_pin = MouseChord::NONE;
                     g.capture_and_copy = MouseChord::NONE;
@@ -11183,7 +11361,7 @@ fn drain_deferred_actions(
                     g.capture_formula = MouseChord::NONE;
                     win.state.mark_config_dirty();
                     win.rebuild_layout();
-                    win.trigger_toast(hwnd, "已清除全部 10 项全局鼠标手势", StatusTone::Neutral);
+                    win.trigger_toast(hwnd, "点击「应用」后清除全部手势", StatusTone::Neutral);
                     win.invalidate(hwnd);
                 }
                 SpecialAction::TestSelectedScript => {
@@ -11196,9 +11374,13 @@ fn drain_deferred_actions(
                     let mut win = cell.borrow_mut();
                     match res {
                         Ok(out) => {
-                            win.state.script_status_msg = format!("脚本运行成功 ✓：{out}");
+                            win.state.script_status_msg = if out.is_empty() || out == "undefined" {
+                                "脚本已执行。".into()
+                            } else {
+                                format!("返回值为 {out}")
+                            };
                             win.state.script_status_tone = StatusTone::Ok;
-                            win.trigger_toast(hwnd, "JavaScript 脚本测试通过 ✓", StatusTone::Ok);
+                            win.trigger_toast(hwnd, "脚本已执行", StatusTone::Ok);
                         }
                         Err(err) => {
                             win.state.script_status_msg = format!("脚本运行出错：{err}");
@@ -11208,22 +11390,14 @@ fn drain_deferred_actions(
                     win.rebuild_layout();
                     win.invalidate(hwnd);
                 }
-                SpecialAction::AddCustomScript => {
+                SpecialAction::AddCustomScript | SpecialAction::AddScriptExample(_) => {
+                    let example = match special {
+                        SpecialAction::AddScriptExample(i) => Some(i),
+                        _ => None,
+                    };
                     let mut win = cell.borrow_mut();
-                    let idx = win.state.config.shortcuts.actions.len() + 1;
-                    win.state.config.shortcuts.actions.push(ActionShortcutEntry {
-                        id: format!("custom_{idx}"),
-                        name: format!("自定义动作 {idx}"),
-                        hotkey: None,
-                        show_in_tray_menu: true,
-                        ignore_apps: Vec::new(),
-                        script_code: "pixpin.screenShotAndPin();".into(),
-                        builtin: false,
-                    });
-                    win.state.selected_action_idx = win.state.config.shortcuts.actions.len() - 1;
-                    win.state.mark_config_dirty();
-                    win.rebuild_layout();
-                    win.trigger_toast(hwnd, "已新建自定义 JS 脚本动作", StatusTone::Accent);
+                    win.add_script_action(example);
+                    win.trigger_toast(hwnd, "点击新动作设置快捷键，再点「应用」保存", StatusTone::Accent);
                     win.invalidate(hwnd);
                 }
                 SpecialAction::DeleteCustomScript => {
@@ -11359,12 +11533,9 @@ fn drain_deferred_actions(
                 }
                 SpecialAction::ExportConf => {
                     if let Some(path) = browse_save_conf(hwnd) {
-                        let cfg = {
-                            let mut win = cell.borrow_mut();
-                            win.state.commit_active_input_draft();
-                            win.state.config.clone()
-                        };
-                        host.on_apply_config(cfg);
+                        if !apply_settings_draft(hwnd, cell, host) {
+                            continue;
+                        }
                         let res = host.on_export_conf(&path);
                         let mut win = cell.borrow_mut();
                         match res {
@@ -11397,13 +11568,6 @@ fn drain_deferred_actions(
                         let mut win = cell.borrow_mut();
                         match res {
                             Ok(r) => {
-                                #[cfg(has_sync)]
-                                {
-                                    let _ = crate::sync::import_portable_conf(
-                                        &mut win.state.config,
-                                        &path,
-                                    );
-                                }
                                 win.state.mark_config_dirty();
                                 win.state.sync_status_msg = format!(
                                     "已增量合并导入 {} 项可迁移配置（跳过 {} 项本机专属配置）。",
@@ -11422,23 +11586,13 @@ fn drain_deferred_actions(
                     }
                 }
                 SpecialAction::SyncNow => {
-                    let cfg = {
-                        let mut win = cell.borrow_mut();
-                        win.state.commit_active_input_draft();
-                        win.state.config.clone()
-                    };
-                    host.on_apply_config(cfg);
+                    if !apply_settings_draft(hwnd, cell, host) {
+                        continue;
+                    }
                     let res = host.on_sync_now();
                     let mut win = cell.borrow_mut();
                     match res {
                         Ok(r) => {
-                            win.state.config.sync.last_sync_ms = Some(r.synced_at_ms);
-                            #[cfg(has_sync)]
-                            if r.pulled_keys > 0 {
-                                let _ = crate::sync::apply_remote_snapshot_to_config(
-                                    &mut win.state.config,
-                                );
-                            }
                             win.state.mark_config_dirty();
                             win.state.sync_status_msg = format!(
                                 "同步完成（{}）— 上传 {} 项，拉取 {} 项，冲突 {} 项",
@@ -11542,37 +11696,178 @@ fn apply_win11_dwm_chrome(hwnd: HWND, is_dark: bool, enable_acrylic: bool) -> bo
     }
 }
 
-/// Opens the lazy native Direct2D 1.1 + DirectWrite "Liquid Glass" 13-Tab Settings modal window.
-/// Returns `Ok(Some(updated_config))` if user clicked 确定, or `Ok(None)` on 取消/Close.
-/// All GPU/D2D/DWrite/DComp COM interfaces are created strictly lazily and released BEFORE returning!
-pub fn open_settings_window_modal(
-    initial_config: AppConfig,
-    initial_tab: Option<SettingsTabId>,
-    host: &mut dyn SettingsHost,
-) -> Result<Option<AppConfig>, SettingsUiError> {
-    let class_name = to_wide("SwiftPin_LiquidGlassSettings_v2");
-    let title = to_wide("Pip 点影 — 设置");
+/// Owned by the shell's normal message loop. The boxed state has a stable address
+/// for GWLP_USERDATA, even while the shell moves this handle to run callbacks.
+pub struct SettingsWindow {
+    hwnd: HWND,
+    live: Box<RefCell<LiveSettingsWindow>>,
+    com_owned: bool,
+    revision: u64,
+}
 
-    // SAFETY: Standard Win32 + COM + Direct2D 1.1 modal lifecycle with strict teardown order.
-    unsafe {
-        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+impl SettingsWindow {
+    pub fn create(
+        config: &AppConfig,
+        revision: u64,
+        tab: Option<SettingsTabId>,
+        host: &mut dyn SettingsHost,
+    ) -> Result<Self, SettingsUiError> {
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         let com_owned = com_hr.is_ok();
         if !com_owned && com_hr != RPC_E_CHANGED_MODE {
             return Err(SettingsUiError::Window(format!("CoInitializeEx 失败: {com_hr:?}")));
         }
-
-        let result = run_settings_window_inner(
-            &class_name,
-            &title,
-            initial_config,
-            initial_tab,
-            host,
-        );
-
-        if com_owned {
-            CoUninitialize();
+        let result = unsafe {
+            create_settings_window(
+                &to_wide("SwiftPin_LiquidGlassSettings_v2"),
+                &to_wide("Pip 点影 — 设置"),
+                config.clone(),
+                tab,
+                host,
+            )
+        };
+        if result.is_err() && com_owned {
+            unsafe { CoUninitialize() };
         }
-        result
+        result.map(|(hwnd, live)| Self {
+            hwnd,
+            live,
+            com_owned,
+            revision,
+        })
+    }
+
+    pub fn activate(&self, tab: Option<SettingsTabId>) {
+        if let Some(tab) = tab {
+            let mut win = self.live.borrow_mut();
+            win.state.blur_input();
+            win.state.search_query.clear();
+            win.sync_caret_timer(self.hwnd);
+            win.select_tab(tab);
+            win.invalidate(self.hwnd);
+        }
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    /// Only intercept keys for the focused shortcut recorder. All other windows,
+    /// including the shell's hidden hotkey target, use the normal dispatch path.
+    pub fn pre_translate(&self, msg: &mut MSG) -> bool {
+        if msg.hwnd != self.hwnd {
+            return false;
+        }
+        if msg.message == WM_MOUSEMOVE {
+            let mut next = MSG::default();
+            while unsafe { PeekMessageW(&mut next, Some(self.hwnd), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE) }.as_bool() {
+                *msg = next;
+            }
+        }
+        if !matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
+            || self.live.borrow().state.recording_hotkey.is_none()
+        {
+            return false;
+        }
+        let vk = (msg.wParam.0 & 0xFFFF) as u16;
+        let is_up = matches!(msg.message, WM_KEYUP | WM_SYSKEYUP);
+        if (!is_up && msg.lParam.0 & (1 << 30) == 0) || (is_up && vk == VK_SNAPSHOT.0) {
+            let is_ext = ((msg.lParam.0 as usize) & (1 << 24)) != 0;
+            self.live.borrow_mut().handle_recorded_key(self.hwnd, vk, is_ext);
+        }
+        true
+    }
+
+    pub fn process_actions(&self, host: &mut dyn SettingsHost) {
+        if self.live.borrow().closed {
+            self.live.borrow_mut().set_recording_hotkey(None);
+        }
+        drain_deferred_actions(self.hwnd, &self.live, host);
+        let mut win = self.live.borrow_mut();
+        if win.state.active_tab == SettingsTabId::GlobalMouse {
+            let status = host.global_mouse_status();
+            if win.state.mouse_status.as_ref() != Some(&status) {
+                win.state.mouse_status = Some(status);
+                win.rebuild_layout();
+                win.invalidate(self.hwnd);
+            }
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.live.borrow().closed
+    }
+
+    pub fn sync_config(&mut self, current: &AppConfig, revision: u64) {
+        if self.revision == revision {
+            return;
+        }
+        self.revision = revision;
+        let mut win = self.live.borrow_mut();
+        if &win.state.config != current {
+            let state = &mut win.state;
+            merge_runtime_changes(&mut state.config, &state.applied_config, current);
+            win.state.mark_config_dirty();
+        }
+        win.state.applied_config = current.clone();
+        win.rebuild_layout();
+        win.invalidate(self.hwnd);
+    }
+}
+
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CARET_ID);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TOAST_ID);
+            let _ = KillTimer(Some(self.hwnd), TIMER_SCROLL_ANIM_ID);
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            self.live.borrow_mut().renderer = None;
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            if self.com_owned {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+// A capture, a tray action or a sync can edit the live config while Settings is
+// open. Refresh untouched fields without overwriting the user's in-progress edits.
+fn merge_runtime_changes(draft: &mut AppConfig, previous: &AppConfig, current: &AppConfig) {
+    fn merge(draft: &mut JsonValue, previous: &JsonValue, current: &JsonValue) {
+        if previous == current {
+            return;
+        }
+        if draft == previous {
+            *draft = current.clone();
+        } else if let (Some(local), Some(old), Some(new)) =
+            (draft.as_object_mut(), previous.as_object(), current.as_object())
+        {
+            for (key, value) in local {
+                if let (Some(before), Some(after)) = (old.get(key), new.get(key)) {
+                    merge(value, before, after);
+                }
+            }
+        }
+    }
+
+    if draft == previous {
+        *draft = current.clone();
+    } else if let (Ok(mut local), Ok(old), Ok(new)) = (
+        serde_json::to_value(&*draft),
+        serde_json::to_value(previous),
+        serde_json::to_value(current),
+    ) {
+        merge(&mut local, &old, &new);
+        if let Ok(merged) = serde_json::from_value(local) {
+            *draft = merged;
+        }
     }
 }
 
@@ -11651,13 +11946,13 @@ unsafe fn query_hwnd_metrics(hwnd: HWND) -> (f32, u32, u32, f32, f32) {
     }
 }
 
-unsafe fn run_settings_window_inner(
+unsafe fn create_settings_window(
     class_name: &[u16],
     title: &[u16],
     initial_config: AppConfig,
     initial_tab: Option<SettingsTabId>,
     host: &mut dyn SettingsHost,
-) -> Result<Option<AppConfig>, SettingsUiError> {
+) -> Result<(HWND, Box<RefCell<LiveSettingsWindow>>), SettingsUiError> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(PCWSTR::null())
             .map_err(|e| SettingsUiError::Window(format!("GetModuleHandleW 失败: {e}")))?
@@ -11754,6 +12049,7 @@ unsafe fn run_settings_window_inner(
             mem_ws,
             mem_priv,
         );
+        ui_state.mouse_status = Some(host.global_mouse_status());
         let acrylic_ok = supports_alpha && apply_win11_dwm_chrome(hwnd, ui_state.is_dark(), true);
         ui_state.backdrop_active = acrylic_ok;
         if !acrylic_ok {
@@ -11764,7 +12060,7 @@ unsafe fn run_settings_window_inner(
         let cur_arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let cur_hand = LoadCursorW(None, IDC_HAND).unwrap_or_default();
         let cur_ibeam = LoadCursorW(None, IDC_IBEAM).unwrap_or_default();
-        let live_raw = Box::into_raw(Box::new(RefCell::new(LiveSettingsWindow {
+        let live = Box::new(RefCell::new(LiveSettingsWindow {
             state: ui_state,
             dpi: win_dpi,
             client_w_dip: cw_dip,
@@ -11773,7 +12069,6 @@ unsafe fn run_settings_window_inner(
             renderer: Some(renderer),
             pending_actions: VecDeque::new(),
             last_host_recording: false,
-            accepted: false,
             closed: false,
             tracking_mouse: false,
             reduced_motion: prefers_reduced_motion(),
@@ -11782,10 +12077,9 @@ unsafe fn run_settings_window_inner(
             cur_arrow,
             cur_hand,
             cur_ibeam,
-        })));
-        let live_cell: &RefCell<LiveSettingsWindow> = &*live_raw;
+        }));
 
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, live_raw as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(&*live) as isize);
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -11795,71 +12089,8 @@ unsafe fn run_settings_window_inner(
             0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        live_cell.borrow_mut().paint_now();
-        let _ = ShowWindow(hwnd, SW_SHOW);
-
-        let mut msg = MSG::default();
-        while !live_cell.borrow().closed {
-            let ret = GetMessageW(&mut msg, None, 0, 0).0;
-            if ret == 0 {
-                PostQuitMessage(msg.wParam.0 as i32);
-                break;
-            }
-            if ret < 0 {
-                break;
-            }
-            // Coalesce burst WM_MOUSEMOVE messages so 1000 Hz+ mice never lag slider/scrollbar drag!
-            if msg.message == WM_MOUSEMOVE && msg.hwnd == hwnd {
-                let mut next = MSG::default();
-                while PeekMessageW(&mut next, Some(hwnd), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE).as_bool() {
-                    msg = next;
-                }
-            }
-            // Intercept physical hotkeys while Hotkey Recorder is active
-            let is_recording = live_cell.borrow().state.recording_hotkey.is_some();
-            if is_recording && msg.hwnd == hwnd
-                && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
-            {
-                let vk = (msg.wParam.0 & 0xFFFF) as u16;
-                let is_up = matches!(msg.message, WM_KEYUP | WM_SYSKEYUP);
-                if (!is_up && msg.lParam.0 & (1 << 30) == 0) || (is_up && vk == VK_SNAPSHOT.0) {
-                    let is_ext = ((msg.lParam.0 as usize) & (1 << 24)) != 0;
-                    live_cell.borrow_mut().handle_recorded_key(hwnd, vk, is_ext);
-                    drain_deferred_actions(hwnd, live_cell, host);
-                }
-                continue;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            drain_deferred_actions(hwnd, live_cell, host);
-        }
-
-        // Strict teardown order: balance host recording state -> kill timers ->
-        // drop ALL GPU/COM resources -> clear userdata -> DestroyWindow -> reclaim Box!
-        {
-            let mut win = live_cell.borrow_mut();
-            win.set_recording_hotkey(None);
-        }
-        drain_deferred_actions(hwnd, live_cell, host);
-
-        let _ = KillTimer(Some(hwnd), TIMER_CARET_ID);
-        let _ = KillTimer(Some(hwnd), TIMER_TOAST_ID);
-        let _ = KillTimer(Some(hwnd), TIMER_SCROLL_ANIM_ID);
-        {
-            let mut win = live_cell.borrow_mut();
-            win.renderer = None;
-        }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        if IsWindow(Some(hwnd)).as_bool() {
-            let _ = DestroyWindow(hwnd);
-        }
-
-        let live = Box::from_raw(live_raw).into_inner();
-        if live.accepted {
-            Ok(Some(live.state.config))
-        } else {
-            Ok(None)
-        }
+        live.borrow_mut().paint_now();
+        Ok((hwnd, live))
     }
 }
 
@@ -12465,7 +12696,7 @@ fn write_win32_clipboard_text(owner: HWND, text: &str) -> bool {
     }
 }
 
-fn choose_color_win32(owner: HWND, initial: RgbaColor) -> Option<RgbaColor> {
+fn choose_color_win32(owner: HWND, initial: RgbaColor, style: DialogStyle) -> Option<RgbaColor> {
     let mut custom_colors = [COLORREF(0x00FFFFFF); 16];
     let init_ref = COLORREF(
         (initial.r as u32) | ((initial.g as u32) << 8) | ((initial.b as u32) << 16),
@@ -12475,7 +12706,7 @@ fn choose_color_win32(owner: HWND, initial: RgbaColor) -> Option<RgbaColor> {
         hwndOwner: owner,
         rgbResult: init_ref,
         lpCustColors: custom_colors.as_mut_ptr(),
-        Flags: CC_RGBINIT | CC_FULLOPEN,
+        Flags: if style == DialogStyle::Classic { CC_RGBINIT } else { CC_RGBINIT | CC_FULLOPEN },
         ..Default::default()
     };
     let ok = unsafe { ChooseColorW(&mut cc).as_bool() };
@@ -12714,6 +12945,39 @@ mod tests {
 
         restore_all_defaults(&mut cfg);
         assert!(modified_config_keys(&cfg).is_empty());
+    }
+
+    #[test]
+    fn running_capture_changes_merge_without_discarding_unsaved_settings() {
+        let previous = AppConfig::default();
+        let mut draft = previous.clone();
+        draft.screenshot.history_limit = 377;
+        draft.global_mouse.capture_and_pin = MouseChord::NONE;
+        let mut current = previous.clone();
+        current.system.floating_ball_pos = Some((-456, 78));
+        apply_toolbar_icon_size_px(&mut current, 31);
+        merge_runtime_changes(&mut draft, &previous, &current);
+        assert_eq!(draft.system.floating_ball_pos, Some((-456, 78)));
+        assert_eq!(draft.screenshot.toolbar_modules.icon_size_px, 31);
+        assert_eq!(draft.screenshot.history_limit, 377);
+        assert_eq!(draft.global_mouse.capture_and_pin, MouseChord::NONE);
+    }
+
+    #[test]
+    fn global_mouse_editor_rejects_clicks_and_duplicate_bindings_and_reports_no_bindings() {
+        let mut gm = GlobalMouseSettings::default();
+        assert_eq!(validate_global_gestures(&gm), Ok(3));
+        gm.capture_and_copy = parse_mouse_chord("Alt+滚轮");
+        assert!(validate_global_gestures(&gm).unwrap_err().contains("拖动"));
+        gm.capture_and_copy = gm.capture_and_pin;
+        assert!(validate_global_gestures(&gm).unwrap_err().contains("重复"));
+        gm.capture_and_copy = MouseChord::NONE;
+        gm.capture_and_pin = MouseChord::NONE;
+        gm.capture_and_copy_text = MouseChord::NONE;
+        assert_eq!(validate_global_gestures(&gm), Ok(0));
+        assert!(!crate::global_mouse::has_any_enabled_gesture(&gm));
+        gm.capture_formula = parse_mouse_chord("Win+左键单击");
+        assert!(!crate::global_mouse::has_any_enabled_gesture(&gm));
     }
 
     #[test]
@@ -12964,10 +13228,12 @@ mod tests {
     fn offline_preview_png_renders_150pct_hidpi_cleanly() {
         let tmp = std::env::temp_dir().join(format!("swiftpin_glass_preview_{}.png", uuid::Uuid::new_v4()));
         let cfg = AppConfig::default();
-        render_settings_preview_png(&cfg, &tmp, Some(true), 1).expect("render dark preview PNG");
-        let bytes = std::fs::read(&tmp).expect("read rendered PNG");
-        assert!(bytes.len() > 20_000, "PNG should contain rich rendered pixels");
-        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        for index in [1, 7, 10] {
+            render_settings_preview_png(&cfg, &tmp, Some(index != 7), index).expect("render settings preview PNG");
+            let bytes = std::fs::read(&tmp).expect("read rendered PNG");
+            assert!(bytes.len() > 20_000, "PNG should contain rich rendered pixels");
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        }
         let _ = std::fs::remove_file(&tmp);
     }
 

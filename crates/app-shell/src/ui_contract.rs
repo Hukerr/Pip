@@ -234,7 +234,9 @@ pub struct SettingsTabInfo {
 
 /// Host callbacks invoked interactively by the lazy Settings window.
 pub trait SettingsHost {
-    fn on_apply_config(&mut self, config: AppConfig);
+    fn global_mouse_status(&self) -> crate::global_mouse::GlobalMouseStatus;
+    fn restart_global_mouse(&mut self);
+    fn on_apply_config(&mut self, config: AppConfig) -> Result<(), String>;
     fn on_test_script(&mut self, code: &str) -> Result<String, String>;
     fn on_export_conf(&mut self, path: &Path) -> Result<PortableExportReport, SyncError>;
     fn on_import_conf(&mut self, path: &Path) -> Result<PortableImportReport, SyncError>;
@@ -285,7 +287,7 @@ pub trait SettingsHost {
 }
 
 // ============================================================================
-// 4. Lazy Utility / Pro Feature Windows Contract (`feature_windows.rs`)
+// 4. Lazy Utility Windows Contract (`feature_windows.rs`)
 // ============================================================================
 
 #[derive(Debug, Error)]

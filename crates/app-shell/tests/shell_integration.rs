@@ -366,6 +366,10 @@ fn disk_backed_history_preserves_editable_annotations_and_region_ring() {
     assert_eq!(reg_hist.step_prev(), Some(PhysicalRect::new(-500, -200, 300, 200)));
     assert_eq!(reg_hist.step_prev(), Some(PhysicalRect::new(0, 0, 100, 100)));
     assert_eq!(reg_hist.step_next(), Some(PhysicalRect::new(-500, -200, 300, 200)));
+    reg_hist.set_limit(1);
+    assert_eq!(reg_hist.len(), 1);
+    assert_eq!(reg_hist.step_prev(), Some(PhysicalRect::new(-500, -200, 300, 200)));
+    assert_eq!(RegionHistory::load(paths.regions_file.clone(), 100).len(), 1);
 
     // Auto-save 7-trigger matrix & path collision check
     let mut save_cfg = SaveSettings::default();

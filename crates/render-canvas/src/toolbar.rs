@@ -1426,7 +1426,7 @@ fn resolve_module_spec(
         ToolbarModuleId::AutoMosaic => ModuleButtonSpec {
             id,
             icon: ToolbarIconKind::ToolAutoMosaic,
-            tooltip: "自动隐私打码 [Pro] (Shift+[)",
+            tooltip: "自动隐私打码 (Shift+[)",
             command: ToolbarCommand::SelectTool(AnnotationToolKind::AutoMosaic),
             active: is_tool(AnnotationToolKind::AutoMosaic),
             enabled: true,
@@ -2703,7 +2703,7 @@ impl ToolbarLayout {
                     (
                         mosaic_fx_widths[3],
                         "擦除",
-                        "智能局部修复擦除 [Pro]",
+                        "智能局部修复擦除",
                         ToolbarCommand::SetMosaicEffect(3),
                         matches!(style.mosaic_effect, MosaicEffect::SmartErase),
                     ),

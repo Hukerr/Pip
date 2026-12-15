@@ -193,6 +193,8 @@ impl LiveSettingsWindow {
         self.state.shortcut_result = None;
         self.state.shortcut_error = None;
         if row.0 == ListId::ShortcutActions {
+            self.state.script_status_msg = SCRIPT_HINT.into();
+            self.state.script_status_tone = StatusTone::Neutral;
             self.state.selected_action_idx = row.1;
         }
         self.set_recording_hotkey(Some(row));
@@ -410,7 +412,6 @@ mod tests {
             renderer: None,
             pending_actions: VecDeque::new(),
             last_host_recording: false,
-            accepted: false,
             closed: false,
             tracking_mouse: false,
             reduced_motion: true,
@@ -427,6 +428,22 @@ mod tests {
             Some(DeferredAction::SaveShortcut(change)) => change,
             _ => panic!("expected immediate save"),
         }
+    }
+
+    #[test]
+    fn script_examples_create_distinct_editable_actions_even_after_deletion() {
+        let mut win = window(SettingsTabId::ScriptReference);
+        win.add_script_action(Some(1));
+        let index = win.state.selected_action_idx;
+        assert_eq!(win.state.active_tab, SettingsTabId::ShortcutsActions);
+        assert_eq!(win.state.get_input_value(InputId::ActionScriptCode), SCRIPT_EXAMPLES[1].2);
+        assert!(win.state.config.shortcuts.actions[index].show_in_tray_menu);
+        win.add_script_action(Some(0));
+        let id = win.state.config.shortcuts.actions[index + 1].id.clone();
+        win.state.config.shortcuts.actions.remove(index);
+        win.add_script_action(None);
+        assert_ne!(win.state.config.shortcuts.actions[index + 1].id, id);
+        assert_eq!(win.state.config.shortcuts.actions[index].id, id);
     }
 
     #[test]

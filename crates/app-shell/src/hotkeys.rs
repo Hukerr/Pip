@@ -398,7 +398,7 @@ impl MessageThread {
         tid != 0 && unsafe { PostThreadMessageW(tid, message, WPARAM(0), LPARAM(0)).is_ok() }
     }
 
-    fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         self.thread_id.load(Ordering::Acquire) != 0
             && self.join.as_ref().is_some_and(|thread| !thread.is_finished())
     }
@@ -667,6 +667,30 @@ impl HotkeyManager {
         self.ll_fallback.as_ref().is_some_and(|ll| ll.worker.is_running())
     }
 
+    pub fn print_screen_status(&self, settings: &ShortcutsAndActionsSettings) -> (bool, String) {
+        let prtsc = parse_hotkey("PrtSc");
+        let binding = self.id_to_action.iter()
+            .find(|(_, action)| action.hotkey.as_deref().and_then(parse_hotkey) == prtsc);
+        let windows_enabled = query_win11_prtsc_snipping_enabled();
+        let status = if self.disabled {
+            "全局快捷键已暂停".into()
+        } else if let Some((id, action)) = binding {
+            let label = builtin_action_display_name(&action.id).unwrap_or(&action.name);
+            if self.register_ids.contains(id) || self.is_ll_fallback_active() {
+                format!("已绑定「{label}」")
+            } else {
+                "监听线程已停止，点击「应用」重新注册".into()
+            }
+        } else if !settings.intercept_print_screen {
+            "接管已关闭".into()
+        } else if settings.actions.iter().any(|action| action.hotkey.as_deref().and_then(parse_hotkey) == prtsc) {
+            "注册失败，请检查其他应用的按键占用".into()
+        } else {
+            "当前未绑定，请在上方为截图动作设置 PrtSc".into()
+        };
+        (windows_enabled, status)
+    }
+
     pub fn hotkey_id_for_action(&self, action_id: &str) -> Option<i32> {
         self.id_to_action
             .iter()
@@ -728,6 +752,10 @@ impl HotkeyManager {
         let mut win11_claims_prtsc = None;
 
         for action in &settings.actions {
+            // Pausing must release the native registrations to other applications.
+            if self.disabled && action.id != "disable_hotkeys" {
+                continue;
+            }
             let Some(hk_str) = action.hotkey.as_deref().map(str::trim).filter(|s| !s.is_empty())
             else {
                 continue;
@@ -803,7 +831,8 @@ impl HotkeyManager {
                     report.registered += 1;
                     report.ll_fallback_count += 1;
                 }
-                ll.set_disabled(self.disabled);
+                // When paused, only the shortcut that resumes input is registered.
+                ll.set_disabled(false);
             } else {
                 for (_, action, spec) in ll_candidates {
                     report.conflicts.push((action.id, spec));
@@ -913,6 +942,13 @@ impl CopyMacroGuard {
         }
         self.last_mouse_up
             .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(180))
+    }
+
+    /// Only the physical Ctrl+C binding is a candidate for a selection macro.
+    /// Copying a screenshot is an output action, regardless of its trigger.
+    pub fn should_ignore_hotkey(&self, key: Option<&str>, enabled: bool, now: Instant) -> bool {
+        self.should_ignore_synthetic_copy(enabled, now)
+            && key.and_then(parse_hotkey) == parse_hotkey("Ctrl+C")
     }
 }
 
@@ -1071,6 +1107,10 @@ mod tests {
         let mut guard = CopyMacroGuard::default();
         let t0 = Instant::now();
         guard.record_mouse_up(t0);
+        assert!(guard.should_ignore_hotkey(Some("Ctrl+C"), true, t0));
+        assert!(!guard.should_ignore_hotkey(Some("Ctrl+Alt+1"), true, t0));
+        assert!(!guard.should_ignore_hotkey(Some("PrtSc"), true, t0));
+        assert!(!guard.should_ignore_hotkey(None, true, t0));
         assert!(guard.should_ignore_synthetic_copy(true, t0 + Duration::from_millis(50)));
         assert!(!guard.should_ignore_synthetic_copy(false, t0 + Duration::from_millis(50)));
         assert!(!guard.should_ignore_synthetic_copy(true, t0 + Duration::from_millis(300)));

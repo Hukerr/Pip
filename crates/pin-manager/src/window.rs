@@ -3295,6 +3295,42 @@ pub fn pump_pin_hwnds_nonblocking(hwnds: &[isize]) {
 /// (called automatically by `PinManager::pump_native_messages`).
 pub fn pump_pin_messages_nonblocking() {}
 
+pub(crate) fn initial_pin_rect(
+    rect: PhysicalRect,
+    placement: core_types::config::PinPlacement,
+) -> PhysicalRect {
+    use core_types::config::PinPlacement;
+    let point = match placement {
+        PinPlacement::AtCapturePosition => return rect,
+        PinPlacement::PrimaryMonitorCenter => PhysicalPoint::new(0, 0),
+        PinPlacement::AtCursor | PinPlacement::CursorMonitorCenter => {
+            query_cursor_pos().unwrap_or(rect.origin())
+        }
+    };
+    if placement == PinPlacement::AtCursor {
+        return PhysicalRect::new(point.x, point.y, rect.width, rect.height);
+    }
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        };
+        let monitor = MonitorFromPoint(POINT { x: point.x, y: point.y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let work = info.rcWork;
+            let x = work.left + (work.right - work.left - rect.width as i32).max(0) / 2;
+            let y = work.top + (work.bottom - work.top - rect.height as i32).max(0) / 2;
+            return PhysicalRect::new(x, y, rect.width, rect.height);
+        }
+    }
+    rect
+}
+
 /// Query the current desktop cursor position in physical virtual-screen coordinates.
 pub fn query_cursor_pos() -> Option<PhysicalPoint> {
     #[cfg(target_os = "windows")]

@@ -53,6 +53,43 @@ const CMD_CHECK_UPDATES: u32 = 2019;
 const CMD_SWITCH_GROUP_BASE: u32 = 3000;
 const CMD_CUSTOM_ACTION_BASE: u32 = 5000;
 
+// Fixed menu slots retain the native action unless the user has edited its script.
+const BUILTIN_SLOTS: &[(u32, &str)] = &[
+    (CMD_SCREENSHOT, "screenshot"),
+    (CMD_CUSTOM_SHOT, "custom_delay_shot"),
+    (CMD_RECORD, "toggle_record"),
+    (CMD_PIN_CLIPBOARD, "pin_clipboard"),
+    (CMD_RESTORE_PIN, "restore_pin"),
+    (CMD_SWITCH_GROUP_CYCLE, "switch_pin_group"),
+    (CMD_HIDE_SHOW_PINS, "toggle_hide_all_pins"),
+    (CMD_CLOSE_ALL_PINS, "close_all_pins"),
+    (CMD_TOGGLE_DISABLE_HOTKEYS, "disable_hotkeys"),
+];
+
+fn builtin_slot(
+    state: &TrayMenuState,
+    defaults: &ShortcutsAndActionsSettings,
+    command: u32,
+) -> Option<u32> {
+    let (_, id) = BUILTIN_SLOTS.iter().find(|(slot, _)| *slot == command)?;
+    let Some((idx, entry)) = state.shortcuts.actions.iter().enumerate()
+        .find(|(_, action)| action.id == *id) else {
+        return Some(command);
+    };
+    if command == CMD_TOGGLE_DISABLE_HOTKEYS && state.hotkeys_disabled {
+        return Some(command);
+    }
+    if !entry.show_in_tray_menu {
+        return None;
+    }
+    let default = defaults.actions.iter().find(|action| action.id == *id)?;
+    if entry.script_code != default.script_code {
+        Some(CMD_CUSTOM_ACTION_BASE + idx as u32)
+    } else {
+        Some(command)
+    }
+}
+
 /// Context passed when building the dynamic tray popup menu.
 #[derive(Debug, Clone)]
 pub struct TrayMenuState {
@@ -263,17 +300,26 @@ impl TrayIcon {
                     None => label.to_string(),
                 }
             };
+            let defaults = ShortcutsAndActionsSettings::default();
+            let append_action = |command, flags, label: &str| {
+                if let Some(id) = builtin_slot(state, &defaults, command) {
+                    append(hmenu, flags, id as usize, label);
+                }
+            };
 
-            let shot_label = match (hk("screenshot"), hk("capture_prtsc")) {
+            let quick_key = hk("capture_prtsc").filter(|key| {
+                state.shortcuts.intercept_print_screen
+                    || !crate::hotkeys::parse_hotkey(key).is_some_and(|key| key.vk == 0x2C)
+            });
+            let shot_label = match (hk("screenshot"), quick_key) {
                 (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => format!("截图\t{a} / {b}"),
                 (Some(a), _) | (None, Some(a)) => format!("截图\t{a}"),
                 (None, None) => "截图".to_string(),
             };
-            append(hmenu, MF_STRING, CMD_SCREENSHOT as usize, &shot_label);
-            append(
-                hmenu,
+            append_action(CMD_SCREENSHOT, MF_STRING, &shot_label);
+            append_action(
+                CMD_CUSTOM_SHOT,
                 MF_STRING,
-                CMD_CUSTOM_SHOT as usize,
                 &with_hk("自定义 / 延时截图", "custom_delay_shot"),
             );
             append(
@@ -290,25 +336,22 @@ impl TrayIcon {
                 Some(k) => format!("录屏\t{k}"),
                 None => "录屏".to_string(),
             };
-            append(hmenu, MF_STRING, CMD_RECORD as usize, &rec_label);
+            append_action(CMD_RECORD, MF_STRING, &rec_label);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
-            append(
-                hmenu,
+            append_action(
+                CMD_PIN_CLIPBOARD,
                 MF_STRING,
-                CMD_PIN_CLIPBOARD as usize,
                 &with_hk("贴图", "pin_clipboard"),
             );
-            append(
-                hmenu,
+            append_action(
+                CMD_RESTORE_PIN,
                 MF_STRING,
-                CMD_RESTORE_PIN as usize,
                 &with_hk("恢复上次关闭的贴图", "restore_pin"),
             );
-            append(
-                hmenu,
+            append_action(
+                CMD_SWITCH_GROUP_CYCLE,
                 MF_STRING,
-                CMD_SWITCH_GROUP_CYCLE as usize,
                 &with_hk("切换贴图分组", "switch_pin_group"),
             );
 
@@ -343,27 +386,25 @@ impl TrayIcon {
             } else {
                 "隐藏所有贴图"
             };
-            append(
-                hmenu,
+            append_action(
+                CMD_HIDE_SHOW_PINS,
                 MF_STRING,
-                CMD_HIDE_SHOW_PINS as usize,
                 &with_hk(hide_base, "toggle_hide_all_pins"),
             );
-            append(
-                hmenu,
+            append_action(
+                CMD_CLOSE_ALL_PINS,
                 MF_STRING,
-                CMD_CLOSE_ALL_PINS as usize,
                 &with_hk("关闭所有贴图", "close_all_pins"),
             );
             append(hmenu, MF_STRING, CMD_OPEN_STITCH as usize, "打开拼图窗口");
 
-            // Custom user actions marked `show_in_tray_menu = true`
+            // Include optional built-ins (e.g. screenshot and copy) in the same list.
             let custom_items: Vec<(usize, &core_types::config::ActionShortcutEntry)> = state
                 .shortcuts
                 .actions
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| !a.builtin && a.show_in_tray_menu)
+                .filter(|(_, a)| a.show_in_tray_menu && !BUILTIN_SLOTS.iter().any(|(_, id)| a.id == *id))
                 .collect();
             if !custom_items.is_empty() {
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -388,16 +429,15 @@ impl TrayIcon {
                 CMD_TOGGLE_FLOATING_BALL as usize,
                 "桌面悬浮球 / 工具栏",
             );
-            append(
-                hmenu,
+            append_action(
+                CMD_TOGGLE_DISABLE_HOTKEYS,
                 MF_STRING
                     | if state.hotkeys_disabled {
                         MF_CHECKED
                     } else {
                         MF_UNCHECKED
                     },
-                CMD_TOGGLE_DISABLE_HOTKEYS as usize,
-                &with_hk("禁用全局快捷键", "disable_hotkeys"),
+                &with_hk("暂停全局快捷键和鼠标手势", "disable_hotkeys"),
             );
 
             // Clear History submenu
@@ -657,7 +697,7 @@ mod tests {
         assert_eq!(DEFAULT_TRAY_TOOLTIP, "Pip 点影");
         assert_eq!(TOAST_TITLE_DEFAULT, "点影 Pip");
 
-        let state = TrayMenuState {
+        let mut state = TrayMenuState {
             groups: Vec::new(),
             active_group_id: 1,
             hotkeys_disabled: false,
@@ -678,5 +718,15 @@ mod tests {
             map_menu_cmd(CMD_EXIT, &state),
             Some(TrayMenuAction::Command(AppCommand::Quit))
         );
+        let defaults = ShortcutsAndActionsSettings::default();
+        assert_eq!(builtin_slot(&state, &defaults, CMD_SCREENSHOT), Some(CMD_SCREENSHOT));
+        let entry = state.shortcuts.actions.iter_mut().find(|action| action.id == "screenshot").unwrap();
+        entry.show_in_tray_menu = false;
+        assert_eq!(builtin_slot(&state, &defaults, CMD_SCREENSHOT), None);
+        let entry = state.shortcuts.actions.iter_mut().find(|action| action.id == "screenshot").unwrap();
+        entry.show_in_tray_menu = true;
+        entry.script_code = "swiftpin.screenShotAndPin()".into();
+        let id = builtin_slot(&state, &defaults, CMD_SCREENSHOT).unwrap();
+        assert_eq!(map_menu_cmd(id, &state), Some(TrayMenuAction::RunCustomScript("swiftpin.screenShotAndPin()".into())));
     }
 }

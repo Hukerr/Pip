@@ -1,4 +1,4 @@
-//! `[PRO/PAID]` Global Mouse Gestures (`settings/global-mouse` — 10 drag-to-capture gestures).
+//! Global Mouse Gestures (`settings/global-mouse` — 10 drag-to-capture gestures).
 //!
 //! - Installs `WH_MOUSE_LL` only when a gesture is enabled and global shortcuts are active.
 //! - The hook thread owns its bindings and drag state. Idle moves skip key queries and
@@ -71,13 +71,25 @@ pub struct GlobalGestureEvent {
     pub show_dim_mask: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GlobalMouseStatus {
+    Listening,
+    Paused,
+    Unbound,
+    Failed(String),
+}
+
+pub fn is_drag_trigger(trigger: MouseTrigger) -> bool {
+    encode_trigger(trigger) != 0
+}
+
 /// Pure, unit-testable mapping from `(GlobalMouseSettings, ModifierKeys, MouseTrigger)` -> `ShotAction`.
 pub fn match_global_gesture(
     settings: &GlobalMouseSettings,
     mods: ModifierKeys,
     trigger: MouseTrigger,
 ) -> Option<ShotAction> {
-    if !has_any_modifier(mods) || trigger == MouseTrigger::None {
+    if !has_any_modifier(mods) || !is_drag_trigger(trigger) {
         return None;
     }
     let chord = MouseChord {
@@ -133,7 +145,7 @@ pub fn global_gesture_action_label(action: ShotAction) -> &'static str {
 pub fn has_any_enabled_gesture(settings: &GlobalMouseSettings) -> bool {
     gesture_bindings(settings)
         .iter()
-        .any(|(c, _)| c.trigger != MouseTrigger::None && has_any_modifier(c.modifiers))
+        .any(|(c, _)| is_drag_trigger(c.trigger) && has_any_modifier(c.modifiers))
 }
 
 fn has_any_modifier(m: ModifierKeys) -> bool {
@@ -423,9 +435,12 @@ impl AtomicDragMailbox {
             return None;
         }
         let cancelled = self.cancelled.load(Ordering::Acquire);
-        let exceeded = self.exceeded_threshold.load(Ordering::Acquire);
         let used_win = self.used_win_key.load(Ordering::Acquire);
         let start = unpack_point(self.start_xy.load(Ordering::Acquire));
+        // A short, fast drag can finish before Windows delivers an intermediate move.
+        let exceeded = self.exceeded_threshold.load(Ordering::Acquire)
+            || end_pt.x.abs_diff(start.x) >= DRAG_THRESHOLD_PX as u32
+            || end_pt.y.abs_diff(start.y) >= DRAG_THRESHOLD_PX as u32;
         let action = decode_gesture_action(self.action.load(Ordering::Acquire));
         let show_dim_mask = self.show_dim_mask.load(Ordering::Acquire);
 
@@ -510,12 +525,13 @@ struct ButtonBindings {
 
 struct GestureBindings {
     buttons: [ButtonBindings; 6],
+    disable_in_fullscreen_games: bool,
     show_dim_mask: bool,
     ignore_apps: Vec<String>,
 }
 
 impl GestureBindings {
-    fn new(settings: GlobalMouseSettings) -> Self {
+    fn new(settings: GlobalMouseSettings, disable_in_fullscreen_games: bool) -> Self {
         let mut buttons: [ButtonBindings; 6] = Default::default();
         for (chord, action) in gesture_bindings(&settings) {
             let button = encode_trigger(chord.trigger);
@@ -528,6 +544,7 @@ impl GestureBindings {
         }
         Self {
             buttons,
+            disable_in_fullscreen_games,
             show_dim_mask: settings.show_dim_mask,
             ignore_apps: settings.ignore_apps,
         }
@@ -566,6 +583,7 @@ fn modifier_index(mods: ModifierKeys) -> usize {
 
 struct MouseHookState {
     bindings: RefCell<GestureBindings>,
+    in_modal: Arc<AtomicBool>,
     mailbox: Arc<AtomicDragMailbox>,
     notify_hwnd: isize,
     tx: Sender<GlobalGestureEvent>,
@@ -581,7 +599,7 @@ static MARQUEE_CLASSES: OnceLock<Result<(), String>> = OnceLock::new();
 /// Rust drops the fields in declaration order, including on explicit `stop`.
 pub struct GlobalMouseHook {
     hook: MessageThread,
-    _ui: MessageThread,
+    ui: MessageThread,
     rx: Receiver<GlobalGestureEvent>,
     settings_tx: Sender<GestureBindings>,
 }
@@ -592,6 +610,15 @@ impl GlobalMouseHook {
     pub fn start_if_needed(
         settings: GlobalMouseSettings,
         notify_hwnd: HWND,
+    ) -> Result<Option<Self>, String> {
+        Self::start_for_shell(settings, notify_hwnd, true, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn start_for_shell(
+        settings: GlobalMouseSettings,
+        notify_hwnd: HWND,
+        disable_in_fullscreen_games: bool,
+        in_modal: Arc<AtomicBool>,
     ) -> Result<Option<Self>, String> {
         if !has_any_enabled_gesture(&settings) {
             return Ok(None);
@@ -610,7 +637,8 @@ impl GlobalMouseHook {
         )?;
 
         let state = MouseHookState {
-            bindings: RefCell::new(GestureBindings::new(settings)),
+            bindings: RefCell::new(GestureBindings::new(settings, disable_in_fullscreen_games)),
+            in_modal,
             mailbox,
             notify_hwnd: notify_hwnd.0 as isize,
             tx,
@@ -654,16 +682,24 @@ impl GlobalMouseHook {
 
         Ok(Some(Self {
             hook,
-            _ui: ui,
+            ui,
             rx,
             settings_tx,
         }))
     }
 
+    pub fn is_running(&self) -> bool {
+        self.hook.is_running() && self.ui.is_running()
+    }
+
     pub fn update_settings(&self, settings: GlobalMouseSettings) {
-        if self.settings_tx.send(GestureBindings::new(settings)).is_ok() {
-            self.hook.post(WM_MOUSE_SETTINGS);
-        }
+        self.update_for_shell(settings, true);
+    }
+
+    pub fn update_for_shell(&self, settings: GlobalMouseSettings, disable_in_fullscreen_games: bool) -> bool {
+        self.is_running()
+            && self.settings_tx.send(GestureBindings::new(settings, disable_in_fullscreen_games)).is_ok()
+            && self.hook.post(WM_MOUSE_SETTINGS)
     }
 
     pub fn drain_events(&self) -> Vec<GlobalGestureEvent> {
@@ -1396,6 +1432,9 @@ impl MouseHookState {
     fn handle_button(&self, msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
         let pt = PhysicalPoint::new(info.pt.x, info.pt.y);
         if let Some(trigger) = up_trigger_for_msg(msg, info.mouseData) {
+            if self.in_modal.load(Ordering::Acquire) || key_down(VK_ESCAPE) {
+                self.mailbox.cancel_drag();
+            }
             let Some((event, suppress_win)) = self.mailbox.finish_drag_if_matching(trigger, pt)
             else {
                 return false;
@@ -1424,7 +1463,7 @@ impl MouseHookState {
         };
         // Preserve the first swallowed press until its own release. A second
         // button during a drag must not overwrite the active gesture.
-        if self.mailbox.active.load(Ordering::Relaxed) {
+        if self.mailbox.active.load(Ordering::Relaxed) || self.in_modal.load(Ordering::Acquire) {
             return false;
         }
         let bindings = self.bindings.borrow();
@@ -1432,7 +1471,7 @@ impl MouseHookState {
             return false;
         };
         // Both checks must precede swallowing the down, and only run for an exact chord.
-        if is_fullscreen_game_active() {
+        if bindings.disable_in_fullscreen_games && is_fullscreen_game_active() {
             return false;
         }
         if !bindings.ignore_apps.is_empty() {
@@ -1467,7 +1506,9 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 WM_MOUSEMOVE => {
                     let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
                     let pt = PhysicalPoint::new(info.pt.x, info.pt.y);
-                    mailbox.on_mouse_move_lockfree(pt, || key_down(VK_ESCAPE));
+                    mailbox.on_mouse_move_lockfree(pt, || {
+                        state.in_modal.load(Ordering::Acquire) || key_down(VK_ESCAPE)
+                    });
                     return false;
                 }
                 WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
@@ -1538,9 +1579,62 @@ mod tests {
     }
 
     #[test]
+    fn hook_and_marquee_start_update_and_stop_while_input_is_suspended() {
+        let settings = GlobalMouseSettings::default();
+        let busy = Arc::new(AtomicBool::new(true));
+        let hook = GlobalMouseHook::start_for_shell(settings.clone(), HWND::default(), false, busy)
+            .unwrap().unwrap();
+        assert!(hook.is_running());
+        assert!(hook.update_for_shell(settings, true));
+        assert!(hook.drain_events().is_empty());
+        hook.stop();
+    }
+
+    #[test]
+    fn all_ten_gestures_route_including_side_buttons_and_fast_releases() {
+        let settings = GlobalMouseSettings {
+            capture_and_quick_save: MouseChord::new(true, false, false, false, MouseTrigger::X1Drag),
+            capture_and_translate: MouseChord::new(true, false, false, false, MouseTrigger::X2Drag),
+            capture_and_edit: MouseChord::new(true, false, false, false, MouseTrigger::LeftDrag),
+            capture_and_save: MouseChord::new(true, false, false, false, MouseTrigger::MiddleDrag),
+            capture_long_shot: MouseChord::new(true, false, false, false, MouseTrigger::RightDrag),
+            capture_gif: MouseChord::new(false, true, false, false, MouseTrigger::X1Drag),
+            capture_formula: MouseChord::new(false, true, false, false, MouseTrigger::X2Drag),
+            ..Default::default()
+        };
+        let bindings = GestureBindings::new(settings.clone(), false);
+        let mailbox = AtomicDragMailbox::new();
+        for (chord, expected) in gesture_bindings(&settings) {
+            let (down, up, data) = match chord.trigger {
+                MouseTrigger::LeftDrag => (WM_LBUTTONDOWN, WM_LBUTTONUP, 0),
+                MouseTrigger::MiddleDrag => (WM_MBUTTONDOWN, WM_MBUTTONUP, 0),
+                MouseTrigger::RightDrag => (WM_RBUTTONDOWN, WM_RBUTTONUP, 0),
+                MouseTrigger::X1Drag => (WM_XBUTTONDOWN, WM_XBUTTONUP, 1 << 16),
+                MouseTrigger::X2Drag => (WM_XBUTTONDOWN, WM_XBUTTONUP, 2 << 16),
+                _ => panic!("unexpected drag"),
+            };
+            let trigger = down_trigger_for_msg(down, data).unwrap();
+            let (action, win) = bindings.lookup(trigger, |vk| match vk {
+                VK_LWIN => chord.modifiers.win,
+                VK_CONTROL => chord.modifiers.ctrl,
+                VK_SHIFT => chord.modifiers.shift,
+                _ => false,
+            }).unwrap();
+            mailbox.begin_drag(trigger, action, PhysicalPoint::new(45, 55), win, false);
+            let (event, _) = mailbox.finish_drag_if_matching(
+                up_trigger_for_msg(up, data).unwrap(),
+                PhysicalPoint::new(-25, 15),
+            ).unwrap();
+            let event = event.unwrap();
+            assert_eq!(event.action, expected);
+            assert_eq!(event.rect, PhysicalRect::new(-25, 15, 70, 40));
+        }
+    }
+
+    #[test]
     fn cached_buttons_match_default_chords_and_ignore_idle_motion() {
         let settings = GlobalMouseSettings::default();
-        let bindings = GestureBindings::new(settings.clone());
+        let bindings = GestureBindings::new(settings.clone(), true);
         for trigger in [MouseTrigger::LeftDrag, MouseTrigger::MiddleDrag, MouseTrigger::RightDrag] {
             for bits in 0..16 {
                 let mods = ModifierKeys {

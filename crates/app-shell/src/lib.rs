@@ -1,7 +1,7 @@
 //! SwiftPin (`瞬贴`) Application Shell Library.
 //!
 //! Exposes all core shell modules alongside the JS scripting engine, portable/cloud config sync,
-//! 13-tab lazy Settings UI, and 9 lazy utility/Pro feature windows.
+//! 13-tab lazy Settings UI, and 9 lazy utility windows.
 
 pub mod clipboard;
 mod dialog_style;

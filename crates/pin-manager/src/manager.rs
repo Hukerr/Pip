@@ -29,7 +29,7 @@ use crate::window::{
     TIMER_ID_LIVE_POLL, TIMER_ID_ZOOM_SHARPEN,
 };
 use core_types::config::{
-    BuiltInShortcutsConfig, MouseButtonKind, PinExportImageVariant, PinMouseAction,
+    BuiltInShortcutsConfig, DuplicatePinPolicy, MouseButtonKind, PinExportImageVariant, PinMouseAction,
     PinMouseBindings, PinRestoreOrder, PinSettings,
 };
 use core_types::{
@@ -141,6 +141,7 @@ enum ActivePointerAction {
 }
 
 /// Cached payload preserved alongside a closed `PinHistoryEntry` for instant `Ctrl+3` restore.
+#[derive(Clone)]
 struct HistoryPayload {
     base_frame: Option<BgraFrame>,
     ocr: Option<OcrResult>,
@@ -686,6 +687,11 @@ impl PinManager {
         mut live_bridge: Option<LiveWindowBridge>,
         file_layout: Option<FilePinCardLayout>,
     ) -> Result<PinId, PinError> {
+        let rect = if self.mode == PinRuntimeMode::NativeWin32 {
+            crate::window::initial_pin_rect(rect, self.settings.placement)
+        } else {
+            rect
+        };
         let id = self.next_pin_id;
         self.next_pin_id += 1;
         let now = self.next_timestamp_ms();
@@ -916,19 +922,49 @@ impl PinManager {
                 .map(|(idx, _)| idx)?,
         };
 
-        let mut entry = hist.remove(pick_idx);
-        entry.pin.closed_at_ms = None;
-        entry.pin.hidden = false;
-        entry.pin.group_id = gid;
-        let pin_id = entry.pin.id;
-        let payload = self.history_payloads.remove(&pin_id);
+        self.restore_history_index(pick_idx)
+    }
 
-        if self.rehydrate_pin(entry.pin, payload, None).is_ok() {
-            self.focused_pin = Some(pin_id);
-            Some(pin_id)
-        } else {
-            None
+    /// A repeated paste of the same clipboard entry may target an existing pin,
+    /// or that exact pin in the current group's history.
+    pub fn reuse_clipboard_pin(&mut self, id: PinId) -> bool {
+        let policy = self.settings.duplicate_policy;
+        if policy == DuplicatePinPolicy::CreateDuplicate {
+            return false;
         }
+        if let Some(pin) = self.pin_state(id) {
+            if pin.group_id != self.active_group_id {
+                return false;
+            }
+            if policy != DuplicatePinPolicy::None {
+                self.show_pin(id);
+                self.set_focused_pin(Some(id));
+                self.pins[&id].native_window.focus();
+            }
+            return true;
+        }
+        if policy == DuplicatePinPolicy::RestoreFromHistory
+            && let Some(index) = self.history_for_group(self.active_group_id)
+                .iter().position(|entry| entry.pin.id == id)
+        {
+            return self.restore_history_index(index).is_some();
+        }
+        false
+    }
+
+    fn restore_history_index(&mut self, index: usize) -> Option<PinId> {
+        let gid = self.active_group_id;
+        let mut pin = self.group_history.get(&gid)?.get(index)?.pin.clone();
+        pin.closed_at_ms = None;
+        pin.hidden = false;
+        pin.group_id = gid;
+        let pin_id = pin.id;
+        let payload = self.history_payloads.get(&pin_id).cloned();
+        self.rehydrate_pin(pin, payload, None).ok()?;
+        self.group_history.get_mut(&gid)?.remove(index);
+        self.history_payloads.remove(&pin_id);
+        self.focused_pin = Some(pin_id);
+        Some(pin_id)
     }
 
     /// Close all active pins (moving persistable pins into their respective group histories).

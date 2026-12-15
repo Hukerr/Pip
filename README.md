@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/Cold%20Start-~14%20ms-22c55e?style=flat-square&labelColor=0f1624" alt="Cold Start ~14 ms" />
   <img src="https://img.shields.io/badge/GPU%20Overlay-0.11--0.13%20ms%2Fframe-8b5cf6?style=flat-square&labelColor=0f1624" alt="GPU Overlay 0.11-0.13 ms/frame" />
   <img src="https://img.shields.io/badge/Idle%20Heavy%20DLLs-0-6366f1?style=flat-square&labelColor=0f1624" alt="0 Heavy DLLs at Idle" />
-  <img src="https://img.shields.io/badge/Tests-280%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="280 Tests Passed" />
+  <img src="https://img.shields.io/badge/Tests-291%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="291 Tests Passed" />
   <a href="./LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-475569?style=flat-square&labelColor=0f1624" alt="License MIT/Apache-2.0" /></a>
 </p>
 
@@ -45,7 +45,7 @@
 <br />
 
 > **单个原生 `.exe`（`12.20 MB`），零 Qt / 零 Electron / 零 WebView2 / 零外部 FFmpeg 依赖。**  
-> 基于 **Rust 2024 + Win32 / Direct3D 11 / DXGI / Direct2D 1.1 / DirectWrite / DirectComposition / Media Foundation / WASAPI / WinRT OCR** 深度构建，日常驻留系统托盘仅占 **`72 KB` 工作集 / `1.93 MB` 私有内存**，冷启动 **`< 18 ms`**，空闲重型 DLL 数为 **`0`**（含 `winhttp.dll`）；**v0.3.2** 正式启用全新 **Pip（点影）** 品牌与「燕尾一剪」多分辨率原生矢量图标，全面升级**跨机/多显卡截图帧调度与 HDR 响应、截图性能诊断、快捷键点击即录、现代预览保存窗口与多屏高 DPI 自适应**，并集成**原生 GitHub Releases 自动/手动在线更新引擎**、截图悬浮栏醒目**红色 `×` 一键关闭**、**双模式马赛克 / 高斯模糊**与**智能固定侧栏/页脚自适应长截图引擎**，**100% 开源免费**解锁全部高级能力。
+> 基于 **Rust 2024 + Win32 / Direct3D 11 / DXGI / Direct2D 1.1 / DirectWrite / DirectComposition / Media Foundation / WASAPI / WinRT OCR** 深度构建，日常驻留系统托盘仅占 **`72 KB` 工作集 / `1.93 MB` 私有内存**，冷启动 **`< 18 ms`**，空闲重型 DLL 数为 **`0`**（含 `winhttp.dll`）；**v0.3.2** 正式启用全新 **Pip（点影）** 品牌与「燕尾一剪」多分辨率原生矢量图标，全面升级**跨机/多显卡截图帧调度与 HDR 响应、截图性能诊断、快捷键点击即录、现代预览保存窗口与多屏高 DPI 自适应**，并集成**原生 GitHub Releases 自动/手动在线更新引擎**、截图悬浮栏醒目**红色 `×` 一键关闭**、**双模式马赛克 / 高斯模糊**与**智能固定侧栏/页脚自适应长截图引擎**，**全部功能免费开源**。
 
 <br />
 
@@ -161,7 +161,7 @@ Pip（点影）采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光�
 | **纯 GPU Direct2D 1.1 标注帧耗时 (`--bench-capture`)** | **`0.11 – 0.13 ms/帧`** | `< 1 ms/帧` | DirectFlip (`DXGI_ALPHA_MODE_IGNORE`) + Frame 0 先画后显 + 单次合并 `DComp::Commit()` + 零克隆零延迟笔尖，空闲 **0% GPU** |
 | **5 屏流水线暖态重捕 & 停泊释放** | **二次 5 屏暖态 `43.16 – 56.03 ms`**；停泊释放 **`2.88 – 3.31 ms`** | `< 60 ms` / `< 5 ms` | 较 v0.2.0 (`104.64 ms`) 再提速 **~2×**（单光标屏 `5–8 ms`）；非阻塞 `AcquireNextFrame(0)` + 复用热 D3D11 设备并发 WGC 回退 |
 | **1080p `Enter` 极速复制耗时 (`fast_dibv5_copy_prep_ms`)** | **`2.12 ms`**（后台 Fast PNG 编码 `6.35 – 6.85 ms`） | `< 5 ms` | 主线程零拷贝行写入 `CF_DIBV5`，历史与自动保存全异步落盘 |
-| **全工作区自动化测试** | **`280 / 280` 全部通过（`0` warnings）** | 零警告全绿 | 覆盖 7 个 Crate 的单元测试、NIST SHA-256 / 环回更新测试、双模式马赛克、智能长截图与 Win32 集成测试 |
+| **全工作区自动化测试** | **`291 / 291` 全部通过** | 零警告全绿 | 覆盖 7 个 Crate，包括设置窗口与快捷键并用、全局鼠标手势、脚本动作、截图、贴图、OCR、录屏和更新测试 |
 
 ### 横向资源占用对比
 
@@ -193,7 +193,7 @@ Pip（点影）采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光�
 <a id="features"></a>
 ## ✨ 全功能清单（100% 开源免费）
 
-Pip（点影）完整内置并解锁了现代截图生产力工具的全部核心能力与全部 **16 项 Pro 级高级特性**，无登录弹窗、无会员限制、无功能阉割：
+Pip（点影）的全部功能均可免费使用。
 
 <table>
   <tr>
@@ -269,7 +269,7 @@ Pip（点影）完整内置并解锁了现代截图生产力工具的全部核�
 </table>
 
 <details>
-<summary><strong>📋 点击展开：全部 16 项 Pro 级高级能力内置实现对照表（100% 开源免费，零付费墙）</strong></summary>
+<summary><strong>📋 查看各项功能的实现方式及联网需求</strong></summary>
 
 <br />
 
@@ -321,6 +321,10 @@ Pip（点影）完整内置并解锁了现代截图生产力工具的全部核�
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> / <kbd>Enter</kbd> | 贴图到桌面 / 复制并完成 | <kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | 现代保存窗口 / 快速保存 |
 | <kbd>F5</kbd> / <kbd>`</kbd> / <kbd>Space</kbd> | 刷新画面 / 显隐鼠标指针 / 显隐工具栏 | <kbd>,</kbd> / <kbd>.</kbd> / <kbd>R</kbd> | 截图历史前后回溯 / 选区历史恢复 |
 
+### 设置或识别窗口打开时截图
+
+设置、文字识别、翻译、表格、公式和文档识别窗口打开时，可以继续使用已绑定的截图快捷键、全局鼠标手势、托盘菜单和悬浮球。录制新快捷键时，按 `Esc` 即可结束录入。已打开的截图选区可以按 `Enter` 或双击确认，执行启动时指定的贴图、文字识别、长截图或录屏等动作。`Ctrl+C` 直接复制图像。
+
 ### 贴图交互 & 全局鼠标手势
 
 - **贴图窗口操作**：滚轮缩放 · <kbd>Alt</kbd>+滚轮 精细缩放 · <kbd>Ctrl</kbd>+滚轮 调透明度 · 中键重置 · <kbd>1</kbd>–<kbd>8</kbd>/<kbd>0</kbd> 旋转/翻转/灰度/反色/亮度 · <kbd>Space</kbd> 二次标注 · <kbd>R</kbd> 缩略图 ROI 模式 · <kbd>L</kbd> 锁定 · <kbd>T</kbd> 置顶 · <kbd>E</kbd> 切换划选 OCR 文字 · <kbd>Ctrl</kbd>+<kbd>D</kbd> 永久销毁 · <kbd>Ctrl</kbd>+单击 多选自动对齐 · 快速摇晃隐藏其他贴图。
@@ -328,6 +332,12 @@ Pip（点影）完整内置并解锁了现代截图生产力工具的全部核�
   - <kbd>Win</kbd> + **左键拖动**：框选并直接**贴图**
   - <kbd>Win</kbd> + **中键拖动**：框选并直接**复制**
   - <kbd>Win</kbd> + **右键拖动**：框选并**离线 OCR 识别复制文字**
+
+按住修饰键后再拖动鼠标，松开鼠标执行。中键是按住滚轮。进入「设置 → 全局鼠标」查看监听状态，点击输入框选择组合，点「应用」后即可试用。托盘菜单里的全局快捷键开关同时控制鼠标手势。
+
+### 脚本怎么用
+
+脚本可以把常用操作绑定到一个快捷键。例如在「设置 → 脚本」里把「复制当前窗口」添加为动作，点击新动作、按下想使用的快捷键，再点「应用」。切换到目标窗口按下该组合键，随后用 `Ctrl+V` 粘贴窗口截图。也可以从托盘右键菜单执行动作。
 
 ---
 

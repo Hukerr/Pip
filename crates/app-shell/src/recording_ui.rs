@@ -17,6 +17,7 @@ use crate::longshot_ui::{
     OverlayMonitor, ToolbarFont, ToolbarLayout, WM_REFLOW_TOOLBAR, place_window,
 };
 use capture_engine::CaptureSession;
+use core_types::config::RecToolbarVisibility;
 use core_types::{
     AppConfig, AudioMixConfig, FpsPreset, PhysicalPoint, PhysicalRect, RecordingMode,
     RecordingQuality, RecordingSessionConfig, RgbaColor, RgbaFrame, WebcamOverlayConfig,
@@ -50,13 +51,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetDlgItem,
-    GetMessageW, GetWindowLongPtrW, IsChild, KillTimer, PostMessageW, PostQuitMessage,
+    GetMessageW, GetWindowLongPtrW, IsChild, IsWindowVisible, KillTimer, MessageBoxW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     UpdateLayeredWindowIndirect, BM_GETCHECK,
     BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
     CB_SETCURSEL, CB_SETITEMHEIGHT, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HTCLIENT,
-    HTTRANSPARENT, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    HTTRANSPARENT, IDYES, MB_ICONQUESTION, MB_YESNO, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
     UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
     WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_NCHITTEST, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
@@ -726,6 +728,8 @@ struct HudState {
     quick_mp4_target: Option<PathBuf>,
 
     phase: RecPhase,
+    start_requested: bool,
+    auto_hide: bool,
     selected_fps: FpsPreset,
     selected_delay_secs: u8,
     selected_mode: RecordingMode,
@@ -770,6 +774,25 @@ struct HudState {
 }
 
 impl HudState {
+    fn toolbar_rect(&self) -> PhysicalRect {
+        self.monitor.position(self.region.inflate(BORDER_PAD), self.layout.size)
+    }
+
+    fn update_toolbar_visibility(&self) {
+        if !self.auto_hide {
+            return;
+        }
+        let mut cursor = POINT::default();
+        unsafe {
+            let show = self.phase != RecPhase::Recording
+                || GetCursorPos(&mut cursor).is_err()
+                || self.toolbar_rect().inflate(6).contains(PhysicalPoint::new(cursor.x, cursor.y));
+            if show != IsWindowVisible(self.hud_hwnd).as_bool() {
+                let _ = ShowWindow(self.hud_hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+    }
+
     fn apply_layout(&mut self, monitor: OverlayMonitor) {
         let new_font = (self.monitor.dpi != monitor.dpi)
             .then(|| ToolbarFont::new(&self.config.appearance.theme_font, monitor));
@@ -1387,6 +1410,8 @@ pub fn run_interactive_recording_hud(
         recovery_dir,
         quick_mp4_target,
         phase: RecPhase::Ready,
+        start_requested: false,
+        auto_hide: false,
         selected_fps: FpsPreset::Fps24,
         selected_delay_secs: 0,
         selected_mode: initial_mode,
@@ -1572,6 +1597,29 @@ pub fn run_interactive_recording_hud(
 
     let mut msg = MSG::default();
     while !state.finished {
+        // Ask before starting the worker and outside the window procedure.
+        if std::mem::take(&mut state.start_requested) {
+            state.auto_hide = match config.screenshot.recorder.toolbar_visibility {
+                RecToolbarVisibility::AlwaysShow => false,
+                RecToolbarVisibility::AlwaysHide => true,
+                RecToolbarVisibility::AskWhenOverlapping => {
+                    state.toolbar_rect().intersects(state.region)
+                        && unsafe {
+                            MessageBoxW(
+                                Some(hud_hwnd),
+                                w!("工具栏与录制区域重叠。录制时自动隐藏工具栏吗？\n将鼠标移回原位置即可显示。"),
+                                w!("录屏工具栏"),
+                                MB_YESNO | MB_ICONQUESTION,
+                            ) == IDYES
+                        }
+                }
+            };
+            if state.finished {
+                break;
+            }
+            state.begin_or_toggle_pause();
+            state.update_toolbar_visibility();
+        }
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0).0 };
         if ret < 0 {
             break;
@@ -1597,7 +1645,11 @@ pub fn run_interactive_recording_hud(
                 matches!(vk, 0x60..=0x6F) || (vk == 0x0D && msg.lParam.0 & (1 << 24) != 0),
             ) {
                 if msg.lParam.0 & (1 << 30) == 0 {
-                    state.begin_or_toggle_pause();
+                    if state.phase == RecPhase::Ready {
+                        state.start_requested = true;
+                    } else {
+                        state.begin_or_toggle_pause();
+                    }
                 }
                 continue;
             }
@@ -1605,6 +1657,9 @@ pub fn run_interactive_recording_hud(
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if msg.hwnd == hud_hwnd && msg.message == WM_TIMER {
+            state.update_toolbar_visibility();
         }
     }
 
@@ -1802,6 +1857,7 @@ unsafe extern "system" fn rec_hud_wnd_proc(
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u16;
             match id {
+                ID_BTN_START_PAUSE if st.phase == RecPhase::Ready => st.start_requested = true,
                 ID_BTN_START_PAUSE => st.begin_or_toggle_pause(),
                 ID_BTN_STOP => st.stop_and_complete(),
                 ID_BTN_CLEAR_INK => st.clear_ink(),

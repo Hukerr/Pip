@@ -422,6 +422,36 @@ fn pin_groups_cycle_hide_restore_move_delete_and_stats() {
 }
 
 #[test]
+fn repeated_clipboard_paste_respects_policy_and_restores_only_the_matching_pin() {
+    use core_types::config::DuplicatePinPolicy;
+    let mut settings = PinSettings::default();
+    let mut mgr = PinManager::new_headless(settings.clone());
+    let pos = PhysicalPoint::new(50, 80);
+    let wanted = mgr.create_text_pin("first".into(), None, pos).unwrap();
+    let other = mgr.create_text_pin("other".into(), None, pos).unwrap();
+    mgr.hide_pin(wanted);
+    settings.duplicate_policy = DuplicatePinPolicy::None;
+    mgr.update_settings(settings.clone());
+    assert!(mgr.reuse_clipboard_pin(wanted));
+    assert!(mgr.pin_state(wanted).unwrap().hidden);
+    settings.duplicate_policy = DuplicatePinPolicy::ShakeExisting;
+    mgr.update_settings(settings.clone());
+    assert!(mgr.reuse_clipboard_pin(wanted));
+    assert!(!mgr.pin_state(wanted).unwrap().hidden);
+    settings.duplicate_policy = DuplicatePinPolicy::CreateDuplicate;
+    mgr.update_settings(settings.clone());
+    assert!(!mgr.reuse_clipboard_pin(wanted));
+    mgr.close_pin(wanted);
+    mgr.close_pin(other);
+    settings.duplicate_policy = DuplicatePinPolicy::RestoreFromHistory;
+    mgr.update_settings(settings);
+    assert!(mgr.reuse_clipboard_pin(wanted));
+    assert!(mgr.pin_state(wanted).is_some());
+    assert!(mgr.pin_state(other).is_none());
+    assert_eq!(mgr.restore_last_closed(), Some(other));
+}
+
+#[test]
 fn pin_history_restore_order_and_hide_close_destroy_semantics() {
     // Test 1: Restore by closed time (LIFO close order)
     let mut settings = PinSettings::default();

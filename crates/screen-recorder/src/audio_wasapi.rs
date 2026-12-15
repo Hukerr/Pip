@@ -194,7 +194,7 @@ fn decode_packet_to_stereo_f32(
             let mut l = read_ch(0);
             let mut r = read_ch(1);
             if fmt.channels >= 3 {
-                let c = read_ch(2) * 0.7071;
+                let c = read_ch(2) * std::f32::consts::FRAC_1_SQRT_2;
                 l += c;
                 r += c;
             }

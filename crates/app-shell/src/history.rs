@@ -367,6 +367,15 @@ impl RegionHistoryInner {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        self.prune_excess();
+    }
+
+    fn prune_excess(&mut self) {
+        if self.regions.len() > self.limit {
+            self.regions.drain(..self.regions.len() - self.limit);
+            self.cursor = None;
+            self.save();
+        }
     }
 
     fn save(&self) {
@@ -401,6 +410,12 @@ impl RegionHistory {
     /// Returns `true` if `regions.json` has been lazily loaded from disk.
     pub fn is_loaded(&self) -> bool {
         self.inner.lock().loaded
+    }
+
+    pub fn set_limit(&mut self, limit: u32) {
+        let mut inner = self.inner.lock();
+        inner.limit = limit as usize;
+        inner.prune_excess();
     }
 
     pub fn push(&mut self, rect: PhysicalRect) {
