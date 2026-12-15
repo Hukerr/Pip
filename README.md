@@ -353,7 +353,7 @@ Pip（点影）的全部功能均可免费使用。
 git clone https://github.com/Hukerr/SwiftPin.git
 cd SwiftPin
 
-# 1. 运行全部 7 个 Crate 的 280 项单元测试与集成测试（强制 0 警告）
+# 1. 运行全部 7 个 Crate 的单元测试与集成测试（强制 0 警告）
 $env:RUSTFLAGS = "-D warnings"
 cargo test --workspace --locked
 
