@@ -661,7 +661,7 @@ pub fn apply_explorer_context_menu(
         ExplorerContextMenuMode::AllFiles => all_key,
     };
     let exe_str = exe_path.to_string_lossy();
-    reg_set_sz_hkcu(target, "", "使用瞬贴贴图")?;
+    reg_set_sz_hkcu(target, "", "使用点影贴图")?;
     reg_set_sz_hkcu(target, "Icon", &format!("\"{exe_str}\",0"))?;
     let cmd = format!("\"{exe_str}\" --pin-file \"%1\"");
     reg_set_sz_hkcu(&format!(r"{target}\command"), "", &cmd)?;
@@ -722,7 +722,7 @@ pub fn apply_auto_start(
 pub fn register_url_scheme(exe_path: &Path) -> Result<(), String> {
     let base = r"Software\Classes\swiftpin";
     let exe_str = exe_path.to_string_lossy();
-    reg_set_sz_hkcu(base, "", "URL:SwiftPin 瞬贴协议")?;
+    reg_set_sz_hkcu(base, "", "URL:Pip 点影协议")?;
     reg_set_sz_hkcu(base, "URL Protocol", "")?;
     reg_set_sz_hkcu(&format!(r"{base}\DefaultIcon"), "", &format!("\"{exe_str}\",0"))?;
     reg_set_sz_hkcu(

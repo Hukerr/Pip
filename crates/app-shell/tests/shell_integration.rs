@@ -100,8 +100,8 @@ fn live_floating_ball_and_tray_lifecycle_clean_teardown() {
     drop(ball);
 
     // Hidden tray icon creation should succeed without polluting user tray
-    assert_eq!(DEFAULT_TRAY_TOOLTIP, "SwiftPin 瞬贴");
-    assert_eq!(TOAST_TITLE_DEFAULT, "瞬贴 SwiftPin");
+    assert_eq!(DEFAULT_TRAY_TOOLTIP, "Pip 点影");
+    assert_eq!(TOAST_TITLE_DEFAULT, "点影 Pip");
     let tray = TrayIcon::create(HWND::default(), TrayIconStyle::Hidden, DEFAULT_TRAY_TOOLTIP)
         .expect("create hidden tray");
     drop(tray);
@@ -114,7 +114,7 @@ fn live_floating_ball_and_tray_lifecycle_clean_teardown() {
         command_for_toolbar_slot(6),
         AppCommand::OpenStitchWindow
     );
-    assert!(tooltip_for_state(FloatingBarMode::FloatingBall, None).contains("瞬贴"));
+    assert!(tooltip_for_state(FloatingBarMode::FloatingBall, None).contains("点影"));
 
     assert_eq!(
         tray_click_to_command(TrayClickAction::OpenSettings),
@@ -671,7 +671,7 @@ fn v31_updater_engine_end_to_end_semver_sha256_loopback_and_atomic_swap() {
     assert_eq!(std::fs::read(&backup).unwrap(), b"MZ\x90\x00OLD_V031_EXE");
 
     let toast = cleanup_after_update(None, Some(&backup), Some(&release.version));
-    assert_eq!(toast.as_deref(), Some("SwiftPin 已成功更新至 v0.3.2"));
+    assert_eq!(toast.as_deref(), Some("Pip 点影 已成功更新至 v0.3.2"));
     assert!(!backup.exists());
 
     let _ = std::fs::remove_dir_all(&tmp);

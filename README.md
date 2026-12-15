@@ -1,6 +1,12 @@
 <div align="center">
 
-<h1>⚡ SwiftPin（瞬贴）</h1>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/logo.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/logo-light.svg" />
+  <img src="./docs/assets/logo.svg" alt="Pip（点影）Logo — 燕尾一剪" width="108" height="108" />
+</picture>
+
+<h1>Pip（点影）</h1>
 
 <p>
   <strong>极低内存（&lt; 2 MB）、原生极速的 Windows 全能截图 · 贴图 · 标注 · 长截图 · 离线 OCR · 录屏工具</strong><br />
@@ -14,7 +20,7 @@
   <img src="https://img.shields.io/badge/Cold%20Start-~14%20ms-22c55e?style=flat-square&labelColor=0f1624" alt="Cold Start ~14 ms" />
   <img src="https://img.shields.io/badge/GPU%20Overlay-0.11--0.13%20ms%2Fframe-8b5cf6?style=flat-square&labelColor=0f1624" alt="GPU Overlay 0.11-0.13 ms/frame" />
   <img src="https://img.shields.io/badge/Idle%20Heavy%20DLLs-0-6366f1?style=flat-square&labelColor=0f1624" alt="0 Heavy DLLs at Idle" />
-  <img src="https://img.shields.io/badge/Tests-221%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="221 Tests Passed" />
+  <img src="https://img.shields.io/badge/Tests-280%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="280 Tests Passed" />
   <a href="./LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-475569?style=flat-square&labelColor=0f1624" alt="License MIT/Apache-2.0" /></a>
 </p>
 
@@ -38,8 +44,8 @@
 
 <br />
 
-> **单个原生 `.exe`（`12.01 MB`），零 Qt / 零 Electron / 零 WebView2 / 零外部 FFmpeg 依赖。**  
-> 基于 **Rust 2024 + Win32 / Direct3D 11 / DXGI / Direct2D 1.1 / DirectWrite / DirectComposition / Media Foundation / WASAPI / WinRT OCR** 深度构建，日常驻留系统托盘仅占 **`168 KB` 工作集 / `1.89 MB` 私有内存**，冷启动 **`14.35 ms`**，空闲重型 DLL 数为 **`0`**（含 `winhttp.dll`）；**v0.3.1** 新增**原生 GitHub Releases 自动/手动在线更新引擎**（纯 WinHTTP 延迟加载 + 纯 Rust FIPS 180-4 SHA-256 校验 + 无黑窗 `.exe` 原子热替换与自动回滚 + 液态玻璃更新弹窗）、截图悬浮工具栏醒目**红色 `×` 一键关闭按钮**、**双模式马赛克 / 高斯模糊**（自由涂抹画笔严格笔迹遮罩 + 拖动多方框精遮 + 纯色遮挡 + 智能擦除）以及**智能固定侧栏/页脚自适应长截图引擎**，**100% 开源免费**解锁全部高级能力。
+> **单个原生 `.exe`（`12.20 MB`），零 Qt / 零 Electron / 零 WebView2 / 零外部 FFmpeg 依赖。**  
+> 基于 **Rust 2024 + Win32 / Direct3D 11 / DXGI / Direct2D 1.1 / DirectWrite / DirectComposition / Media Foundation / WASAPI / WinRT OCR** 深度构建，日常驻留系统托盘仅占 **`72 KB` 工作集 / `1.93 MB` 私有内存**，冷启动 **`< 18 ms`**，空闲重型 DLL 数为 **`0`**（含 `winhttp.dll`）；**v0.3.2** 正式启用全新 **Pip（点影）** 品牌与「燕尾一剪」多分辨率原生矢量图标，全面升级**跨机/多显卡截图帧调度与 HDR 响应、截图性能诊断、快捷键点击即录、现代预览保存窗口与多屏高 DPI 自适应**，并集成**原生 GitHub Releases 自动/手动在线更新引擎**、截图悬浮栏醒目**红色 `×` 一键关闭**、**双模式马赛克 / 高斯模糊**与**智能固定侧栏/页脚自适应长截图引擎**，**100% 开源免费**解锁全部高级能力。
 
 <br />
 
@@ -48,7 +54,7 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/settings-dark.png" />
       <source media="(prefers-color-scheme: light)" srcset="./docs/assets/settings-light.png" />
-      <img src="./docs/assets/settings-dark.png" alt="SwiftPin 液态玻璃原生设置中心（Direct2D 1.1 + DirectWrite）" width="96%" />
+      <img src="./docs/assets/settings-dark.png" alt="Pip（点影）液态玻璃原生设置中心（Direct2D 1.1 + DirectWrite）" width="96%" />
     </picture>
   </a>
   <p><sub><strong>液态玻璃（Liquid Glass）原生设置中心</strong> — 上图自动随 GitHub 深/浅色模式切换。全套 13 个设置分组完全由 <strong>Direct2D 1.1 + DirectWrite + DirectComposition</strong> 原生绘制，零 WebView2 / 零传统灰色控件，关闭窗口即刻彻底释放所有 GPU/COM 资源归零。</sub></p>
@@ -59,52 +65,52 @@
 <a id="preview"></a>
 ## 📸 界面预览
 
-SwiftPin 采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境底色**，覆盖 **设置中心**、**异步离线 OCR**、**AI 截图翻译** 与 **截图悬浮工具栏**，内置 **浅色玻璃** 与 **3 套深色玻璃氛围**（`深空暮蓝 Dusk` · `烟熏钛金 Titanium` · `暖夜曜石 Warm`）、手绘矢量图标、全局跨页实时搜索与 `PrintScreen` 一键接管：
+Pip（点影）采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境底色**，覆盖 **设置中心**、**异步离线 OCR**、**AI 截图翻译** 与 **截图悬浮工具栏**，内置 **浅色玻璃** 与 **3 套深色玻璃氛围**（`深空暮蓝 Dusk` · `烟熏钛金 Titanium` · `暖夜曜石 Warm`）、手绘矢量图标、全局跨页实时搜索与 `PrintScreen` 一键接管：
 
 <table>
   <tr>
     <td width="50%" valign="top">
       <a href="./docs/assets/toolbar-modular.png">
-        <img src="./docs/assets/toolbar-modular.png" alt="SwiftPin v0.3.1 模块化可调大小液态玻璃工具栏与红色关闭按钮" width="100%" />
+        <img src="./docs/assets/toolbar-modular.png" alt="Pip（点影）模块化可调大小液态玻璃工具栏与红色关闭按钮" width="100%" />
       </a>
-      <p><strong>🧩 v0.3.1 模块化液态玻璃工具栏 &amp; 红色 <code>×</code> 一键关闭（极简日常 · 22px）</strong><br />
+      <p><strong>🧩 模块化液态玻璃工具栏 &amp; 红色 <code>×</code> 一键关闭（极简日常 · 22px）</strong><br />
       <sub>默认精简 14 项高频大图标（含紧邻复制按钮的醒目玫瑰红 <code>×</code> 取消按钮，一键极速退出）+ <code>···</code> 溢出网格收纳 17 项进阶功能；底部支持 <code>[−] 22px [+]</code> 实时 <code>16–36px</code> 无级缩放与 <code>⚙ 定制模块</code>。</sub></p>
     </td>
     <td width="50%" valign="top">
       <a href="./docs/assets/settings-toolbar.png">
-        <img src="./docs/assets/settings-toolbar.png" alt="SwiftPin v0.3.1 液态玻璃设置中心 — 模块化工具栏实时预览与 31 模块三态定制" width="100%" />
+        <img src="./docs/assets/settings-toolbar.png" alt="Pip（点影）液态玻璃设置中心 — 模块化工具栏实时预览与 31 模块三态定制" width="100%" />
       </a>
-      <p><strong>🎛️ v0.3.1 工具栏模块化定制与实时 Direct2D 预览（设置 → 截图）</strong><br />
+      <p><strong>🎛️ 工具栏模块化定制与实时 Direct2D 预览（设置 → 截图）</strong><br />
       <sub>所见即所得实时预览条（同步渲染红色 <code>×</code> 关闭按钮）+ 4 套预设（极简日常 / 极客精简 / 全能专业 / 自定义）+ <code>16–36px</code> 丝滑滑块 + 31 模块 <code>主栏 | 更多 | 隐藏</code> 三态开关与排序。</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <a href="./docs/assets/mosaic-dual.png">
-        <img src="./docs/assets/mosaic-dual.png" alt="SwiftPin v0.3.1 双模式马赛克与高斯模糊（拖动多方框 + 自由涂抹画笔）" width="100%" />
+        <img src="./docs/assets/mosaic-dual.png" alt="Pip（点影）双模式马赛克与高斯模糊（拖动多方框 + 自由涂抹画笔）" width="100%" />
       </a>
-      <p><strong>🎨 v0.3.1 双模式马赛克 / 高斯模糊（涂抹画笔 + 拖动多方框）</strong><br />
+      <p><strong>🎨 双模式马赛克 / 高斯模糊（涂抹画笔 + 拖动多方框）</strong><br />
       <sub>支持 <code>Tab</code> 一键切换「自由涂抹画笔（严格沿笔迹掩膜打码，周围文字 100% 锐利零外溢）」与「拖动多方框精遮」，同屏自由混排像素化 / GPU 高斯模糊 / 纯色遮挡 / 离线智能擦除，支持独立选中与 <code>Ctrl+Z</code> 撤销。</sub></p>
     </td>
     <td width="50%" valign="top">
       <a href="./docs/assets/update-dialog.png">
-        <img src="./docs/assets/update-dialog.png" alt="SwiftPin v0.3.1 液态玻璃 GitHub Releases 自动/手动在线更新弹窗" width="100%" />
+        <img src="./docs/assets/update-dialog.png" alt="Pip（点影）液态玻璃 GitHub Releases 自动/手动在线更新弹窗" width="100%" />
       </a>
-      <p><strong>🔄 v0.3.1 液态玻璃 GitHub Releases 自动 / 手动在线更新</strong><br />
+      <p><strong>🔄 液态玻璃 GitHub Releases 自动 / 手动在线更新</strong><br />
       <sub>纯 WinHTTP 延迟加载（空闲 <code>0</code> 驻留）+ 纯 Rust SHA-256 完整性校验 + 无黑窗 <code>.exe</code> 原子热替换与自动回滚；支持「自动更新 / 弹窗提示 / 不检查」与「正式版 / 测试版」通道及跳过指定版本。</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <a href="./docs/assets/ocr-dark.png">
-        <img src="./docs/assets/ocr-dark.png" alt="SwiftPin 液态玻璃异步离线 OCR（Live Text 划选与二维码识别）" width="100%" />
+        <img src="./docs/assets/ocr-dark.png" alt="Pip（点影）液态玻璃异步离线 OCR（Live Text 划选与二维码识别）" width="100%" />
       </a>
       <p><strong>🔍 液态玻璃异步离线 OCR（Live Text · 并行二维码）</strong><br />
       <sub><code>&lt; 12 ms</code> 零卡顿瞬开，后台小图 2× Catmull-Rom 自动超分识别 + <code>rqrr</code> 并行二维码检测（绿角标与顶部快捷横幅）；支持图上直接拖选文字与右侧编辑区 1:1 双向定位高亮、智能分段/去空格/标点规范化、一键转翻译与离线 TTS 朗读。</sub></p>
     </td>
     <td width="50%" valign="top">
       <a href="./docs/assets/translate-dark.png">
-        <img src="./docs/assets/translate-dark.png" alt="SwiftPin 液态玻璃 AI 翻译（原位 WCAG 译图与双屏对照）" width="100%" />
+        <img src="./docs/assets/translate-dark.png" alt="Pip（点影）液态玻璃 AI 翻译（原位 WCAG 译图与双屏对照）" width="100%" />
       </a>
       <p><strong>🌐 液态玻璃 AI 翻译（原位 WCAG 译图 · 双屏对照）</strong><br />
       <sub><code>&lt; 12 ms</code> 瞬开，单次批量翻译 + 850 ms 免费源对冲竞速 + OpenAI/DeepSeek/Gemini/Ollama 实时流式输出；原位背景修复与 WCAG ≥ 4.5:1 高对比排版，支持按住 <code>Space</code> 瞬时对比原图、同步缩放与一键「贴到桌面」。</sub></p>
@@ -113,14 +119,14 @@ SwiftPin 采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境�
   <tr>
     <td width="50%" valign="top">
       <a href="./docs/assets/settings-dark.png">
-        <img src="./docs/assets/settings-dark.png" alt="SwiftPin 深空暮蓝液态玻璃 — 系统设置" width="100%" />
+        <img src="./docs/assets/settings-dark.png" alt="Pip（点影）深空暮蓝液态玻璃 — 系统设置" width="100%" />
       </a>
       <p><strong>🌙 深空暮蓝（Dark Dusk）· 软件更新与系统集成</strong><br />
       <sub>150% HiDPI 实机渲染（<code>1530×1050</code>）。顶部集成 GitHub Releases「软件更新」控制卡片（自动/手动更新、正式/测试通道与一键检查），下方提供开机静默托盘自启、资源管理器右键贴图、UAC 穿透与悬浮球控制。</sub></p>
     </td>
     <td width="50%" valign="top">
       <a href="./docs/assets/settings-light.png">
-        <img src="./docs/assets/settings-light.png" alt="SwiftPin 浅色液态玻璃 — 外观主题" width="100%" />
+        <img src="./docs/assets/settings-light.png" alt="Pip（点影）浅色液态玻璃 — 外观主题" width="100%" />
       </a>
       <p><strong>☀️ 浅色液态玻璃（Light Glass）· 外观定制</strong><br />
       <sub>实时同步 Win11 深/浅色极性，一键切换 <code>Dusk / Titanium / Warm</code> 环境光、主题强调色、字体、托盘图标与选区边框样式，修改即刻生效。</sub></p>
@@ -129,7 +135,7 @@ SwiftPin 采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境�
   <tr>
     <td colspan="2" valign="top">
       <a href="./docs/assets/settings-hotkeys.png">
-        <img src="./docs/assets/settings-hotkeys.png" alt="SwiftPin 快捷键与 PrintScreen 一键接管" width="100%" />
+        <img src="./docs/assets/settings-hotkeys.png" alt="Pip（点影）快捷键与 PrintScreen 一键接管" width="100%" />
       </a>
       <p><strong>⚡ 快捷键 / 自定义动作与 Win11 <code>PrtSc</code> 一键无缝接管</strong><br />
       <sub>支持自动释放 Win11 系统截图工具对 <code>PrintScreen</code> 的占用（被系统锁定时自动启用低级键盘钩子兜底，并可一键恢复），支持按键胶囊实时录制与绑定自定义 JavaScript 自动化工作流。</sub></p>
@@ -145,9 +151,9 @@ SwiftPin 采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境�
 > 测试环境：Windows 11 x64 / 多显卡 5 屏混合 DPI（含 `3840×2160@150%` 4K 主屏、副 GPU 屏幕及负坐标显示器，合计 `16,588,800` 像素 / `63.28 MiB` 桌面帧）  
 > 实测命令：`.\target\release\swiftpin.exe --bench-idle` 与 `.\target\release\swiftpin.exe --bench-capture`
 
-| 实测指标 | SwiftPin v0.3.1 实测 | 设计目标 | 工程对比说明 |
+| 实测指标 | Pip（点影）实测 | 设计目标 | 工程对比说明 |
 | :--- | :--- | :--- | :--- |
-| **独立单文件体积 (`swiftpin.exe`)** | **`12.01 MB`** (`12,592,640` bytes) | 单文件免安装 | 零外部运行时，内置纯 WinHTTP 更新器与 SHA-256 校验，6 大核心 Crate 全开 `opt-level = 3` |
+| **独立单文件体积 (`swiftpin.exe`)** | **`12.20 MB`** (`12,795,904` bytes) | 单文件免安装 | 零外部运行时，内置多分辨率「燕尾一剪」图标、纯 WinHTTP 更新器与 SHA-256 校验，6 大核心 Crate 全开 `opt-level = 3` |
 | **冷启动初始化耗时 (`--bench-idle`)** | **`14.35 ms`** | `< 20 ms` | 静态链接 + 历史惰性加载 (`history_lazy_unloaded: true`)，零感知瞬启 |
 | **常驻休眠工作集 (Idle Working Set)** | **`168 KB` (`0.16 MB`)** | `< 300 KB` | 4 状态内存回收器 + 堆压缩 `HeapCompact` + `EmptyWorkingSet` |
 | **常驻私有内存 (Private Commit)** | **`1.89 MB`** (`1,940 KB`) | `< 2.5 MB` | 仅为典型 Qt 工具的 **1/30**、Electron 工具的 **1/80** |
@@ -155,23 +161,23 @@ SwiftPin 采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境�
 | **纯 GPU Direct2D 1.1 标注帧耗时 (`--bench-capture`)** | **`0.11 – 0.13 ms/帧`** | `< 1 ms/帧` | DirectFlip (`DXGI_ALPHA_MODE_IGNORE`) + Frame 0 先画后显 + 单次合并 `DComp::Commit()` + 零克隆零延迟笔尖，空闲 **0% GPU** |
 | **5 屏流水线暖态重捕 & 停泊释放** | **二次 5 屏暖态 `43.16 – 56.03 ms`**；停泊释放 **`2.88 – 3.31 ms`** | `< 60 ms` / `< 5 ms` | 较 v0.2.0 (`104.64 ms`) 再提速 **~2×**（单光标屏 `5–8 ms`）；非阻塞 `AcquireNextFrame(0)` + 复用热 D3D11 设备并发 WGC 回退 |
 | **1080p `Enter` 极速复制耗时 (`fast_dibv5_copy_prep_ms`)** | **`2.12 ms`**（后台 Fast PNG 编码 `6.35 – 6.85 ms`） | `< 5 ms` | 主线程零拷贝行写入 `CF_DIBV5`，历史与自动保存全异步落盘 |
-| **全工作区自动化测试** | **`221 / 221` 全部通过（`0` warnings）** | 零警告全绿 | 覆盖 7 个 Crate 的单元测试、NIST SHA-256 / 环回更新测试、双模式马赛克、智能长截图与 Win32 集成测试 |
+| **全工作区自动化测试** | **`280 / 280` 全部通过（`0` warnings）** | 零警告全绿 | 覆盖 7 个 Crate 的单元测试、NIST SHA-256 / 环回更新测试、双模式马赛克、智能长截图与 Win32 集成测试 |
 
 ### 横向资源占用对比
 
-| 维度 | ⚡ SwiftPin（Rust 原生） | 典型 Qt / C++ 截图工具 | 典型 Electron / WebView2 工具 |
+| 维度 | Pip（点影 · Rust 原生） | 典型 Qt / C++ 截图工具 | 典型 Electron / WebView2 工具 |
 | :--- | :---: | :---: | :---: |
 | **后台托盘私有内存** | **`~1.89 MB`（WS `168 KB`）** | `45 – 90 MB` | `150 – 320 MB` |
 | **冷启动响应速度** | **`~14 ms`** | `150 – 400 ms` | `600 – 1,800 ms` |
-| **安装包 / 分发形态** | **单个 `12.01 MB` 绿色 `.exe`** | `60 – 150 MB`（数十个 Qt DLL） | `120 – 250 MB`（Chromium + Node） |
+| **安装包 / 分发形态** | **单个 `12.20 MB` 绿色 `.exe`** | `60 – 150 MB`（数十个 Qt DLL） | `120 – 250 MB`（Chromium + Node） |
 | **空闲态 GPU / 显存占用** | **`0 MB`（未加载 `d3d11/dxgi/d2d1`）** | 常驻渲染上下文 | 常驻 GPU 进程 + 合成器 |
 
-### v0.3.1 新增核心体验与零卡顿跟手架构
+### v0.3.2 品牌升级、跨机流畅架构与全窗口高 DPI 适配
 
-- **原生 GitHub Releases 自动 / 手动在线更新（零空闲驻留）**：内置纯 WinHTTP 延迟加载更新引擎（`--bench-idle` 空闲重型 DLL 含 `winhttp.dll` 为 `0`）与纯 Rust FIPS 180-4 SHA-256 校验器，支持托盘「检查更新...」与设置「立即检查更新」唤起液态玻璃更新弹窗，提供「自动更新 / 弹窗提示 / 不检查」与「正式版 / 测试版」通道；点击「立即重启并更新」直接通过 `.exe → .exe.old` 原子热替换完成无黑窗升级并在异常时自动回滚。
-- **截图工具栏醒目红色 `×` 一键关闭**：所有预设与旧配置平滑迁移后均在复制按钮旁默认展示玫瑰红液态玻璃 `×` 关闭按钮（悬停高亮 `#E81123` / `#FF453A`），无论当前是否已有选区、标注或弹出子菜单，单击即可一步退出截图，同时完整保留 `C` 取色与扫码提取逻辑。
-- **双模式马赛克 / 高斯模糊 + 智能固定侧栏/页脚长截图**：马赛克工具全新支持 `Tab` 在「自由涂抹画笔（严格笔迹路径遮罩，自交零破洞、周围文字零外溢）」与「拖动多方框精遮」间一键切换，支持同屏自由混排像素化 / 高斯模糊 / 纯色遮挡 / 智能擦除；长截图新增自动识别网页固定侧边栏、双侧栏、粘性顶栏与底栏并在拼接后智能重定位页脚，彻底告别多栏网页错位与重复栏。
-- **截图与贴图全链路零卡顿架构（延续自 v0.3.0）**：不透明全屏覆盖层启用 `DXGI_ALPHA_MODE_IGNORE` + `FLIP_DISCARD` + `SetMaximumFrameLatency(1)` 解锁 Windows DWM DirectFlip；Frame 0 先画后显零闪烁；贴图 `WndProc` 直推 `SetWindowPos` 240 Hz 1:1 零抖动拖动与 `< 0.5 ms` 原地切焦；无锁 `AtomicDragMailbox` 全局鼠标手势、动态 `timeBeginPeriod(1)` 60 FPS 录屏与滑块拖动零 JSON 阻塞。
+- **全新品牌 Pip（点影）与「燕尾一剪」图标体系**：桌面/任务栏内嵌 6 档真透明 `.ico`（`256/64/48/32/24/16`），设置中心侧边栏升级 Direct2D 1.1 原生矢量徽标与 16×16 抗锯齿托盘图标，同时平滑保留 `swiftpin.exe`、`%LOCALAPPDATA%\SwiftPin\` 与自动更新通道无缝衔接。
+- **跨机零卡顿帧调度与截图性能诊断**：按显示器调度绘制与 DXGI 帧延迟协调、合并高回报率鼠标事件、优化放大镜绘制与 HDR 色调映射、按屏选择渲染显卡与回退路径、限制 UIA 阻塞并修复对话框期间静态贴图输入丢失；设置「性能与关于」支持一键复制 **截图性能诊断**。
+- **快捷键点击即录 & 全套功能窗口高 DPI / 多屏重塑**：在「快捷键 / 动作」或「内置快捷键」直接点击功能名或按键即可即时录入并独立保存（`Esc` 取消 / `Backspace` 清除）；全新三栏「现代预览」保存窗口与统一控件层级的自定义截图/表格/公式/文档/拼图/录屏回放弹窗全面适配 100%–250% 缩放与跨屏工作区。
+- **原生 GitHub Releases 在线更新 · 红色 `×` 一键关闭 · 双模式马赛克 · 智能长截图（延续自 v0.3.1）**：纯 WinHTTP 延迟加载（空闲 `0` 驻留）+ 纯 Rust FIPS 180-4 SHA-256 校验 + 无黑窗 `.exe` 原子热替换与回滚；截图悬浮栏默认提供玫瑰红 `×` 一步退出；马赛克支持 `Tab` 切换「自由涂抹画笔」与「拖动多方框精遮」；长截图自动识别固定侧边栏与页脚避免重复拼接。
 
 ### 为什么能做到 `< 2 MB` 极低驻留？
 
@@ -187,7 +193,7 @@ SwiftPin 采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光环境�
 <a id="features"></a>
 ## ✨ 全功能清单（100% 开源免费）
 
-SwiftPin 完整内置并解锁了现代截图生产力工具的全部核心能力与全部 **16 项 Pro 级高级特性**，无登录弹窗、无会员限制、无功能阉割：
+Pip（点影）完整内置并解锁了现代截图生产力工具的全部核心能力与全部 **16 项 Pro 级高级特性**，无登录弹窗、无会员限制、无功能阉割：
 
 <table>
   <tr>
@@ -267,7 +273,7 @@ SwiftPin 完整内置并解锁了现代截图生产力工具的全部核心能�
 
 <br />
 
-| # | 高级能力 | SwiftPin 原生实现方式 | 运行方式 |
+| # | 高级能力 | Pip（点影）原生实现方式 | 运行方式 |
 | :-: | :--- | :--- | :--- |
 | 1 | **AI 截图 / 贴图翻译** | 17+ 目标语言、备用语言、图文对照与原位图到图渲染，支持 OpenAI 兼容 / 本地 Ollama / 有道 / 百度 | 本地模型或 BYO API |
 | 2 | **文档版面识别 (`Shift+E`)** | OCR 结构化版面还原，双栏编辑并导出 `.docx` / `.pdf` / `.tex` / `.md` | **100% 本地离线** |
@@ -337,7 +343,7 @@ SwiftPin 完整内置并解锁了现代截图生产力工具的全部核心能�
 git clone https://github.com/Hukerr/SwiftPin.git
 cd SwiftPin
 
-# 1. 运行全部 7 个 Crate 的 221 项单元测试与集成测试（强制 0 警告）
+# 1. 运行全部 7 个 Crate 的 280 项单元测试与集成测试（强制 0 警告）
 $env:RUSTFLAGS = "-D warnings"
 cargo test --workspace --locked
 
@@ -348,7 +354,8 @@ cargo build --release --locked -p app-shell
 .\target\release\swiftpin.exe
 ```
 
-> **便携模式 vs 标准模式**：在 `swiftpin.exe` 同目录放置空文件 `portable.flag` 或 `config.toml` 即自动切换为**绿色便携模式**，所有配置与历史写入程序目录；否则默认保存在 `%LOCALAPPDATA%\SwiftPin\`。
+> **便携模式 vs 标准模式**：在 `swiftpin.exe` 同目录放置空文件 `portable.flag` 或 `config.toml` 即自动切换为**绿色便携模式**，所有配置与历史写入程序目录；否则默认保存在 `%LOCALAPPDATA%\SwiftPin\`。  
+> **关于文件名与仓库兼容**：品牌已正式升级为 **Pip（点影）** 并启用全新「燕尾一剪」图标；为避免与 Python `pip.exe` 命令行冲突并确保旧版本配置与自动更新无缝衔接，仓库路径（`Hukerr/SwiftPin`）、可执行文件名（`swiftpin.exe`）与默认数据目录保持平滑兼容。
 
 ### 2. 命令行（CLI）与 `swiftpin://` 协议唤醒
 
@@ -433,7 +440,7 @@ folder_path = "C:\\Users\\YourName\\OneDrive\\SwiftPinSync"
 <a id="architecture"></a>
 ## 🏗️ 7-Crate 原生架构与零驻留状态机
 
-SwiftPin 采用清晰解耦的 **7-Crate Cargo Workspace** 架构：主壳层 `app-shell` 保持极简事件编排，5 大引擎按需惰性拉起，所有共享数据模型沉淀在零 GUI 依赖的 `core-types` 中。全部 6 个热路径引擎与计算 Crate（`capture-engine` / `render-canvas` / `pin-manager` / `core-types` / `ocr-barcode` / `screen-recorder`）使用 `opt-level = 3` 释放 SIMD 极限吞吐，`app-shell` 以 `opt-level = "z" + fat LTO + strip` 压缩二进制体积。
+Pip（点影）采用清晰解耦的 **7-Crate Cargo Workspace** 架构：主壳层 `app-shell` 保持极简事件编排，5 大引擎按需惰性拉起，所有共享数据模型沉淀在零 GUI 依赖的 `core-types` 中。全部 6 个热路径引擎与计算 Crate（`capture-engine` / `render-canvas` / `pin-manager` / `core-types` / `ocr-barcode` / `screen-recorder`）使用 `opt-level = 3` 释放 SIMD 极限吞吐，`app-shell` 以 `opt-level = "z" + fat LTO + strip` 压缩二进制体积。
 
 ```mermaid
 flowchart TB
@@ -483,7 +490,7 @@ SwiftPin/
 ├── Cargo.toml                  # 7-Crate Rust 2024 Workspace、共享依赖锁与 LTO/SIMD 分级优化
 ├── Cargo.lock                  # 锁定依赖版本，支持开箱即用 --locked 可复现构建
 ├── LICENSE-MIT / LICENSE-APACHE
-├── docs/assets/                # 150% HiDPI 实机渲染的液态玻璃界面截图
+├── docs/assets/                # Pip（点影）「燕尾一剪」SVG 品牌资产与 150% HiDPI 实机液态玻璃界面截图
 └── crates/
     ├── core-types/             # 共享数据契约（负坐标几何、帧缓存、12 色空间、变量模板、标注/贴图/OCR/录屏/13 页配置）
     ├── capture-engine/         # 多 GPU DXGI Desktop Duplication、WGC、GDI 回退、UIA 异步检测、纵/横滚动长截图与回滚裁剪
@@ -505,5 +512,5 @@ SwiftPin/
 
 <div align="center">
   <br />
-  <sub>如果 <strong>SwiftPin（瞬贴）</strong> 让你的 Windows 桌面更轻盈高效，欢迎点一颗 ⭐ <strong>Star</strong> 支持！</sub>
+  <sub>如果 <strong>Pip（点影）</strong> 让你的 Windows 桌面更轻盈高效，欢迎点一颗 ⭐ <strong>Star</strong> 支持！</sub>
 </div>

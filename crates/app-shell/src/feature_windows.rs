@@ -918,7 +918,7 @@ pub fn open_table_window_with_config(
 
     run_modal_window(
         "SwiftPin_TableWindow_v1",
-        "SwiftPin 瞬贴 — 表格识别",
+        "Pip 点影 — 表格识别",
         Kind::Table,
         dark,
         &config.appearance.theme_font,
@@ -1423,7 +1423,7 @@ pub fn open_formula_window_with_config(
 
     run_modal_window(
         "SwiftPin_FormulaWindow_v1",
-        "SwiftPin 瞬贴 — 公式识别",
+        "Pip 点影 — 公式识别",
         Kind::Formula,
         dark,
         &config.appearance.theme_font,
@@ -2114,7 +2114,7 @@ pub fn open_document_window_with_config(
 
     run_modal_window(
         "SwiftPin_DocumentWindow_v1",
-        "SwiftPin 瞬贴 — 文档识别",
+        "Pip 点影 — 文档识别",
         Kind::Document,
         dark,
         &config.appearance.theme_font,
@@ -2650,7 +2650,7 @@ pub fn open_modern_save_dialog(
 
     run_modal_window(
         "SwiftPin_ModernSaveDialog_v1",
-        "SwiftPin 瞬贴 — 保存图片",
+        "Pip 点影 — 保存图片",
         Kind::Save,
         dark,
         &config.appearance.theme_font,
@@ -3101,7 +3101,7 @@ pub fn open_custom_capture_dialog(
 
     run_modal_window(
         "SwiftPin_CustomCaptureDialog_v1",
-        "SwiftPin 瞬贴 — 自定义与延时截图",
+        "Pip 点影 — 自定义与延时截图",
         Kind::Capture,
         dark,
         &config.appearance.theme_font,
@@ -3998,7 +3998,7 @@ pub fn open_stitch_window_with_capture(
 
     run_modal_window(
         "SwiftPin_StitchWindow_v1",
-        "SwiftPin 瞬贴 — 拼图",
+        "Pip 点影 — 拼图",
         Kind::Stitch,
         dark,
         &config.appearance.theme_font,
@@ -4758,7 +4758,7 @@ pub fn open_recording_playback_window(
 
     run_modal_window(
         "SwiftPin_RecordingPlayback_v1",
-        "SwiftPin 瞬贴 — 录屏回放与导出",
+        "Pip 点影 — 录屏回放与导出",
         Kind::Playback,
         dark,
         &config.appearance.theme_font,
@@ -10610,7 +10610,7 @@ mod glass_windows {
             let (hwnd, mut renderer, supports_alpha, dpi, w_dip, h_dip) =
                 create_frameless_glass_window(
                     "SwiftPin_LiquidGlassOcr_v2",
-                    "SwiftPin 瞬贴 — 文字识别 (OCR)",
+                    "Pip 点影 — 文字识别 (OCR)",
                     ocr_glass_wnd_proc,
                     OCR_DEFAULT_W,
                     OCR_DEFAULT_H,
@@ -12903,7 +12903,7 @@ mod glass_windows {
             let (hwnd, mut renderer, supports_alpha, dpi, w_dip, h_dip) =
                 create_frameless_glass_window(
                     "SwiftPin_LiquidGlassTranslate_v2",
-                    "SwiftPin 瞬贴 — AI 翻译",
+                    "Pip 点影 — AI 翻译",
                     tr_glass_wnd_proc,
                     TR_DEFAULT_W,
                     TR_DEFAULT_H,
@@ -13959,7 +13959,7 @@ mod glass_windows {
 
         // Text lines placed in DIP coordinates; scaled by `sc` for exact pixel OcrResult bounds.
         let lines_spec: &[(&str, f32, f32, f32, f32, bool)] = &[
-            ("SwiftPin 瞬贴 v0.2.0 性能架构说明", 28.0, 32.0, 440.0, 30.0, true),
+            ("Pip 点影 性能架构说明", 28.0, 32.0, 440.0, 30.0, true),
             ("WinDeck Liquid Glass Direct2D 1.1 异步渲染引擎。", 28.0, 84.0, 464.0, 24.0, false),
             ("冷启动与闲置内存 < 12 MiB，144 Hz 丝滑缩放平移。", 28.0, 120.0, 464.0, 24.0, false),
             ("支持图上直接拖选文字、双向高亮定位与极速二维码识别。", 28.0, 156.0, 464.0, 24.0, false),
@@ -14102,8 +14102,8 @@ mod glass_windows {
 
         let blocks: &[(&str, &str, GRect, bool)] = &[
             (
-                "SwiftPin GPU Render Pipeline",
-                "SwiftPin GPU 渲染管线",
+                "Pip GPU Render Pipeline",
+                "Pip 点影 GPU 渲染管线",
                 GRect::new(28.0, 34.0, 480.0, 36.0),
                 true,
             ),
@@ -15080,7 +15080,7 @@ mod glass_windows {
             let title_w = (layout.close_btn.x - title_x - 10.0).max(120.0);
             cache.draw_text(
                 rt,
-                "软件更新 · SwiftPin",
+                "软件更新 · Pip 点影",
                 &fonts.title,
                 GRect::new(title_x, layout.topbar.y + 8.0, title_w, 20.0),
                 theme.text_ink,
@@ -15240,7 +15240,7 @@ mod glass_windows {
                     if mcy + 132.0 <= layout.body.bottom() {
                         cache.draw_text(
                             rt,
-                            "您正在运行 SwiftPin 最新稳定版本，无需更新。",
+                            "您正在运行 Pip 点影 最新稳定版本，无需更新。",
                             &fonts.small_center,
                             GRect::new(layout.body.x + 24.0, mcy + 110.0, layout.body.w - 48.0, 22.0),
                             theme.text_muted,
@@ -15884,7 +15884,7 @@ mod glass_windows {
             let (hwnd, renderer, supports_alpha, dpi, w_dip, h_dip) =
                 create_frameless_glass_window(
                     "SwiftPin_LiquidGlassUpdater_v1",
-                    "软件更新 · SwiftPin",
+                    "软件更新 · Pip 点影",
                     update_glass_wnd_proc,
                     UPDATE_DEFAULT_W,
                     UPDATE_DEFAULT_H,
@@ -16285,25 +16285,25 @@ mod glass_windows {
         let sample_release = ReleaseInfo {
             version: "0.3.2".into(),
             tag_name: "v0.3.2".into(),
-            title: "SwiftPin（瞬贴）v0.3.2 — 液态玻璃在线更新与体验升级".into(),
+            title: "Pip（点影）v0.3.2 — 全新品牌图标与跨机零卡顿升级".into(),
             notes: concat!(
                 "### 新增特性\n",
-                "- 新增 GitHub Releases 自动与手动在线更新，内置 SHA-256 完整性校验与无黑窗原子替换。\n",
-                "- 截图悬浮工具栏新增醒目红色 `×` 取消关闭按钮，一键极速退出。\n",
-                "- 双模式马赛克 / 高斯模糊支持自由画笔与多矩形精遮。\n",
+                "- 全新品牌 Pip（点影）与「燕尾一剪」多分辨率图标，设置与托盘原生矢量重绘。\n",
+                "- 快捷键点击即录与全套功能窗口高 DPI / 多屏重塑，新增现代预览保存窗口。\n",
+                "- 原生 GitHub Releases 自动与手动在线更新，内置 SHA-256 校验与无黑窗原子替换。\n",
                 "\n",
                 "### 性能优化\n",
-                "- 保持零空闲内存占用（`< 0.3 MB` Working Set，`0` 重型 DLL 常驻）。\n",
-                "- 智能长截图自动识别固定侧边栏与页脚，无错位拼接。"
+                "- 跨机按屏帧调度、按屏选卡与截图性能诊断，保持零空闲驻留（< 2 MB / 0 重型 DLL）。\n",
+                "- 双模式马赛克 / 高斯模糊与智能固定侧栏长截图，无错位拼接。"
             )
             .into(),
             html_url: crate::updater::GITHUB_RELEASES_PAGE_URL.into(),
-            asset_name: "swiftpin-windows-x64.exe".into(),
-            download_url: "https://github.com/Hukerr/SwiftPin/releases/download/v0.3.2/swiftpin-windows-x64.exe".into(),
+            asset_name: "swiftpin.exe".into(),
+            download_url: "https://github.com/Hukerr/SwiftPin/releases/download/v0.3.2/swiftpin.exe".into(),
             expected_sha256: Some(
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             ),
-            asset_size_bytes: 12_478_054,
+            asset_size_bytes: 12_795_904,
             is_prerelease: false,
         };
         let launch = UpdateDialogLaunch {
@@ -16312,6 +16312,7 @@ mod glass_windows {
             staging_dir: None,
         };
         let mut state = UpdateGlassState::new(config, launch, dark_override);
+        state.current_version = "0.3.1".into();
         let layout = state.compute_layout(UPDATE_DEFAULT_W, UPDATE_DEFAULT_H);
 
         let (pw, ph, rgba) = render_wic_to_rgba(

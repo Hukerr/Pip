@@ -25,9 +25,9 @@ pub const WM_TRAY_CALLBACK: u32 = WM_APP + 10;
 /// Win32 shell balloon click notification (`NIN_BALLOONUSERCLICK = WM_USER + 5`).
 pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 /// Default Simplified Chinese tray icon tooltip.
-pub const DEFAULT_TRAY_TOOLTIP: &str = "SwiftPin 瞬贴";
+pub const DEFAULT_TRAY_TOOLTIP: &str = "Pip 点影";
 /// Default Simplified Chinese notification balloon title.
-pub const TOAST_TITLE_DEFAULT: &str = "瞬贴 SwiftPin";
+pub const TOAST_TITLE_DEFAULT: &str = "点影 Pip";
 const TRAY_ICON_UID: u32 = 1001;
 
 // Native Win32 context menu command IDs
@@ -438,7 +438,7 @@ impl TrayIcon {
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             append(hmenu, MF_STRING, CMD_CHECK_UPDATES as usize, "检查更新...");
             append(hmenu, MF_STRING, CMD_SETTINGS as usize, "设置...");
-            append(hmenu, MF_STRING, CMD_EXIT as usize, "退出瞬贴");
+            append(hmenu, MF_STRING, CMD_EXIT as usize, "退出点影");
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -558,10 +558,28 @@ fn load_or_create_tray_icon(style: TrayIconStyle) -> Result<(HICON, bool), Strin
                 }
             }
         }
-        // Fallback: synthesize a crisp 16x16 brand/monochrome icon via DIB + CreateIconIndirect
+        // Synthesize a crisp 16x16 anti-aliased `S06 燕尾一剪` monochrome tray icon via DIB + CreateIconIndirect
+        const PIP_S06_MASK_16: [u8; 256] = [
+              0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+              0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+              0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+              0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   9,  13,   0,   0,   0,
+              0,   0,   0, 122,  56,   0,   0,   0,   0,   0,   5, 120,  15,   0,   0,   0,
+              0,   0,   0, 147, 255,  93,   0,   0,   0,   0, 169, 105,   0,   0,   0,   0,
+              0,   0,   0,  23, 243, 255, 129,   2,   0, 149, 213,   5,  71,  26,   0,   0,
+              0,   0,   0,   0,  72, 255, 255,  69, 120, 255,  29,  82, 255, 242,  29,   0,
+              0,   0,   0,   0,   0,  97, 136, 146, 255,  73,   0, 131, 255, 242,  11,   0,
+              0,   0,   0,   0,   0,   0, 150, 255, 132,  80,   0,  10,  65,  65,   0,   0,
+              0,   0,   0,   0,  22, 200, 255,  80, 127, 255, 121,   0,   0,   0,   0,   0,
+              0,   0,   1,  72, 231, 210,  48,   0,  18, 125, 246, 108,   1,   0,   0,   0,
+              0,   0,   2,  95,  79,   0,   0,   0,   0,   0,  30, 113,  23,   0,   0,   0,
+              0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+              0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+              0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+        ];
         let (br, bg, bb) = match style {
             TrayIconStyle::CustomMonochrome(c) => (c.r, c.g, c.b),
-            _ => (4u8, 133u8, 247u8),
+            _ => (20u8, 21u8, 24u8),
         };
         let mut bmi = BITMAPINFO::default();
         bmi.bmiHeader = BITMAPINFOHEADER {
@@ -579,18 +597,13 @@ fn load_or_create_tray_icon(style: TrayIconStyle) -> Result<(HICON, bool), Strin
         };
         if !bits.is_null() {
             let px = std::slice::from_raw_parts_mut(bits as *mut u8, 16 * 16 * 4);
-            for y in 0..16 {
-                for x in 0..16 {
-                    let i = (y * 16 + x) * 4;
-                    let is_border = x == 0 || y == 0 || x == 15 || y == 15;
-                    let is_pin = (x >= 6 && x <= 10 && y >= 4 && y <= 8) || (x + y == 16 && x >= 4 && x <= 8);
-                    if is_border {
-                        px[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
-                    } else if is_pin {
-                        px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
-                    } else {
-                        px[i..i + 4].copy_from_slice(&[bb, bg, br, 255]);
-                    }
+            for idx in 0..256 {
+                let a = PIP_S06_MASK_16[idx];
+                let i = idx * 4;
+                if a == 0 {
+                    px[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    px[i..i + 4].copy_from_slice(&[bb, bg, br, a]);
                 }
             }
         }
@@ -641,8 +654,8 @@ mod tests {
             })
         );
         assert_eq!(tray_click_to_command(TrayClickAction::None), None);
-        assert_eq!(DEFAULT_TRAY_TOOLTIP, "SwiftPin 瞬贴");
-        assert_eq!(TOAST_TITLE_DEFAULT, "瞬贴 SwiftPin");
+        assert_eq!(DEFAULT_TRAY_TOOLTIP, "Pip 点影");
+        assert_eq!(TOAST_TITLE_DEFAULT, "点影 Pip");
 
         let state = TrayMenuState {
             groups: Vec::new(),

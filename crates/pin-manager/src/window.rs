@@ -2207,7 +2207,7 @@ impl NativePinWindow {
             }
 
             let class_name = pin_class_name_wide();
-            let title: Vec<u16> = format!("SwiftPin 瞬贴 #{pin_id}\0").encode_utf16().collect();
+            let title: Vec<u16> = format!("Pip 点影 #{pin_id}\0").encode_utf16().collect();
             let hwnd = unsafe {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(ex_style.0),
@@ -3382,7 +3382,7 @@ fn create_aux_layered_hwnd(
     let hinst = unsafe { GetModuleHandleW(None) }
         .map_err(|e| PinError::WindowCreate(format!("GetModuleHandleW failed: {e}")))?;
     let class_name = pin_class_name_wide();
-    let title: Vec<u16> = "SwiftPin 瞬贴穿透控制条\0".encode_utf16().collect();
+    let title: Vec<u16> = "Pip 点影穿透控制条\0".encode_utf16().collect();
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,

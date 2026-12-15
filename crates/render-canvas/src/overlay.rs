@@ -9230,7 +9230,7 @@ fn render_shortcut_hints_d2d(
         bottom: y + h,
     };
 
-    let hints = "SwiftPin 瞬贴 快捷键速查（按 F1 隐藏）\n\
+    let hints = "Pip 点影 快捷键速查（按 F1 隐藏）\n\
                  Tab：切换仅窗口/元素检测  |  滚轮：层级/实时调粗细字号\n\
                  Ctrl+滚轮：调透明度/强度/序号  |  Shift+滚轮：圆角/边框\n\
                  Space+拖拽：实时平移选区  |  Alt+拖拽：中心对称缩放\n\

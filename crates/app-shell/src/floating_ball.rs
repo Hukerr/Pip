@@ -60,8 +60,8 @@ const TOOLBAR_SLOT_COUNT: usize = 8;
 const TOOLBAR_WIDTH: i32 = TOOLBAR_PAD_X * 2 + TOOLBAR_SLOT_WIDTH * (TOOLBAR_SLOT_COUNT as i32);
 const TOOLBAR_HEIGHT: i32 = 38;
 
-const BALL_LABEL: &str = "瞬贴";
-const BALL_TOOLTIP: &str = "SwiftPin 瞬贴 — 左键截图，右键菜单，拖放文件即可贴图";
+const BALL_LABEL: &str = "点影";
+const BALL_TOOLTIP: &str = "Pip 点影 — 左键截图，右键菜单，拖放文件即可贴图";
 
 // Floating ball right-click context menu command IDs
 const CMD_FB_SCREENSHOT: u32 = 4001;
@@ -215,7 +215,7 @@ pub fn tooltip_for_state(mode: FloatingBarMode, hover_slot: Option<usize>) -> &'
         if let Some(slot) = hover_slot.filter(|&s| s < TOOLBAR_SLOT_COUNT) {
             return TOOLBAR_BUTTONS[slot].tooltip;
         }
-        return "瞬贴桌面工具栏 — 点击工具启动，右键打开菜单，拖放文件即可贴图";
+        return "点影桌面工具栏 — 点击工具启动，右键打开菜单，拖放文件即可贴图";
     }
     BALL_TOOLTIP
 }
@@ -528,7 +528,7 @@ impl FloatingBallWindow {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 w!("SwiftPinFloatingBall"),
-                w!("SwiftPin 瞬贴 悬浮球"),
+                w!("Pip 点影 悬浮球"),
                 WS_POPUP,
                 initial_pos.x,
                 initial_pos.y,

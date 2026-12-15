@@ -174,20 +174,20 @@ pub fn describe_prtsc_status(intercept_enabled: bool, ll_fallback_active: bool) 
     let win_snipping = query_win11_prtsc_snipping_enabled();
     let msg = if !intercept_enabled {
         if win_snipping {
-            "系统截图工具当前接管 PrtSc（瞬贴未接管）".to_string()
+            "系统截图工具当前接管 PrtSc（点影未接管）".to_string()
         } else {
             "PrtSc 接管已关闭（仅当快捷键绑定 PrtSc 时生效）".to_string()
         }
     } else if win_snipping {
         if ll_fallback_active {
-            "Windows 11 截图工具占用 PrtSc — 瞬贴已通过低级钩子自动接管".to_string()
+            "Windows 11 截图工具占用 PrtSc — 点影已通过低级钩子自动接管".to_string()
         } else {
             "检测到 Windows 11 截图工具占用 PrtSc，应用后将自动启用低级钩子接管".to_string()
         }
     } else if ll_fallback_active {
-        "PrtSc 已由瞬贴通过低级钩子接管（绕过其他程序冲突）".to_string()
+        "PrtSc 已由点影通过低级钩子接管（绕过其他程序冲突）".to_string()
     } else {
-        "PrtSc 已就绪（瞬贴已原生零开销注册，Windows 截图工具未占用）".to_string()
+        "PrtSc 已就绪（点影已原生零开销注册，Windows 截图工具未占用）".to_string()
     };
     (win_snipping, msg)
 }

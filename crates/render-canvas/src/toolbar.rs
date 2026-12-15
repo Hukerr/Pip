@@ -340,7 +340,7 @@ impl ActiveToolStyle {
             magnifier_aa: true,
             magnifier_shadow: true,
             magnifier_border_width: 2.5,
-            watermark_text: "瞬贴 $yyyy-MM-dd$".into(),
+            watermark_text: "点影 $yyyy-MM-dd$".into(),
             watermark_layout: WatermarkLayout::DiagonalTile,
             watermark_opacity: 30,
             watermark_font_size: 18.0,
@@ -5739,7 +5739,7 @@ pub fn render_toolbar_preview_png(
                 bottom: card_r.rect.top + 104.0,
             };
             let title = format!(
-                "SwiftPin v{} · 模块化可调大小液态玻璃工具栏（{} · {}px 图标）",
+                "Pip 点影 v{} · 模块化可调大小液态玻璃工具栏（{} · {}px 图标）",
                 env!("CARGO_PKG_VERSION"),
                 config.screenshot.toolbar_modules.preset.display_name_zh(),
                 config.screenshot.toolbar_modules.clamped_icon_size().round() as u8

@@ -167,7 +167,7 @@ fn renderer_report(
         }
     };
     format!(
-        "SwiftPin v{} 截图性能诊断\n渲染设备  {adapter}  {mode}\n适配器选择  {route}\n耗时为 CPU 侧调用时长，不含显示器上屏时间。\n",
+        "Pip 点影 v{} 截图性能诊断\n渲染设备  {adapter}  {mode}\n适配器选择  {route}\n耗时为 CPU 侧调用时长，不含显示器上屏时间。\n",
         env!("CARGO_PKG_VERSION")
     )
 }

@@ -1432,7 +1432,7 @@ pub fn run_interactive_recording_hud(
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("SwiftPinRecBorder"),
-            w!("SwiftPin 录屏边框"),
+            w!("Pip 点影 录屏边框"),
             WS_POPUP,
             border_rect.x,
             border_rect.y,
@@ -1453,7 +1453,7 @@ pub fn run_interactive_recording_hud(
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             w!("SwiftPinRecHud"),
-            w!("瞬贴录屏控制栏"),
+            w!("点影录屏控制栏"),
             WS_POPUP | WS_BORDER,
             hud_rect.x,
             hud_rect.y,

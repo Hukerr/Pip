@@ -1122,7 +1122,7 @@ where
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("SwiftPinLongShotBorder"),
-            w!("SwiftPin 长截图框"),
+            w!("Pip 点影 长截图框"),
             WS_POPUP,
             border_rect.x,
             border_rect.y,

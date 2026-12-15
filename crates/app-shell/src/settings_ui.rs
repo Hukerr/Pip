@@ -55,14 +55,16 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES,
+    D2D1_CAP_STYLE_ROUND,
     D2D1_DEBUG_LEVEL_NONE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
@@ -657,7 +659,7 @@ pub fn builtin_shortcut_pages(
 /// Complete Script API Reference displayed in Tab 11 (`docs/PIXPIN_FEATURE_SPEC.md` §7.5).
 pub fn script_api_reference_text() -> &'static str {
     concat!(
-        "SwiftPin 瞬贴 / PixPin 内置 JavaScript 自动化脚本 API 速查\n",
+        "Pip 点影 / PixPin 内置 JavaScript 自动化脚本 API 速查\n",
         "命令行入口：swiftpin.exe -r \"<JS 代码>\"  或  swiftpin.exe -f \"<脚本路径.js>\"\n",
         "========================================================================\n",
         "全局对象：`pixpin.*` 与 `swiftpin.*`（接口完全一致）、`PixConst.*`、`ShotAction.*`\n",
@@ -6315,7 +6317,7 @@ fn build_tab_shortcuts_actions(state: &SettingsUiState, b: &mut CanvasBuilder<'_
     b.begin_card("PrintScreen (PrtSc) 一键接管", "支持 Win11 自动释放系统截图工具占用并无缝接管 PrtSc", None);
     b.add_toggle_ex(
         "接管键盘 PrintScreen (PrtSc) 键快速截图",
-        "按 PrtSc 键立即唤起瞬贴截屏；若被系统占用自动启用低级钩子兜底",
+        "按 PrtSc 键立即唤起点影截屏；若被系统占用自动启用低级钩子兜底",
         "shortcuts.intercept_print_screen",
         sc.intercept_print_screen,
         true,
@@ -6670,13 +6672,13 @@ fn build_tab_performance(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) {
     add_software_update_card(state, b);
 
     b.begin_card(
-        "关于 SwiftPin 瞬贴",
+        "关于 Pip 点影",
         "原生 Rust + Win32 / Direct2D 1.1 / DirectWrite / DXGI",
         Some(APP_VERSION_TAG),
     );
     b.add_info_text(
         "软件定位与永久免费承诺",
-        "SwiftPin 瞬贴是一款面向 Windows 11 的超低内存 (< 5 MB)、毫秒级唤醒原生截图、贴图、标注、OCR 与录屏效率套件。\n永久免费、零广告、零水印，全部 16 项 Pro 级高级特性（AI 翻译、表格/公式/文档识别、智能隐私马赛克、全局鼠标手势、双向云同步与录屏剪辑）完整开放。",
+        "Pip（点影）是一款面向 Windows 11 的超低内存 (< 5 MB)、毫秒级唤醒原生截图、贴图、标注、OCR 与录屏效率套件。\n永久免费、零广告、零水印，全部 16 项 Pro 级高级特性（AI 翻译、表格/公式/文档识别、智能隐私马赛克、全局鼠标手势、双向云同步与录屏剪辑）完整开放。",
         false,
         3,
     );
@@ -6847,6 +6849,7 @@ struct D2dSettingsCache {
     btn_pri_grad: Option<ID2D1LinearGradientBrush>,
     btn_pri_hover_grad: Option<ID2D1LinearGradientBrush>,
     logo_grad: Option<ID2D1LinearGradientBrush>,
+    brand_emblem_geos: Vec<ID2D1PathGeometry>,
     bottom_fade_grad: Option<ID2D1LinearGradientBrush>,
     tab_badge_grads: Vec<Option<ID2D1LinearGradientBrush>>,
     utf16_buf: Vec<u16>,
@@ -6872,6 +6875,7 @@ impl D2dSettingsCache {
                 )
             });
         }
+        let brand_emblem_geos = unsafe { build_pip_s06_emblem_geos(factory) };
         Some(Self {
             scratch,
             scratch_alt,
@@ -6885,6 +6889,7 @@ impl D2dSettingsCache {
             btn_pri_grad: None,
             btn_pri_hover_grad: None,
             logo_grad: None,
+            brand_emblem_geos,
             bottom_fade_grad: None,
             tab_badge_grads,
             utf16_buf: Vec::with_capacity(256),
@@ -7417,7 +7422,88 @@ unsafe fn draw_tab_vector_icon(
     }
 }
 
-/// Draw crisp geometric SwiftPin brand emblem inside the 26×26 light-gradient logo badge.
+/// Pre-build the 3 canonical `64×64` cubic-Bezier geometries of the Pip (点影) `S06 燕尾一剪`
+/// swallowtail-snip emblem (upper sweeping blade + split lower blade around crossing gap).
+unsafe fn build_pip_s06_emblem_geos(factory: &ID2D1Factory1) -> Vec<ID2D1PathGeometry> {
+    let mut out = Vec::with_capacity(3);
+    unsafe {
+        // 1. Upper sweeping aerodynamic blade (continuous foreground curve)
+        if let Ok(geo) = factory.CreatePathGeometry() {
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(d2d_pt!(11.8, 49.2), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: d2d_pt!(21.8, 41.2),
+                    point2: d2d_pt!(33.8, 31.8),
+                    point3: d2d_pt!(48.8, 13.8),
+                });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: d2d_pt!(44.2, 27.2),
+                    point2: d2d_pt!(35.8, 37.6),
+                    point3: d2d_pt!(24.5, 45.6),
+                });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: d2d_pt!(19.2, 49.4),
+                    point2: d2d_pt!(14.5, 50.4),
+                    point3: d2d_pt!(11.8, 49.2),
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    out.push(geo.into());
+                }
+            }
+        }
+        // 2. Lower sweeping blade — upper-left wing trimmed cleanly before the crossing gap
+        if let Ok(geo) = factory.CreatePathGeometry() {
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(d2d_pt!(13.5, 16.5), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: d2d_pt!(18.6, 19.8),
+                    point2: d2d_pt!(23.4, 23.2),
+                    point3: d2d_pt!(28.6, 27.6),
+                });
+                sink.AddLine(d2d_pt!(23.2, 33.2));
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: d2d_pt!(21.0, 31.4),
+                    point2: d2d_pt!(19.6, 30.2),
+                    point3: d2d_pt!(18.5, 29.5),
+                });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: d2d_pt!(14.5, 24.8),
+                    point2: d2d_pt!(12.6, 20.0),
+                    point3: d2d_pt!(13.5, 16.5),
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    out.push(geo.into());
+                }
+            }
+        }
+        // 3. Lower sweeping blade — lower-right tail resuming cleanly after the crossing gap
+        if let Ok(geo) = factory.CreatePathGeometry() {
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(d2d_pt!(35.4, 34.8), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: d2d_pt!(40.2, 39.8),
+                    point2: d2d_pt!(44.8, 45.4),
+                    point3: d2d_pt!(49.5, 51.0),
+                });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: d2d_pt!(41.6, 48.5),
+                    point2: d2d_pt!(34.8, 44.2),
+                    point3: d2d_pt!(29.4, 39.8),
+                });
+                sink.AddLine(d2d_pt!(35.4, 34.8));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    out.push(geo.into());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Draw crisp geometric Pip (点影) `S06 燕尾一剪` brand emblem inside the 26×26 light-gradient logo badge.
 unsafe fn draw_brand_badge(
     rt: &ID2D1RenderTarget,
     cache: &D2dSettingsCache,
@@ -7445,9 +7531,70 @@ unsafe fn draw_brand_badge(
         rt.DrawRoundedRectangle(&rect.inset(0.5, 0.5).to_rounded(7.5), ring, 1.0, None);
         draw_glass_specular_top(rt, cache, rect, 6.0, GlassColor::rgba(255, 255, 255, 0.85), scale);
 
-        let inner = rect.inset(5.0, 5.0);
         let ink = cache.brush(theme.logo_ink);
-        draw_tab_vector_icon(rt, st, inner, TabIconKind::Pin, ink, 1.8);
+        if !cache.brand_emblem_geos.is_empty() {
+            let mut prev = D2D1_BRUSH_PROPERTIES::default().transform;
+            rt.GetTransform(&mut prev);
+
+            // Map canonical 64×64 SVG coordinates cleanly into the badge inner box with crisp breathing room.
+            let pad = 2.2;
+            let s = ((rect.w - pad * 2.0) / 64.0).max(0.1);
+            let tx = rect.x + pad;
+            let ty = rect.y + pad;
+
+            // Compose prev * scale_translate in Direct2D row-vector order (local -> badge -> prev)
+            let mut m_blades = D2D1_BRUSH_PROPERTIES::default().transform;
+            m_blades.M11 = s * prev.M11;
+            m_blades.M12 = s * prev.M12;
+            m_blades.M21 = s * prev.M21;
+            m_blades.M22 = s * prev.M22;
+            m_blades.M31 = tx * prev.M11 + ty * prev.M21 + prev.M31;
+            m_blades.M32 = tx * prev.M12 + ty * prev.M22 + prev.M32;
+            rt.SetTransform(&m_blades);
+            for geo in &cache.brand_emblem_geos {
+                rt.FillGeometry(geo, ink, None);
+            }
+
+            // Floating tilted pixel (`46.2..56.0, 27.2..37.0, rx=2.2`, rotated +14° around `(51.1, 32.1)`)
+            let rad = 14.0_f32.to_radians();
+            let (sin_a, cos_a) = (rad.sin(), rad.cos());
+            let (pcx, pcy) = (51.1_f32, 32.1_f32);
+            // Local rotate around (pcx, pcy), then scale by s and translate by (tx, ty)
+            let r_tx = pcx - pcx * cos_a + pcy * sin_a;
+            let r_ty = pcy - pcx * sin_a - pcy * cos_a;
+            let b11 = cos_a * s;
+            let b12 = sin_a * s;
+            let b21 = -sin_a * s;
+            let b22 = cos_a * s;
+            let b31 = r_tx * s + tx;
+            let b32 = r_ty * s + ty;
+            let mut m_pix = D2D1_BRUSH_PROPERTIES::default().transform;
+            m_pix.M11 = b11 * prev.M11 + b12 * prev.M21;
+            m_pix.M12 = b11 * prev.M12 + b12 * prev.M22;
+            m_pix.M21 = b21 * prev.M11 + b22 * prev.M21;
+            m_pix.M22 = b21 * prev.M12 + b22 * prev.M22;
+            m_pix.M31 = b31 * prev.M11 + b32 * prev.M21 + prev.M31;
+            m_pix.M32 = b31 * prev.M12 + b32 * prev.M22 + prev.M32;
+            rt.SetTransform(&m_pix);
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 46.2,
+                        top: 27.2,
+                        right: 56.0,
+                        bottom: 37.0,
+                    },
+                    radiusX: 2.2,
+                    radiusY: 2.2,
+                },
+                ink,
+            );
+
+            rt.SetTransform(&prev);
+        } else {
+            let inner = rect.inset(5.0, 5.0);
+            draw_tab_vector_icon(rt, st, inner, TabIconKind::Pin, ink, 1.8);
+        }
     }
 }
 
@@ -8201,7 +8348,7 @@ fn paint_settings_frame(
             sb.right() - 8.0
         };
         let brand_txt_r = Rect::new(title_x, layout.brand_rect.y, brand_right - title_x, TOPBAR_H);
-        cache.draw_text(rt, "瞬贴 SwiftPin", &fonts.brand_title, brand_txt_r, theme.text_ink);
+        cache.draw_text(rt, "点影 Pip", &fonts.brand_title, brand_txt_r, theme.text_ink);
 
         // Brand bottom hairline
         let brand_div_y = snap(layout.brand_rect.bottom(), scale);
@@ -11404,7 +11551,7 @@ pub fn open_settings_window_modal(
     host: &mut dyn SettingsHost,
 ) -> Result<Option<AppConfig>, SettingsUiError> {
     let class_name = to_wide("SwiftPin_LiquidGlassSettings_v2");
-    let title = to_wide("SwiftPin 瞬贴 — 设置");
+    let title = to_wide("Pip 点影 — 设置");
 
     // SAFETY: Standard Win32 + COM + Direct2D 1.1 modal lifecycle with strict teardown order.
     unsafe {
@@ -12402,7 +12549,7 @@ fn open_uri_or_folder_win32(owner: HWND, target: &str) {
 }
 
 fn browse_save_conf(owner: HWND) -> Option<PathBuf> {
-    let filter: Vec<u16> = "SwiftPin 配置文件 (*.swiftconf)\0*.swiftconf\0PixPin 配置文件 (*.pixconf)\0*.pixconf\0所有文件 (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "Pip 点影 配置文件 (*.swiftconf)\0*.swiftconf\0PixPin 配置文件 (*.pixconf)\0*.pixconf\0所有文件 (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
     let def_ext = to_wide("swiftconf");
@@ -12430,7 +12577,7 @@ fn browse_save_conf(owner: HWND) -> Option<PathBuf> {
 }
 
 fn browse_open_conf(owner: HWND) -> Option<PathBuf> {
-    let filter: Vec<u16> = "SwiftPin / PixPin 配置文件 (*.swiftconf;*.pixconf)\0*.swiftconf;*.pixconf\0所有文件 (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "Pip 点影 / PixPin 配置文件 (*.swiftconf;*.pixconf)\0*.swiftconf;*.pixconf\0所有文件 (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
     let mut buf = vec![0u16; 1024];
@@ -13144,7 +13291,7 @@ mod tests {
                 let about_card = layout
                     .cards
                     .iter()
-                    .find(|c| c.title == "关于 SwiftPin 瞬贴")
+                    .find(|c| c.title == "关于 Pip 点影")
                     .expect("About card exists");
                 assert_eq!(about_card.badge, Some(APP_VERSION_TAG));
             }

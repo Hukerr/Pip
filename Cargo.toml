@@ -11,12 +11,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.2-beta.3"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-authors = ["SwiftPin Contributors"]
-description = "SwiftPin (瞬贴) — Ultra-low-memory, high-performance Windows native screenshot, pin, annotation, OCR, and screen recording suite"
+authors = ["Pip (点影) Contributors"]
+description = "Pip (点影) — Ultra-low-memory, high-performance Windows native screenshot, pin, annotation, OCR, and screen recording suite"
 
 [workspace.dependencies]
 core-types = { path = "crates/core-types" }

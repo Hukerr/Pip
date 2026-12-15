@@ -601,11 +601,11 @@ fn send_ipc_command(cmd: &AppCommand) -> Result<(), String> {
             unsafe {
                 let _ = CloseHandle(h);
             }
-            return res.map_err(|e| format!("写入瞬贴 IPC 管道失败: {e}"));
+            return res.map_err(|e| format!("写入点影 IPC 管道失败: {e}"));
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err("无法连接到运行中的瞬贴 IPC 管道".into())
+    Err("无法连接到运行中的点影 IPC 管道".into())
 }
 
 struct IpcPipeServer {
@@ -947,7 +947,7 @@ fn create_shell_window() -> Result<HWND, String> {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             w!("SwiftPinShellHost"),
-            w!("SwiftPin 瞬贴"),
+            w!("Pip 点影"),
             WS_POPUP,
             0,
             0,
@@ -1481,7 +1481,7 @@ impl AppController {
             "检测到 {} 个上次未完成的异常退出录屏。\n是否立即恢复最新录屏并打开回放导出窗口？",
             recovered.len()
         );
-        let title = "瞬贴 SwiftPin — 录屏崩溃恢复";
+        let title = "点影 Pip — 录屏崩溃恢复";
         let answer = unsafe {
             MessageBoxW(
                 None,
@@ -3951,12 +3951,12 @@ impl AppController {
                 )
             } else {
                 format!(
-                    "发现 SwiftPin 新版本 v{}，点击此通知查看更新详情",
+                    "发现 Pip 点影 新版本 v{}，点击此通知查看更新详情",
                     release.version
                 )
             };
             self.stashed_update_launch = Some(launch);
-            self.notify_toast("发现新版本 · SwiftPin", &body);
+            self.notify_toast("发现新版本 · Pip 点影", &body);
             return;
         }
 
@@ -6026,7 +6026,7 @@ fn main() {
     match cli {
         CliAction::PrintHelp => {
             println!(
-                "SwiftPin (瞬贴) v{} — 超低内存 Windows 原生截图、贴图、文字识别与录屏工具",
+                "Pip (点影) v{} — 超低内存 Windows 原生截图、贴图、文字识别与录屏工具",
                 env!("CARGO_PKG_VERSION")
             );
             println!("用法：");
@@ -6055,7 +6055,7 @@ fn main() {
             return;
         }
         CliAction::PrintVersion => {
-            println!("SwiftPin (瞬贴) {}", env!("CARGO_PKG_VERSION"));
+            println!("Pip (点影) {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         CliAction::BenchIdle => {

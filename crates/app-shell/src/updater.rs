@@ -558,7 +558,7 @@ fn convert_gh_release(gh: GhRelease) -> Option<ReleaseInfo> {
     let title = gh
         .name
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("SwiftPin {}", gh.tag_name));
+        .unwrap_or_else(|| format!("Pip 点影 {}", gh.tag_name));
     let html_url = if gh.html_url.trim().is_empty() {
         GITHUB_RELEASES_PAGE_URL.to_string()
     } else {
@@ -954,7 +954,7 @@ pub fn apply_staged_update_and_restart(
             // Rollback if launching the new binary fails!
             let _ = fs::remove_file(&current_exe);
             let _ = fs::rename(&backup_exe, &current_exe);
-            Err(format!("启动新版本 SwiftPin 失败，已自动回滚：{spawn_err}"))
+            Err(format!("启动新版本 Pip 点影 失败，已自动回滚：{spawn_err}"))
         }
     }
 }
@@ -1012,9 +1012,9 @@ pub fn cleanup_after_update(
     }
 
     if let Some(ver) = updated_version.map(normalize_version_str).filter(|s| !s.is_empty()) {
-        Some(format!("SwiftPin 已成功更新至 v{ver}"))
+        Some(format!("Pip 点影 已成功更新至 v{ver}"))
     } else {
-        Some(format!("SwiftPin 已成功更新至 v{}", current_app_version()))
+        Some(format!("Pip 点影 已成功更新至 v{}", current_app_version()))
     }
 }
 
@@ -1731,7 +1731,7 @@ mod tests {
 
         // Post-update cleanup removes `.exe.old` cleanly and returns Chinese toast!
         let toast = cleanup_after_update(None, Some(&backup), Some("0.3.2"));
-        assert_eq!(toast.as_deref(), Some("SwiftPin 已成功更新至 v0.3.2"));
+        assert_eq!(toast.as_deref(), Some("Pip 点影 已成功更新至 v0.3.2"));
         assert!(!backup.exists());
 
         // Non-MZ staged file is rejected BEFORE touching `current_exe`!

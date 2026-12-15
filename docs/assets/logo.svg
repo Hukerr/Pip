@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none" role="img" aria-label="Pip (点影) Logo">
+  <defs>
+    <linearGradient id="bg" x1="24" y1="16" x2="232" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1d2433"/>
+      <stop offset="48%" stop-color="#111622"/>
+      <stop offset="100%" stop-color="#090c13"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.28" cy="0.14" r="0.82">
+      <stop offset="0%" stop-color="#60b0ff" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#3898ff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#3898ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.48"/>
+      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#60b0ff" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="12" y1="12" x2="54" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#d7e3f4"/>
+    </linearGradient>
+    <mask id="pip-s06-blade">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M 11.8 49.2 C 21.8 41.2 33.8 31.8 48.8 13.8 C 44.2 27.2 35.8 37.6 24.5 45.6 C 19.2 49.4 14.5 50.4 11.8 49.2 Z" fill="black" stroke="black" stroke-width="4.6" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#glow)"/>
+  <path d="M 64 12 H 192 C 222 12 244 34 244 64 V 104 C 194 124 114 130 12 104 V 64 C 12 34 34 12 64 12 Z" fill="#ffffff" fill-opacity="0.045"/>
+  <rect x="9" y="9" width="238" height="238" rx="55" stroke="url(#rim)" stroke-width="2"/>
+  <g transform="translate(28 28) scale(3.125)">
+    <path d="M 13.5 16.5 C 24.5 23.5 34.5 33.0 49.5 51.0 C 37.5 47.2 27.5 39.8 18.5 29.5 C 14.5 24.8 12.6 20.0 13.5 16.5 Z" fill="url(#mark)" mask="url(#pip-s06-blade)"/>
+    <path d="M 11.8 49.2 C 21.8 41.2 33.8 31.8 48.8 13.8 C 44.2 27.2 35.8 37.6 24.5 45.6 C 19.2 49.4 14.5 50.4 11.8 49.2 Z" fill="url(#mark)"/>
+    <rect x="46.2" y="27.2" width="9.8" height="9.8" rx="2.2" fill="url(#mark)" transform="rotate(14 51.1 32.1)"/>
+  </g>
+</svg>

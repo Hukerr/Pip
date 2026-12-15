@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="Pip (点影) Mark">
+  <defs>
+    <mask id="pip-s06-mark-blade">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M 11.8 49.2 C 21.8 41.2 33.8 31.8 48.8 13.8 C 44.2 27.2 35.8 37.6 24.5 45.6 C 19.2 49.4 14.5 50.4 11.8 49.2 Z" fill="black" stroke="black" stroke-width="4.6" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <path d="M 13.5 16.5 C 24.5 23.5 34.5 33.0 49.5 51.0 C 37.5 47.2 27.5 39.8 18.5 29.5 C 14.5 24.8 12.6 20.0 13.5 16.5 Z" fill="currentColor" mask="url(#pip-s06-mark-blade)"/>
+  <path d="M 11.8 49.2 C 21.8 41.2 33.8 31.8 48.8 13.8 C 44.2 27.2 35.8 37.6 24.5 45.6 C 19.2 49.4 14.5 50.4 11.8 49.2 Z" fill="currentColor"/>
+  <rect x="46.2" y="27.2" width="9.8" height="9.8" rx="2.2" fill="currentColor" transform="rotate(14 51.1 32.1)"/>
+</svg>

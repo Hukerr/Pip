@@ -2,7 +2,7 @@
 //! 1. Delay-loads heavy GPU, Media Foundation, UIAutomation, DWM, and WinHTTP DLLs
 //!    so the dormant tray process starts in < 50 ms with < 5 MB Working Set.
 //! 2. Embeds a Per-Monitor DPI v2 + Win11 Common Controls v6 application manifest.
-//! 3. Synthesizes and embeds a crisp multi-resolution SwiftPin `.ico` resource via Windows SDK `rc.exe`.
+//! 3. Embeds the multi-resolution Pip (点影) `S06` `.ico` resource (`assets/pip.ico`, 16–256px) via `rc.exe`.
 //! 4. Detects parallel Phase-2 UI/Script module presence (`has_*` cfgs) for collision-free compilation.
 
 use std::env;
@@ -12,6 +12,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=assets/pip.ico");
     println!("cargo::rerun-if-changed=src");
 
     for cfg_name in [
@@ -58,7 +59,7 @@ fn main() {
     let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="0.1.0.0" processorArchitecture="amd64" name="SwiftPin.Desktop" type="win32"/>
-  <description>SwiftPin — Ultra-Low-Memory Windows Native Screenshot, Pin, OCR &amp; Recorder</description>
+  <description>Pip (点影) — Ultra-Low-Memory Windows Native Screenshot, Pin, OCR &amp; Recorder</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
@@ -85,24 +86,28 @@ fn main() {
         manifest_path.display()
     );
 
-    // 3. Generate and compile a multi-resolution SwiftPin icon resource (`ID = 1`).
-    let ico_path = out_dir.join("swiftpin.ico");
+    // 3. Embed multi-resolution Pip (点影) `S06` icon resource (`ID = 1`).
+    // Prefer pre-baked 6-resolution `assets/pip.ico` (16/24/32/48/64/256px); fall back to synthesized ICO.
+    let ico_path = out_dir.join("pip.ico");
     let rc_path = out_dir.join("swiftpin.rc");
     let res_path = out_dir.join("swiftpin.res");
-    if fs::write(&ico_path, build_swiftpin_ico()).is_ok() {
-        let rc_text = format!(
-            "1 ICON \"{}\"\n",
-            ico_path.to_string_lossy().replace('\\', "\\\\")
-        );
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set"));
+    let prebaked_ico = manifest_dir.join("assets").join("pip.ico");
+    let ico_bytes = fs::read(&prebaked_ico).unwrap_or_else(|_| build_swiftpin_ico());
+    if fs::write(&ico_path, ico_bytes).is_ok() {
+        // Use a pure-ASCII relative path inside `out_dir` so Windows `rc.exe` never fails on
+        // non-ASCII workspace directories (e.g. Chinese folder names).
+        let rc_text = "1 ICON \"pip.ico\"\n";
         if fs::write(&rc_path, rc_text).is_ok() {
             if let Some(rc_exe) = find_rc_exe() {
                 let status = Command::new(rc_exe)
-                    .args(["/nologo", "/fo"])
-                    .arg(&res_path)
-                    .arg(&rc_path)
+                    .current_dir(&out_dir)
+                    .args(["/nologo", "/fo", "swiftpin.res", "swiftpin.rc"])
                     .status();
                 if matches!(status, Ok(s) if s.success()) && res_path.exists() {
                     println!("cargo::rustc-link-arg-bin=swiftpin={}", res_path.display());
+                } else {
+                    println!("cargo::warning=rc.exe failed to compile pip.ico resource");
                 }
             }
         }
