@@ -350,8 +350,8 @@ Pip（点影）的全部功能均可免费使用。
 
 ```powershell
 # 克隆仓库
-git clone https://github.com/Hukerr/SwiftPin.git
-cd SwiftPin
+git clone https://github.com/Hukerr/Pip.git
+cd Pip
 
 # 1. 运行全部 7 个 Crate 的单元测试与集成测试（强制 0 警告）
 $env:RUSTFLAGS = "-D warnings"
@@ -365,7 +365,7 @@ cargo build --release --locked -p app-shell
 ```
 
 > **便携模式 vs 标准模式**：在 `swiftpin.exe` 同目录放置空文件 `portable.flag` 或 `config.toml` 即自动切换为**绿色便携模式**，所有配置与历史写入程序目录；否则默认保存在 `%LOCALAPPDATA%\SwiftPin\`。  
-> **关于文件名与仓库兼容**：品牌已正式升级为 **Pip（点影）** 并启用全新「燕尾一剪」图标；为避免与 Python `pip.exe` 命令行冲突并确保旧版本配置与自动更新无缝衔接，仓库路径（`Hukerr/SwiftPin`）、可执行文件名（`swiftpin.exe`）与默认数据目录保持平滑兼容。
+> **关于文件名与旧版兼容**：仓库与品牌已全面升级为 **Pip（点影 · `Hukerr/Pip`）** 并启用全新「燕尾一剪」图标；为避免与 Python `pip.exe` 命令行冲突并确保旧版本配置无缝衔接，可执行文件名（`swiftpin.exe`）与默认数据目录（`%LOCALAPPDATA%\SwiftPin\`）保持平滑兼容，旧仓库链接亦由 GitHub 自动跳转。
 
 ### 2. 命令行（CLI）与 `swiftpin://` 协议唤醒
 
@@ -496,7 +496,7 @@ stateDiagram-v2
 ### 仓库目录结构
 
 ```text
-SwiftPin/
+Pip/
 ├── Cargo.toml                  # 7-Crate Rust 2024 Workspace、共享依赖锁与 LTO/SIMD 分级优化
 ├── Cargo.lock                  # 锁定依赖版本，支持开箱即用 --locked 可复现构建
 ├── LICENSE-MIT / LICENSE-APACHE

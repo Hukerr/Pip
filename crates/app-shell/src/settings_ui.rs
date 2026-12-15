@@ -4221,7 +4221,7 @@ fn add_software_update_card(state: &SettingsUiState, b: &mut CanvasBuilder<'_>) 
         {
             format!("当前版本 {APP_VERSION_TAG} · 已跳过版本 v{skipped} · 更新源 GitHub Releases")
         } else {
-            format!("当前版本 {APP_VERSION_TAG} · 更新源 GitHub Releases (Hukerr/SwiftPin)")
+            format!("当前版本 {APP_VERSION_TAG} · 更新源 GitHub Releases (Hukerr/Pip)")
         }
     });
     let status_tone = if state.update_status_msg.is_some() {

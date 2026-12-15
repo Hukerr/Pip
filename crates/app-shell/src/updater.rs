@@ -1,4 +1,4 @@
-//! Pure-WinHTTP GitHub Releases Auto-Update & Manual-Update Engine for SwiftPin (`Hukerr/SwiftPin`).
+//! Pure-WinHTTP GitHub Releases Auto-Update & Manual-Update Engine for Pip 点影 (`Hukerr/Pip`).
 //!
 //! Architecture & Safety Guarantees:
 //! - **Zero Idle RAM**: Never spawns threads, holds static buffers, or loads `winhttp.dll` at
@@ -38,12 +38,12 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
-/// Official GitHub repository (`owner/repo`) for SwiftPin releases.
-pub const GITHUB_REPO: &str = "Hukerr/SwiftPin";
+/// Official GitHub repository (`owner/repo`) for Pip (点影) releases.
+pub const GITHUB_REPO: &str = "Hukerr/Pip";
 /// Official GitHub REST API base URL.
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
 /// Official GitHub Releases web page URL (used for manual fallback link).
-pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/Hukerr/SwiftPin/releases";
+pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/Hukerr/Pip/releases";
 /// Minimum expected size of a real compiled Windows x64 `swiftpin.exe` binary (1 MiB).
 pub const DEFAULT_MIN_EXE_BYTES: u64 = 1024 * 1024;
 /// Streaming read chunk size (64 KiB).
@@ -444,8 +444,8 @@ struct GhAsset {
 
 /// Query GitHub Releases for a newer version compared to the currently compiled `CARGO_PKG_VERSION`.
 ///
-/// - `ReleaseChannel::Stable` queries `/repos/Hukerr/SwiftPin/releases/latest`.
-/// - `ReleaseChannel::Beta` queries `/repos/Hukerr/SwiftPin/releases?per_page=10` and picks the
+/// - `ReleaseChannel::Stable` queries `/repos/Hukerr/Pip/releases/latest`.
+/// - `ReleaseChannel::Beta` queries `/repos/Hukerr/Pip/releases?per_page=10` and picks the
 ///   highest SemVer non-draft release (including prereleases).
 /// - `api_base_override` overrides `https://api.github.com` for local loopback tests.
 pub fn check_github_release(
@@ -1499,12 +1499,12 @@ mod tests {
         let beta_notes_sha = "b".repeat(64);
 
         let (base_url, server) = spawn_mock_http_server(3, move |path| {
-            if path == "/repos/Hukerr/SwiftPin/releases/latest" {
+            if path == "/repos/Hukerr/Pip/releases/latest" {
                 let json = serde_json::json!({
                     "tag_name": "v0.3.2",
-                    "name": "SwiftPin v0.3.2",
+                    "name": "Pip v0.3.2",
                     "body": "Bug fixes and faster updates.",
-                    "html_url": "https://github.com/Hukerr/SwiftPin/releases/tag/v0.3.2",
+                    "html_url": "https://github.com/Hukerr/Pip/releases/tag/v0.3.2",
                     "draft": false,
                     "prerelease": false,
                     "assets": [
@@ -1526,13 +1526,13 @@ mod tests {
                     vec![("Content-Type".into(), "application/json".into())],
                     serde_json::to_vec(&json).unwrap(),
                 )
-            } else if path == "/repos/Hukerr/SwiftPin/releases?per_page=10" {
+            } else if path == "/repos/Hukerr/Pip/releases?per_page=10" {
                 let json = serde_json::json!([
                     {
                         "tag_name": "v0.3.2",
                         "name": "Stable 0.3.2",
                         "body": "Stable release",
-                        "html_url": "https://github.com/Hukerr/SwiftPin/releases/tag/v0.3.2",
+                        "html_url": "https://github.com/Hukerr/Pip/releases/tag/v0.3.2",
                         "draft": false,
                         "prerelease": false,
                         "assets": [{
@@ -1545,7 +1545,7 @@ mod tests {
                         "tag_name": "v0.4.0-beta.2",
                         "name": "Beta 0.4.0-beta.2",
                         "body": format!("Preview build.\nSHA-256: `{}`", beta_notes_sha),
-                        "html_url": "https://github.com/Hukerr/SwiftPin/releases/tag/v0.4.0-beta.2",
+                        "html_url": "https://github.com/Hukerr/Pip/releases/tag/v0.4.0-beta.2",
                         "draft": false,
                         "prerelease": true,
                         "assets": [{

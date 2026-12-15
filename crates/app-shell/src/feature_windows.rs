@@ -13992,7 +13992,7 @@ mod glass_windows {
             ("冷启动与闲置内存 < 12 MiB，144 Hz 丝滑缩放平移。", 28.0, 120.0, 464.0, 24.0, false),
             ("支持图上直接拖选文字、双向高亮定位与极速二维码识别。", 28.0, 156.0, 464.0, 24.0, false),
             ("离线 Windows OCR 与并行二维码扫描，开窗零卡顿。", 28.0, 192.0, 464.0, 24.0, false),
-            ("项目地址：https://github.com/Hukerr/SwiftPin", 28.0, 244.0, 340.0, 24.0, false),
+            ("项目地址：https://github.com/Hukerr/Pip", 28.0, 244.0, 340.0, 24.0, false),
             ("扫描右侧二维码访问文档与发布页", 28.0, 286.0, 300.0, 22.0, false),
         ];
         let qr_rect = GRect::new(388.0, 256.0, 96.0, 96.0);
@@ -14110,7 +14110,7 @@ mod glass_windows {
 
         let qr = BarcodeResult {
             format: BarcodeFormat::QrCode,
-            payload: "https://github.com/Hukerr/SwiftPin".into(),
+            payload: "https://github.com/Hukerr/Pip".into(),
             is_url: true,
             bounds: RectF::new(qr_rect.x * sc, qr_rect.y * sc, qr_rect.w * sc, qr_rect.h * sc),
         };
@@ -15190,7 +15190,7 @@ mod glass_windows {
                     );
                     cache.draw_text(
                         rt,
-                        "更新源：github.com/Hukerr/SwiftPin · 全程按需 WinHTTP 零常驻占用",
+                        "更新源：github.com/Hukerr/Pip · 全程按需 WinHTTP 零常驻占用",
                         &fonts.subtitle,
                         src_r,
                         theme.text_subtle,
@@ -16327,7 +16327,7 @@ mod glass_windows {
             .into(),
             html_url: crate::updater::GITHUB_RELEASES_PAGE_URL.into(),
             asset_name: "swiftpin.exe".into(),
-            download_url: "https://github.com/Hukerr/SwiftPin/releases/download/v0.3.2/swiftpin.exe".into(),
+            download_url: "https://github.com/Hukerr/Pip/releases/download/v0.3.2/swiftpin.exe".into(),
             expected_sha256: Some(
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             ),

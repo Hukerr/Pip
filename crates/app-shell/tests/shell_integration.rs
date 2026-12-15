@@ -541,7 +541,7 @@ fn v31_updater_engine_end_to_end_semver_sha256_loopback_and_atomic_swap() {
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
 
-    assert_eq!(GITHUB_REPO, "Hukerr/SwiftPin");
+    assert_eq!(GITHUB_REPO, "Hukerr/Pip");
     assert_eq!(current_app_version(), env!("CARGO_PKG_VERSION"));
     assert!(parse_semver(current_app_version()).is_some());
     assert!(is_newer_version("v0.3.2", "0.3.1"));
@@ -606,7 +606,7 @@ fn v31_updater_engine_end_to_end_semver_sha256_loopback_and_atomic_swap() {
                 }
             }
             let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-            let (ct, body) = if path == "/repos/Hukerr/SwiftPin/releases/latest" {
+            let (ct, body) = if path == "/repos/Hukerr/Pip/releases/latest" {
                 let json = serde_json::json!({
                     "tag_name": "v0.3.2",
                     "name": "SwiftPin v0.3.2",
