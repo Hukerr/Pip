@@ -1,4 +1,4 @@
-//! Native Win32 Clipboard I/O (`PNG`, `CF_DIBV5`, `CF_HDROP`, `CF_UNICODETEXT`, `HTML Format`),
+//! Native Win32 Clipboard I/O (`PNG`, `CF_DIBV5`, `CF_DIB`, `CF_HDROP`, `CF_UNICODETEXT`, `HTML Format`),
 //! Smart Clipboard-to-Pin Classifier (Image / Dynamic / Color / Formula / Files / HTML / PlainText),
 //! HiDPI Copy Downscale, Copy-Image-As-File modes, and optional `SendInput` Auto-Paste (`Ctrl+V`).
 
@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 use windows::core::w;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE};
-use windows::Win32::Graphics::Gdi::{BITMAPV5HEADER, BI_BITFIELDS, BI_RGB};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BITMAPV5HEADER, BI_BITFIELDS, BI_RGB};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
@@ -25,14 +25,14 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+    GetActiveWindow, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::Shell::DROPFILES;
@@ -94,20 +94,51 @@ fn html_clipboard_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("HTML Format")) }
 }
 
-fn put_global_bytes(format: u32, data: &[u8]) -> Result<(), String> {
-    unsafe {
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len())
+/// Build the payload before opening the clipboard. Ownership transfers to
+/// Windows only after SetClipboardData succeeds.
+struct ClipboardBlock {
+    memory: HGLOBAL,
+}
+
+impl ClipboardBlock {
+    fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        Self::prepare(data.len(), |out| out.copy_from_slice(data))
+    }
+
+    fn prepare(size: usize, fill: impl FnOnce(&mut [u8])) -> Result<Self, String> {
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size) }
             .map_err(|e| format!("分配剪贴板内存失败: {e}"))?;
-        let ptr = GlobalLock(hmem);
+        let block = Self { memory: hmem };
+        let ptr = unsafe { GlobalLock(hmem) };
         if ptr.is_null() {
             return Err("锁定剪贴板内存失败".into());
         }
-        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
-        let _ = GlobalUnlock(hmem);
-        SetClipboardData(format, Some(HANDLE(hmem.0)))
+        // GlobalLock returns the zero-initialized block, exclusively owned until publish.
+        fill(unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), size) });
+        unsafe {
+            let _ = GlobalUnlock(hmem);
+        }
+        Ok(block)
+    }
+
+    fn publish(self, format: u32) -> Result<(), String> {
+        unsafe { SetClipboardData(format, Some(HANDLE(self.memory.0))) }
             .map_err(|e| format!("写入剪贴板数据失败 (格式 {format}): {e}"))?;
+        std::mem::forget(self);
         Ok(())
     }
+}
+
+impl Drop for ClipboardBlock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = GlobalFree(Some(self.memory));
+        }
+    }
+}
+
+fn put_global_bytes(format: u32, data: &[u8]) -> Result<(), String> {
+    ClipboardBlock::from_bytes(data)?.publish(format)
 }
 
 fn read_global_bytes(format: u32) -> Option<Vec<u8>> {
@@ -203,62 +234,132 @@ pub fn encode_png_bytes_fast(frame: &RgbaFrame) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Instant `< 5 ms` clipboard copy: writes `CF_DIBV5` immediately (ZERO synchronous PNG encode!)
-/// and returns `(effective_frame_after_hdpi_downscale, clipboard_sequence_number)` so a background
-/// I/O worker can optionally encode PNG once for history/auto-save/PNG-enrichment.
+/// Some chat clients use CF_DIB directly and cannot consume the top-down,
+/// bitfield bitmap Windows synthesizes from CF_DIBV5. Supply a classic
+/// bottom-up BGR bitmap as well, without a BMP file header.
+fn write_compat_dib(frame: &BgraFrame, out: &mut [u8]) {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let header_len = std::mem::size_of::<BITMAPINFOHEADER>();
+    let (header, pixels) = out.split_at_mut(header_len);
+    header.fill(0);
+    header[0..4].copy_from_slice(&(header_len as u32).to_le_bytes());
+    header[4..8].copy_from_slice(&(width as i32).to_le_bytes());
+    header[8..12].copy_from_slice(&(height as i32).to_le_bytes());
+    header[12..14].copy_from_slice(&1u16.to_le_bytes());
+    header[14..16].copy_from_slice(&24u16.to_le_bytes());
+    header[16..20].copy_from_slice(&BI_RGB.0.to_le_bytes());
+    header[20..24].copy_from_slice(&(pixels.len() as u32).to_le_bytes());
+
+    let row_bytes = width * 3;
+    let stride = row_bytes.next_multiple_of(4);
+    let rows = frame.data.chunks_exact(frame.stride as usize).take(height);
+    for (src, dst) in rows.zip(pixels.chunks_exact_mut(stride).rev()) {
+        let (colors, padding) = dst.split_at_mut(row_bytes);
+        padding.fill(0);
+        for (pixel, bgr) in src.chunks_exact(4).zip(colors.chunks_exact_mut(3)) {
+            let alpha = u16::from(pixel[3]);
+            if alpha == 255 {
+                bgr.copy_from_slice(&pixel[..3]);
+            } else {
+                // Flatten the fallback onto white so transparent pixels outside
+                // a rounded or freehand selection cannot reveal the desktop.
+                for (out, &component) in bgr.iter_mut().zip(pixel) {
+                    *out = ((u16::from(component) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn publish_image(
+    owner: Option<HWND>,
+    frame: &BgraFrame,
+    png: Option<&[u8]>,
+    file: Option<PathBuf>,
+) -> Result<u32, String> {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    if width == 0 || height == 0 {
+        return Err("图像尺寸为空".into());
+    }
+    let buffer_size = (frame.stride as usize).checked_mul(height);
+    if frame.width.checked_mul(4).is_none_or(|row| row > frame.stride)
+        || buffer_size.is_none_or(|size| size > frame.data.len())
+        || width * 4 * height > u32::MAX as usize
+    {
+        return Err("图像尺寸或行跨度无效".into());
+    }
+    let dib_len = std::mem::size_of::<BITMAPINFOHEADER>() + (width * 3).next_multiple_of(4) * height;
+    let v5_len = std::mem::size_of::<BITMAPV5HEADER>() + width * 4 * height;
+    let compat = ClipboardBlock::prepare(dib_len, |out| write_compat_dib(frame, out))?;
+    let original = ClipboardBlock::prepare(v5_len, |out| write_dibv5(frame, out))?;
+    let png = png.map(ClipboardBlock::from_bytes).transpose()?;
+    let guard = ClipboardGuard::open(owner)?;
+    unsafe {
+        EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {e}"))?;
+    }
+    if let Some(png) = png {
+        png.publish(png_clipboard_format())?;
+    }
+    original.publish(CF_DIBV5)?;
+    compat.publish(CF_DIB)?;
+    if let Some(path) = file {
+        let _ = put_global_bytes(CF_HDROP, &build_hdrop_bytes(&[path]));
+    }
+    // Windows adds synthesized formats (e.g. CF_BITMAP) on CloseClipboard.
+    // Reading the sequence before close invalidates our own background PNG job.
+    drop(guard);
+    Ok(unsafe { GetClipboardSequenceNumber() })
+}
+
+/// Publish both native bitmap formats before returning to the caller.
 pub fn write_dibv5_to_clipboard_fast(
     frame: &RgbaFrame,
     hdpi_downscale_percent: Option<u16>,
     owner: Option<HWND>,
 ) -> Result<(RgbaFrame, u32), String> {
     let effective = downscale_for_hdpi_copy(frame, frame.dpi_scale, hdpi_downscale_percent);
-    let dibv5_bytes = encode_cf_dibv5(&effective);
-    let _guard = ClipboardGuard::open(owner)?;
-    unsafe {
-        EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {e}"))?;
-    }
-    put_global_bytes(CF_DIBV5, &dibv5_bytes)?;
-    let seq = unsafe { GetClipboardSequenceNumber() };
+    let seq = publish_image(owner, &effective.to_bgra(), None, None)?;
     Ok((effective, seq))
 }
 
-/// Zero-conversion instant `< 3 ms` clipboard copy directly from a `BgraFrame` (plain-rect fast
-/// path when no annotations/effects and no HiDPI downscale are needed: pure row `memcpy` into
-/// `CF_DIBV5`, ZERO RGBA swap and ZERO synchronous PNG encode!).
+/// Plain screenshots can supply both bitmaps directly from their BGRA pixels.
 pub fn write_bgra_dibv5_to_clipboard_fast(
     frame: &BgraFrame,
     owner: Option<HWND>,
 ) -> Result<u32, String> {
-    let dibv5_bytes = encode_cf_dibv5_from_bgra(frame);
-    let _guard = ClipboardGuard::open(owner)?;
-    unsafe {
-        EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {e}"))?;
-    }
-    put_global_bytes(CF_DIBV5, &dibv5_bytes)?;
-    Ok(unsafe { GetClipboardSequenceNumber() })
+    publish_image(owner, frame, None, None)
 }
 
-/// Background clipboard enrichment: if the clipboard has NOT changed since `expected_seq`, appends
-/// `"PNG"` (and optional `CF_HDROP` file) alongside the already-present `CF_DIBV5` without clearing.
+/// Append PNG and an optional file only while our original bitmaps are current.
 pub fn append_clipboard_png_and_hdrop_if_current(
     expected_seq: u32,
     owner: Option<HWND>,
     png_bytes: &[u8],
     optional_hdrop_path: Option<PathBuf>,
 ) -> bool {
-    if unsafe { GetClipboardSequenceNumber() } != expected_seq {
+    if expected_seq == 0 || unsafe { GetClipboardSequenceNumber() } != expected_seq {
         return false;
     }
+    let Ok(png) = ClipboardBlock::from_bytes(png_bytes) else {
+        return false;
+    };
     let Ok(_guard) = ClipboardGuard::open(owner) else {
         return false;
     };
-    if unsafe { GetClipboardSequenceNumber() } != expected_seq {
+    // Another app can copy between our CloseClipboard and the sequence read.
+    if unsafe { GetClipboardSequenceNumber() } != expected_seq
+        || unsafe { GetClipboardOwner().ok() } != owner
+    {
         return false;
     }
-    let _ = put_global_bytes(png_clipboard_format(), png_bytes);
+    if png.publish(png_clipboard_format()).is_err() {
+        return false;
+    }
     if let Some(p) = optional_hdrop_path {
         let hdrop = build_hdrop_bytes(&[p]);
-        let _ = put_global_bytes(CF_HDROP, &hdrop);
+        return put_global_bytes(CF_HDROP, &hdrop).is_ok();
     }
     true
 }
@@ -306,8 +407,26 @@ fn write_temp_clipboard_png_bytes(png_bytes: &[u8], temp_dir: &Path) -> Result<P
     Ok(path)
 }
 
-/// Write an RGBA image to the Windows clipboard as `"PNG"` + `CF_DIBV5` + optional `CF_HDROP` file.
+/// Copy a rendered image with PNG, both native bitmaps and an optional file.
 pub fn write_image_to_clipboard(
+    frame: &RgbaFrame,
+    file_mode: ClipboardImageFileMode,
+    hdpi_downscale_percent: Option<u16>,
+    temp_dir: &Path,
+) -> Result<(), String> {
+    let active = unsafe { GetActiveWindow() };
+    write_image_to_clipboard_with_owner(
+        (!active.is_invalid()).then_some(active),
+        frame,
+        file_mode,
+        hdpi_downscale_percent,
+        temp_dir,
+    )
+}
+
+/// A pin can be copied without activating its window. Use the shell HWND in that case.
+pub fn write_image_to_clipboard_with_owner(
+    owner: Option<HWND>,
     frame: &RgbaFrame,
     file_mode: ClipboardImageFileMode,
     hdpi_downscale_percent: Option<u16>,
@@ -315,20 +434,9 @@ pub fn write_image_to_clipboard(
 ) -> Result<(), String> {
     let effective = downscale_for_hdpi_copy(frame, frame.dpi_scale, hdpi_downscale_percent);
     let png_bytes = encode_png_bytes_fast(&effective)?;
-    let dibv5_bytes = encode_cf_dibv5(&effective);
     let optional_hdrop_path =
         write_temp_clipboard_file_for_mode(&effective, Some(&png_bytes), file_mode, temp_dir);
-
-    let _guard = ClipboardGuard::open(None)?;
-    unsafe {
-        EmptyClipboard().map_err(|e| format!("清空剪贴板失败: {e}"))?;
-    }
-    put_global_bytes(png_clipboard_format(), &png_bytes)?;
-    put_global_bytes(CF_DIBV5, &dibv5_bytes)?;
-    if let Some(p) = optional_hdrop_path {
-        let hdrop = build_hdrop_bytes(&[p]);
-        let _ = put_global_bytes(CF_HDROP, &hdrop);
-    }
+    publish_image(owner, &effective.to_bgra(), Some(&png_bytes), optional_hdrop_path)?;
     Ok(())
 }
 
@@ -408,6 +516,7 @@ pub struct ClipboardSnapshot {
     files: Option<Vec<PathBuf>>,
     png: Option<Vec<u8>>,
     dibv5: Option<Vec<u8>>,
+    dib: Option<Vec<u8>>,
 }
 
 impl ClipboardSnapshot {
@@ -433,6 +542,11 @@ impl ClipboardSnapshot {
         } else {
             None
         };
+        let dib = if unsafe { IsClipboardFormatAvailable(CF_DIB).is_ok() } {
+            read_global_bytes(CF_DIB)
+        } else {
+            None
+        };
         let text = if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() } {
             read_global_bytes(CF_UNICODETEXT).and_then(|b| decode_utf16_nul(&b))
         } else {
@@ -450,6 +564,7 @@ impl ClipboardSnapshot {
             files,
             png,
             dibv5,
+            dib,
         }
     }
 
@@ -469,6 +584,9 @@ impl ClipboardSnapshot {
         }
         if let Some(ref dib) = self.dibv5 {
             let _ = put_global_bytes(CF_DIBV5, dib);
+        }
+        if let Some(ref dib) = self.dib {
+            let _ = put_global_bytes(CF_DIB, dib);
         }
         if let Some(ref txt) = self.text {
             let mut wide: Vec<u16> = txt.encode_utf16().collect();
@@ -673,9 +791,15 @@ pub fn send_ctrl_v_paste() {
 }
 
 pub fn encode_cf_dibv5_from_bgra(frame: &BgraFrame) -> Vec<u8> {
+    let size = std::mem::size_of::<BITMAPV5HEADER>() + frame.width as usize * 4 * frame.height as usize;
+    let mut out = vec![0u8; size];
+    write_dibv5(frame, &mut out);
+    out
+}
+
+fn write_dibv5(frame: &BgraFrame, out: &mut [u8]) {
     let hdr_size = std::mem::size_of::<BITMAPV5HEADER>();
     let row_bytes = (frame.width as usize) * 4;
-    let mut out = vec![0u8; hdr_size + row_bytes * (frame.height as usize)];
     let hdr = BITMAPV5HEADER {
         bV5Size: hdr_size as u32,
         bV5Width: frame.width as i32,
@@ -707,47 +831,6 @@ pub fn encode_cf_dibv5_from_bgra(frame: &BgraFrame) -> Vec<u8> {
             out[d_off..d_off + row_bytes].copy_from_slice(&frame.data[s_off..s_off + row_bytes]);
         }
     }
-    out
-}
-
-fn encode_cf_dibv5(frame: &RgbaFrame) -> Vec<u8> {
-    let hdr_size = std::mem::size_of::<BITMAPV5HEADER>();
-    let mut out = vec![0u8; hdr_size + (frame.width * frame.height * 4) as usize];
-    let hdr = BITMAPV5HEADER {
-        bV5Size: hdr_size as u32,
-        bV5Width: frame.width as i32,
-        bV5Height: -(frame.height as i32), // top-down
-        bV5Planes: 1,
-        bV5BitCount: 32,
-        bV5Compression: BI_BITFIELDS,
-        bV5SizeImage: frame.width * frame.height * 4,
-        bV5RedMask: 0x00FF_0000,
-        bV5GreenMask: 0x0000_FF00,
-        bV5BlueMask: 0x0000_00FF,
-        bV5AlphaMask: 0xFF00_0000,
-        bV5CSType: 0x7352_4742, // LCS_sRGB
-        ..Default::default()
-    };
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            (&hdr as *const BITMAPV5HEADER) as *const u8,
-            out.as_mut_ptr(),
-            hdr_size,
-        );
-    }
-    let mut dst = hdr_size;
-    for y in 0..frame.height as usize {
-        let row_off = y * frame.stride as usize;
-        for x in 0..frame.width as usize {
-            let s = row_off + x * 4;
-            out[dst] = frame.data[s + 2];
-            out[dst + 1] = frame.data[s + 1];
-            out[dst + 2] = frame.data[s];
-            out[dst + 3] = frame.data[s + 3];
-            dst += 4;
-        }
-    }
-    out
 }
 
 fn decode_dib_to_bgra(bytes: &[u8]) -> Option<BgraFrame> {
@@ -1048,9 +1131,7 @@ mod tests {
         ));
 
         let frame = RgbaFrame::new_solid(4, 3, RgbaColor::rgba(10, 20, 30, 200));
-        let dib = encode_cf_dibv5(&frame);
-        let dib_bgra = encode_cf_dibv5_from_bgra(&frame.to_bgra());
-        assert_eq!(dib, dib_bgra, "BGRA fast DIBV5 must match RGBA DIBV5 byte-for-byte");
+        let dib = encode_cf_dibv5_from_bgra(&frame.to_bgra());
         let decoded = decode_dib_to_bgra(&dib).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 3));
         assert_eq!(decoded.pixel_at(2, 1), Some(RgbaColor::rgba(10, 20, 30, 200)));

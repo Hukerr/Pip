@@ -13,11 +13,11 @@
 #![windows_subsystem = "windows"]
 
 use app_shell::clipboard::{
-    append_clipboard_png_and_hdrop_if_current, downscale_for_hdpi_copy,
+    append_clipboard_png_and_hdrop_if_current,
     encode_cf_dibv5_from_bgra, encode_png_bytes_fast, read_clipboard_files,
     read_clipboard_pin_payload, read_clipboard_text, send_ctrl_c_copy, send_ctrl_v_paste,
     write_bgra_dibv5_to_clipboard_fast, write_dibv5_to_clipboard_fast, write_files_to_clipboard,
-    write_image_to_clipboard, write_temp_clipboard_file_for_mode, write_text_to_clipboard,
+    write_image_to_clipboard_with_owner, write_temp_clipboard_file_for_mode, write_text_to_clipboard,
     ClipboardPinPayload, ClipboardSnapshot,
 };
 use app_shell::floating_ball::{
@@ -773,7 +773,8 @@ struct ClipboardEnrichSpec {
     expected_seq: u32,
     owner_hwnd_raw: isize,
     file_mode: core_types::config::ClipboardImageFileMode,
-    hdpi_downscale_percent: Option<u16>,
+    // Reuse the exact pixels already scaled for the native bitmap formats.
+    effective_frame: Option<RgbaFrame>,
     temp_dir: PathBuf,
 }
 
@@ -883,49 +884,18 @@ fn run_bg_persist_job(job: BgPersistJob) {
         .to_ascii_lowercase()
         .ends_with(".svg");
 
-    let shared_png: Option<Vec<u8>> = if same_image
-        && (save_history || clipboard_enrich.is_some() || (auto_save_needed && !auto_is_svg))
+    // Prioritize paste over disk I/O. A newer copy can supersede this job while
+    // it waits in the queue or during encoding, so check again under the clipboard lock.
+    let mut comp_png = None;
+    if let Some(enrich) = clipboard_enrich
+        && enrich.expected_seq != 0
+        && unsafe { GetClipboardSequenceNumber() } == enrich.expected_seq
     {
-        encode_png_bytes_fast(&base_rgba).ok()
-    } else {
-        None
-    };
-
-    if save_history {
-        if let Some(ref png_bytes) = shared_png {
-            let _ = shot_history.push_preencoded_png(png_bytes, &region, &scene);
-        } else if let Ok(base_png) = encode_png_bytes_fast(&base_rgba) {
-            let _ = shot_history.push_preencoded_png(&base_png, &region, &scene);
-        } else {
-            let _ = shot_history.push_frame(&base_rgba, &region, &scene);
-        }
-    }
-
-    let comp_png: Option<Vec<u8>> = if same_image {
-        shared_png
-    } else if clipboard_enrich.is_some() || (auto_save_needed && !auto_is_svg) {
-        encode_png_bytes_fast(&composited_rgba).ok()
-    } else {
-        None
-    };
-
-    if let Some(enrich) = clipboard_enrich {
-        let effective = downscale_for_hdpi_copy(
-            &composited_rgba,
-            composited_rgba.dpi_scale,
-            enrich.hdpi_downscale_percent,
-        );
-        let scaled_differs =
-            effective.width != composited_rgba.width || effective.height != composited_rgba.height;
-        let clip_png = if !scaled_differs {
-            comp_png.clone()
-        } else {
-            encode_png_bytes_fast(&effective).ok()
-        };
-        if let Some(ref png_bytes) = clip_png {
+        let effective = enrich.effective_frame.as_ref().unwrap_or(&composited_rgba);
+        if let Ok(png_bytes) = encode_png_bytes_fast(effective) {
             let hdrop = write_temp_clipboard_file_for_mode(
-                &effective,
-                Some(png_bytes),
+                effective,
+                Some(&png_bytes),
                 enrich.file_mode,
                 &enrich.temp_dir,
             );
@@ -934,9 +904,25 @@ fn run_bg_persist_job(job: BgPersistJob) {
             let _ = append_clipboard_png_and_hdrop_if_current(
                 enrich.expected_seq,
                 owner,
-                png_bytes,
+                &png_bytes,
                 hdrop,
             );
+            if effective.width == composited_rgba.width && effective.height == composited_rgba.height {
+                comp_png = Some(png_bytes);
+            }
+        }
+    }
+
+    if comp_png.is_none() && ((save_history && same_image) || (auto_save_needed && !auto_is_svg)) {
+        comp_png = encode_png_bytes_fast(&composited_rgba).ok();
+    }
+    if save_history {
+        if same_image && let Some(ref png_bytes) = comp_png {
+            let _ = shot_history.push_preencoded_png(png_bytes, &region, &scene);
+        } else if let Ok(base_png) = encode_png_bytes_fast(&base_rgba) {
+            let _ = shot_history.push_preencoded_png(&base_png, &region, &scene);
+        } else {
+            let _ = shot_history.push_frame(&base_rgba, &region, &scene);
         }
     }
 
@@ -2537,7 +2523,7 @@ impl AppController {
                             expected_seq: seq,
                             owner_hwnd_raw: self.hwnd.0 as isize,
                             file_mode: self.config.system.clipboard_copy_file_mode,
-                            hdpi_downscale_percent: hdpi_pct,
+                            effective_frame: None,
                             temp_dir: self.paths.temp_dir.clone(),
                         }),
                     });
@@ -2564,18 +2550,18 @@ impl AppController {
                             expected_seq: seq,
                             owner_hwnd_raw: self.hwnd.0 as isize,
                             file_mode: self.config.system.clipboard_copy_file_mode,
-                            hdpi_downscale_percent: hdpi_pct,
+                            effective_frame: None,
                             temp_dir: self.paths.temp_dir.clone(),
                         })
                 } else {
                     let rgba_tmp = bgra.to_rgba();
                     write_dibv5_to_clipboard_fast(&rgba_tmp, hdpi_pct, Some(self.hwnd))
                         .ok()
-                        .map(|(_, seq)| ClipboardEnrichSpec {
+                        .map(|(effective, seq)| ClipboardEnrichSpec {
                             expected_seq: seq,
                             owner_hwnd_raw: self.hwnd.0 as isize,
                             file_mode: self.config.system.clipboard_copy_file_mode,
-                            hdpi_downscale_percent: hdpi_pct,
+                            effective_frame: Some(effective),
                             temp_dir: self.paths.temp_dir.clone(),
                         })
                 }
@@ -2684,7 +2670,7 @@ impl AppController {
             ShotAction::Copy | ShotAction::Edit => {
                 match write_dibv5_to_clipboard_fast(&composited, hdpi_pct, Some(self.hwnd)) {
                     Err(err) => self.notify_toast("复制截图失败", &err),
-                    Ok((_, seq)) => {
+                    Ok((effective, seq)) => {
                         if self.config.screenshot.auto_paste_after_copy {
                             send_ctrl_v_paste();
                         } else {
@@ -2703,7 +2689,7 @@ impl AppController {
                                 expected_seq: seq,
                                 owner_hwnd_raw: self.hwnd.0 as isize,
                                 file_mode: self.config.system.clipboard_copy_file_mode,
-                                hdpi_downscale_percent: hdpi_pct,
+                                effective_frame: Some(effective),
                                 temp_dir: self.paths.temp_dir.clone(),
                             }),
                         );
@@ -2770,11 +2756,11 @@ impl AppController {
                 let clipboard_enrich = if self.config.screenshot.pin_and_copy_to_clipboard {
                     write_dibv5_to_clipboard_fast(&composited, hdpi_pct, Some(self.hwnd))
                         .ok()
-                        .map(|(_, seq)| ClipboardEnrichSpec {
+                        .map(|(effective, seq)| ClipboardEnrichSpec {
                             expected_seq: seq,
                             owner_hwnd_raw: self.hwnd.0 as isize,
                             file_mode: self.config.system.clipboard_copy_file_mode,
-                            hdpi_downscale_percent: hdpi_pct,
+                            effective_frame: Some(effective),
                             temp_dir: self.paths.temp_dir.clone(),
                         })
                 } else {
@@ -4349,15 +4335,15 @@ impl AppController {
                             .or_else(|| self.pin_manager.render_pin_content_clean(id))
                         {
                             let rgba = bgra.to_rgba();
-                            if write_image_to_clipboard(
+                            match write_image_to_clipboard_with_owner(
+                                Some(self.hwnd),
                                 &rgba,
                                 self.config.system.clipboard_copy_file_mode,
                                 self.config.screenshot.hdpi_copy_downscale_percent,
                                 &self.paths.temp_dir,
-                            )
-                            .is_ok()
-                            {
-                                self.notify_toast(TOAST_TITLE_DEFAULT, "已复制到剪贴板");
+                            ) {
+                                Ok(()) => self.notify_toast(TOAST_TITLE_DEFAULT, "已复制到剪贴板"),
+                                Err(err) => self.notify_toast("复制贴图失败", &err),
                             }
                         }
                     }
@@ -4617,15 +4603,15 @@ impl AppController {
                     .map(|b| b.to_rgba())
                     .or_else(|| self.pin_manager.render_pin_content_clean(id).map(|b| b.to_rgba()));
                 if let Some(rgba) = original {
-                    if write_image_to_clipboard(
+                    match write_image_to_clipboard_with_owner(
+                        Some(self.hwnd),
                         &rgba,
                         self.config.system.clipboard_copy_file_mode,
                         self.config.screenshot.hdpi_copy_downscale_percent,
                         &self.paths.temp_dir,
-                    )
-                    .is_ok()
-                    {
-                        self.notify_toast(TOAST_TITLE_DEFAULT, "已复制原始图像到剪贴板");
+                    ) {
+                        Ok(()) => self.notify_toast(TOAST_TITLE_DEFAULT, "已复制原始图像到剪贴板"),
+                        Err(err) => self.notify_toast("复制原始图像失败", &err),
                     }
                 }
             }

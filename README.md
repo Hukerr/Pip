@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/Cold%20Start-~14%20ms-22c55e?style=flat-square&labelColor=0f1624" alt="Cold Start ~14 ms" />
   <img src="https://img.shields.io/badge/GPU%20Overlay-0.11--0.13%20ms%2Fframe-8b5cf6?style=flat-square&labelColor=0f1624" alt="GPU Overlay 0.11-0.13 ms/frame" />
   <img src="https://img.shields.io/badge/Idle%20Heavy%20DLLs-0-6366f1?style=flat-square&labelColor=0f1624" alt="0 Heavy DLLs at Idle" />
-  <img src="https://img.shields.io/badge/Tests-291%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="291 Tests Passed" />
+  <img src="https://img.shields.io/badge/Tests-292%20Passed-16a34a?style=flat-square&labelColor=0f1624" alt="292 Tests Passed" />
   <a href="./LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-475569?style=flat-square&labelColor=0f1624" alt="License MIT/Apache-2.0" /></a>
 </p>
 
@@ -160,8 +160,8 @@ Pip（点影）采用原生 **Win11 DWM Acrylic 液态玻璃 + 四象限极光�
 | **空闲态加载的重型 DLL 数量** | **`0`** (`loaded_heavy_dlls: []`) | 严禁预加载 | 11 枚重型 DLL（含 `winhttp.dll`）全部 `/DELAYLOAD`，空闲态零网络线程与零映射 |
 | **纯 GPU Direct2D 1.1 标注帧耗时 (`--bench-capture`)** | **`0.11 – 0.13 ms/帧`** | `< 1 ms/帧` | DirectFlip (`DXGI_ALPHA_MODE_IGNORE`) + Frame 0 先画后显 + 单次合并 `DComp::Commit()` + 零克隆零延迟笔尖，空闲 **0% GPU** |
 | **5 屏流水线暖态重捕 & 停泊释放** | **二次 5 屏暖态 `43.16 – 56.03 ms`**；停泊释放 **`2.88 – 3.31 ms`** | `< 60 ms` / `< 5 ms` | 较 v0.2.0 (`104.64 ms`) 再提速 **~2×**（单光标屏 `5–8 ms`）；非阻塞 `AcquireNextFrame(0)` + 复用热 D3D11 设备并发 WGC 回退 |
-| **1080p `Enter` 极速复制耗时 (`fast_dibv5_copy_prep_ms`)** | **`2.12 ms`**（后台 Fast PNG 编码 `6.35 – 6.85 ms`） | `< 5 ms` | 主线程零拷贝行写入 `CF_DIBV5`，历史与自动保存全异步落盘 |
-| **全工作区自动化测试** | **`291 / 291` 全部通过** | 零警告全绿 | 覆盖 7 个 Crate，包括设置窗口与快捷键并用、全局鼠标手势、脚本动作、截图、贴图、OCR、录屏和更新测试 |
+| **1080p 位图准备耗时 (`fast_dibv5_copy_prep_ms`)** | **`2.12 ms`**（后台 Fast PNG 编码 `6.35 – 6.85 ms`） | `< 5 ms` | 该指标仅测量 `CF_DIBV5` 的准备时间。复制时还会同步提供兼容位图 `CF_DIB`，随后在后台补充 PNG |
+| **全工作区自动化测试** | **`292 / 292` 全部通过** | 零警告全绿 | 覆盖 7 个 Crate，包括设置窗口与快捷键并用、全局鼠标手势、脚本动作、截图、Windows 剪贴板、贴图、OCR、录屏和更新测试 |
 
 ### 横向资源占用对比
 
